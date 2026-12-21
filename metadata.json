@@ -1,0 +1,6 @@
+{
+  "name": "Dwelling",
+  "description": "Personal apartment management app for tenants, managers, admins, and owners with varying rent due dates, custom charges, proof-of-payment verification, and due notifications.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

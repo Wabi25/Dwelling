@@ -1,0 +1,560 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---------- Primitive Helpers ----------
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrappedOwner() {
+      return isVerified() && request.auth.token.email == 'ronmangalindan25@gmail.com';
+    }
+
+    function userDocPath(uid) {
+      return /databases/$(database)/documents/users/$(uid);
+    }
+
+    function hasActiveUserDoc() {
+      return exists(userDocPath(request.auth.uid)) &&
+        get(userDocPath(request.auth.uid)).data.status == 'active';
+    }
+
+    function currentRole() {
+      return get(userDocPath(request.auth.uid)).data.role;
+    }
+
+    function isOwnerOrAdmin() {
+      return isBootstrappedOwner() || (
+        isVerified() &&
+        hasActiveUserDoc() &&
+        currentRole() in ['owner', 'admin']
+      );
+    }
+
+    function isStaff() {
+      return isBootstrappedOwner() || (
+        isVerified() &&
+        hasActiveUserDoc() &&
+        currentRole() in ['owner', 'admin', 'manager']
+      );
+    }
+
+    function isValidDateString(val) {
+      return val is string && val.size() == 10 && val.matches('^\\d{4}-\\d{2}-\\d{2}$');
+    }
+
+    function isValidOptionalDateString(val) {
+      return val is string && (val.size() == 0 || (val.size() == 10 && val.matches('^\\d{4}-\\d{2}-\\d{2}$')));
+    }
+
+    function isValidCurrency(val) {
+      return val is string && val.size() == 3 && val.matches('^[A-Z]{3}$');
+    }
+
+    function isStringArrayBounded(arr, maxLen) {
+      return arr is list &&
+        arr.size() <= maxLen &&
+        (arr.size() == 0 || (arr[0] is string && arr[0].size() <= 128));
+    }
+
+    // ---------- Validation Blueprints ----------
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'fullName', 'email', 'phone', 'role', 'status', 'inviteCode', 'assignedPropertyIds', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'fullName', 'email', 'phone', 'role', 'status', 'inviteCode', 'assignedPropertyIds', 'createdAt', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 100 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
+        data.phone is string && data.phone.size() <= 30 &&
+        data.role in ['tenant', 'manager', 'admin', 'owner'] &&
+        data.status in ['active', 'inactive'] &&
+        data.inviteCode is string && data.inviteCode.size() <= 32 &&
+        isStringArrayBounded(data.assignedPropertyIds, 20) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidStaffInvite(data) {
+      return data.keys().hasAll(['inviteCode', 'email', 'fullName', 'role', 'propertyIds', 'used', 'usedByUid', 'createdByUid', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['inviteCode', 'email', 'fullName', 'role', 'propertyIds', 'used', 'usedByUid', 'createdByUid', 'createdAt', 'updatedAt']) &&
+        data.inviteCode is string && data.inviteCode.size() >= 6 && data.inviteCode.size() <= 32 && data.inviteCode.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
+        data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 100 &&
+        data.role in ['manager', 'admin', 'owner'] &&
+        isStringArrayBounded(data.propertyIds, 20) &&
+        data.used is bool &&
+        data.usedByUid is string && data.usedByUid.size() <= 128 &&
+        isValidId(data.createdByUid) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidProperty(data) {
+      return data.keys().hasAll(['id', 'name', 'address', 'description', 'totalUnits', 'currency', 'paymentInstructions', 'imagePath', 'ownerId', 'managerIds', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'name', 'address', 'description', 'totalUnits', 'currency', 'paymentInstructions', 'imagePath', 'ownerId', 'managerIds', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.address is string && data.address.size() >= 1 && data.address.size() <= 250 &&
+        data.description is string && data.description.size() <= 400 &&
+        data.totalUnits is number && data.totalUnits >= 1 && data.totalUnits <= 500 &&
+        isValidCurrency(data.currency) &&
+        data.paymentInstructions is string && data.paymentInstructions.size() <= 600 &&
+        data.imagePath is string && data.imagePath.size() <= 200 &&
+        isValidId(data.ownerId) &&
+        isStringArrayBounded(data.managerIds, 10) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidLease(data) {
+      return data.keys().hasAll(['id', 'propertyId', 'propertyName', 'unitLabel', 'tenantUid', 'tenantEmail', 'tenantName', 'tenantPhone', 'monthlyRent', 'dueDayOfMonth', 'leaseStartDate', 'leaseEndDate', 'depositAmount', 'status', 'currency', 'createdByUid', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'propertyId', 'propertyName', 'unitLabel', 'tenantUid', 'tenantEmail', 'tenantName', 'tenantPhone', 'monthlyRent', 'dueDayOfMonth', 'leaseStartDate', 'leaseEndDate', 'depositAmount', 'status', 'currency', 'createdByUid', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        isValidId(data.propertyId) &&
+        data.propertyName is string && data.propertyName.size() >= 1 && data.propertyName.size() <= 120 &&
+        data.unitLabel is string && data.unitLabel.size() >= 1 && data.unitLabel.size() <= 40 &&
+        data.tenantUid is string && data.tenantUid.size() <= 128 &&
+        data.tenantEmail is string && data.tenantEmail.size() >= 3 && data.tenantEmail.size() <= 160 &&
+        data.tenantName is string && data.tenantName.size() >= 1 && data.tenantName.size() <= 100 &&
+        data.tenantPhone is string && data.tenantPhone.size() <= 30 &&
+        data.monthlyRent is number && data.monthlyRent >= 0 && data.monthlyRent <= 100000000 &&
+        data.dueDayOfMonth is number && data.dueDayOfMonth >= 1 && data.dueDayOfMonth <= 31 &&
+        isValidDateString(data.leaseStartDate) &&
+        isValidOptionalDateString(data.leaseEndDate) &&
+        data.depositAmount is number && data.depositAmount >= 0 && data.depositAmount <= 100000000 &&
+        data.status in ['active', 'ended', 'pending_link'] &&
+        isValidCurrency(data.currency) &&
+        isValidId(data.createdByUid) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCharge(data) {
+      return data.keys().hasAll(['id', 'propertyId', 'propertyName', 'leaseId', 'unitLabel', 'tenantUid', 'tenantName', 'tenantEmail', 'title', 'category', 'amount', 'currency', 'dueDate', 'notes', 'status', 'latestPaymentId', 'createdByUid', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'propertyId', 'propertyName', 'leaseId', 'unitLabel', 'tenantUid', 'tenantName', 'tenantEmail', 'title', 'category', 'amount', 'currency', 'dueDate', 'notes', 'status', 'latestPaymentId', 'createdByUid', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        isValidId(data.propertyId) &&
+        data.propertyName is string && data.propertyName.size() >= 1 && data.propertyName.size() <= 120 &&
+        isValidId(data.leaseId) &&
+        data.unitLabel is string && data.unitLabel.size() >= 1 && data.unitLabel.size() <= 40 &&
+        data.tenantUid is string && data.tenantUid.size() <= 128 &&
+        data.tenantName is string && data.tenantName.size() >= 1 && data.tenantName.size() <= 100 &&
+        data.tenantEmail is string && data.tenantEmail.size() >= 3 && data.tenantEmail.size() <= 160 &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
+        data.category in ['rent', 'water', 'electricity', 'parking', 'maintenance', 'penalty', 'other'] &&
+        data.amount is number && data.amount > 0 && data.amount <= 100000000 &&
+        isValidCurrency(data.currency) &&
+        isValidDateString(data.dueDate) &&
+        data.notes is string && data.notes.size() <= 400 &&
+        data.status in ['unpaid', 'pending_verification', 'paid', 'rejected', 'overdue'] &&
+        data.latestPaymentId is string && data.latestPaymentId.size() <= 128 &&
+        isValidId(data.createdByUid) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPayment(data) {
+      return data.keys().hasAll(['id', 'chargeId', 'chargeTitle', 'leaseId', 'propertyId', 'propertyName', 'unitLabel', 'tenantUid', 'tenantName', 'amount', 'currency', 'method', 'referenceNumber', 'paidDate', 'tenantNote', 'proofUrl', 'proofFileName', 'proofMimeType', 'hasInlineProof', 'status', 'reviewedByUid', 'reviewedByName', 'rejectionReason', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'chargeId', 'chargeTitle', 'leaseId', 'propertyId', 'propertyName', 'unitLabel', 'tenantUid', 'tenantName', 'amount', 'currency', 'method', 'referenceNumber', 'paidDate', 'tenantNote', 'proofUrl', 'proofFileName', 'proofMimeType', 'hasInlineProof', 'status', 'reviewedByUid', 'reviewedByName', 'rejectionReason', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        isValidId(data.chargeId) &&
+        data.chargeTitle is string && data.chargeTitle.size() >= 1 && data.chargeTitle.size() <= 120 &&
+        isValidId(data.leaseId) &&
+        isValidId(data.propertyId) &&
+        data.propertyName is string && data.propertyName.size() >= 1 && data.propertyName.size() <= 120 &&
+        data.unitLabel is string && data.unitLabel.size() >= 1 && data.unitLabel.size() <= 40 &&
+        isValidId(data.tenantUid) &&
+        data.tenantName is string && data.tenantName.size() >= 1 && data.tenantName.size() <= 100 &&
+        data.amount is number && data.amount > 0 && data.amount <= 100000000 &&
+        isValidCurrency(data.currency) &&
+        data.method in ['bank_transfer', 'ewallet', 'cash', 'check', 'card', 'other'] &&
+        data.referenceNumber is string && data.referenceNumber.size() <= 100 &&
+        isValidDateString(data.paidDate) &&
+        data.tenantNote is string && data.tenantNote.size() <= 400 &&
+        data.proofUrl is string && data.proofUrl.size() <= 600 &&
+        data.proofFileName is string && data.proofFileName.size() <= 160 &&
+        data.proofMimeType is string && data.proofMimeType.size() <= 80 &&
+        data.hasInlineProof is bool &&
+        data.status in ['pending', 'accepted', 'rejected'] &&
+        data.reviewedByUid is string && data.reviewedByUid.size() <= 128 &&
+        data.reviewedByName is string && data.reviewedByName.size() <= 100 &&
+        data.rejectionReason is string && data.rejectionReason.size() <= 400 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidProofAsset(data) {
+      return data.keys().hasAll(['paymentId', 'tenantUid', 'propertyId', 'mimeType', 'dataUrl', 'createdAt']) &&
+        data.keys().hasOnly(['paymentId', 'tenantUid', 'propertyId', 'mimeType', 'dataUrl', 'createdAt']) &&
+        isValidId(data.paymentId) &&
+        isValidId(data.tenantUid) &&
+        isValidId(data.propertyId) &&
+        data.mimeType is string && data.mimeType.size() >= 1 && data.mimeType.size() <= 80 &&
+        data.dataUrl is string && data.dataUrl.size() >= 1 && data.dataUrl.size() <= 220000 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidAppNotification(data) {
+      return data.keys().hasAll(['id', 'recipientUid', 'senderUid', 'senderName', 'type', 'title', 'body', 'relatedId', 'read', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'recipientUid', 'senderUid', 'senderName', 'type', 'title', 'body', 'relatedId', 'read', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        isValidId(data.recipientUid) &&
+        isValidId(data.senderUid) &&
+        data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 100 &&
+        data.type in ['due_reminder', 'payment_submitted', 'payment_accepted', 'payment_rejected', 'charge_added', 'announcement'] &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 140 &&
+        data.body is string && data.body.size() >= 1 && data.body.size() <= 500 &&
+        data.relatedId is string && data.relatedId.size() <= 128 &&
+        data.read is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // ---------- Helper for Staff Invite Verification ----------
+    function matchesValidStaffInvite(data) {
+      let invitePath = /databases/$(database)/documents/staffInvites/$(data.inviteCode);
+      return isVerified() &&
+        data.inviteCode.size() >= 6 &&
+        exists(invitePath) &&
+        get(invitePath).data.used == false &&
+        get(invitePath).data.role == data.role &&
+        get(invitePath).data.email == request.auth.token.email &&
+        getAfter(invitePath).data.used == true &&
+        getAfter(invitePath).data.usedByUid == request.auth.uid;
+    }
+
+    // ---------- Collections ----------
+    match /users/{uid} {
+      allow get: if isValidId(uid) && isSignedIn() && (request.auth.uid == uid || isStaff());
+      allow list: if isStaff();
+
+      allow create: if isValidId(uid) &&
+        isVerified() &&
+        request.auth.uid == uid &&
+        isValidUserProfile(incoming()) &&
+        incoming().uid == uid &&
+        incoming().email == request.auth.token.email &&
+        incoming().status == 'active' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          incoming().role == 'tenant' ||
+          (isBootstrappedOwner() && incoming().role == 'owner') ||
+          matchesValidStaffInvite(incoming())
+        );
+
+      allow update: if isValidId(uid) &&
+        isVerified() &&
+        isValidUserProfile(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().email == existing().email &&
+        incoming().inviteCode == existing().inviteCode &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          // Tier 1: Owner or Admin can update roles, status, and assigned properties
+          (isOwnerOrAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'phone', 'role', 'status', 'assignedPropertyIds', 'updatedAt'])) ||
+          // Tier 2: Self can update own name and phone only (cannot escalate role)
+          (request.auth.uid == uid && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'phone', 'updatedAt']))
+        );
+
+      allow delete: if isValidId(uid) && isOwnerOrAdmin() && uid != request.auth.uid;
+    }
+
+    match /staffInvites/{inviteCode} {
+      allow get: if isValidId(inviteCode) && isVerified() && (
+        isOwnerOrAdmin() ||
+        existing().email == request.auth.token.email
+      );
+      allow list: if isOwnerOrAdmin();
+
+      allow create: if isValidId(inviteCode) &&
+        isOwnerOrAdmin() &&
+        isValidStaffInvite(incoming()) &&
+        incoming().inviteCode == inviteCode &&
+        incoming().createdByUid == request.auth.uid &&
+        incoming().used == false &&
+        incoming().usedByUid == '' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(inviteCode) &&
+        isVerified() &&
+        isValidStaffInvite(incoming()) &&
+        incoming().inviteCode == existing().inviteCode &&
+        incoming().email == existing().email &&
+        incoming().role == existing().role &&
+        incoming().createdByUid == existing().createdByUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          // Action: Claim invite during staff signup
+          (existing().used == false &&
+            existing().email == request.auth.token.email &&
+            incoming().used == true &&
+            incoming().usedByUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['used', 'usedByUid', 'updatedAt'])) ||
+          // Action: Owner/Admin edits invite metadata
+          isOwnerOrAdmin()
+        );
+
+      allow delete: if isValidId(inviteCode) && isOwnerOrAdmin();
+    }
+
+    match /properties/{propertyId} {
+      allow get: if isValidId(propertyId) && isVerified();
+      allow list: if isStaff();
+
+      allow create: if isValidId(propertyId) &&
+        isStaff() &&
+        isValidProperty(incoming()) &&
+        incoming().id == propertyId &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(propertyId) &&
+        isStaff() &&
+        isValidProperty(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'address', 'description', 'totalUnits', 'currency', 'paymentInstructions', 'imagePath', 'managerIds', 'updatedAt']);
+
+      allow delete: if isValidId(propertyId) && isOwnerOrAdmin();
+    }
+
+    match /leases/{leaseId} {
+      allow get: if isValidId(leaseId) && isVerified() && (
+        isStaff() ||
+        existing().tenantUid == request.auth.uid ||
+        existing().tenantEmail == request.auth.token.email
+      );
+      allow list: if isVerified() && (
+        isStaff() ||
+        existing().tenantUid == request.auth.uid ||
+        existing().tenantEmail == request.auth.token.email
+      );
+
+      allow create: if isValidId(leaseId) &&
+        isStaff() &&
+        isValidLease(incoming()) &&
+        incoming().id == leaseId &&
+        incoming().createdByUid == request.auth.uid &&
+        exists(/databases/$(database)/documents/properties/$(incoming().propertyId)) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(leaseId) &&
+        isVerified() &&
+        isValidLease(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().propertyId == existing().propertyId &&
+        incoming().createdByUid == existing().createdByUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          // Action: Staff updates lease terms or status
+          (isStaff() && incoming().diff(existing()).affectedKeys().hasOnly(['propertyName', 'unitLabel', 'tenantUid', 'tenantEmail', 'tenantName', 'tenantPhone', 'monthlyRent', 'dueDayOfMonth', 'leaseStartDate', 'leaseEndDate', 'depositAmount', 'status', 'currency', 'updatedAt'])) ||
+          // Action: Tenant links their verified account to a pre-created lease matching their email
+          (existing().tenantUid == '' &&
+            existing().tenantEmail == request.auth.token.email &&
+            incoming().tenantUid == request.auth.uid &&
+            incoming().status == 'active' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['tenantUid', 'status', 'updatedAt']))
+        );
+
+      allow delete: if isValidId(leaseId) && isOwnerOrAdmin();
+    }
+
+    match /charges/{chargeId} {
+      allow get: if isValidId(chargeId) && isVerified() && (
+        isStaff() ||
+        existing().tenantUid == request.auth.uid ||
+        existing().tenantEmail == request.auth.token.email
+      );
+      allow list: if isVerified() && (
+        isStaff() ||
+        existing().tenantUid == request.auth.uid ||
+        existing().tenantEmail == request.auth.token.email
+      );
+
+      allow create: if isValidId(chargeId) &&
+        isStaff() &&
+        isValidCharge(incoming()) &&
+        incoming().id == chargeId &&
+        incoming().createdByUid == request.auth.uid &&
+        exists(/databases/$(database)/documents/properties/$(incoming().propertyId)) &&
+        exists(/databases/$(database)/documents/leases/$(incoming().leaseId)) &&
+        incoming().status in ['unpaid', 'overdue'] &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(chargeId) &&
+        isVerified() &&
+        isValidCharge(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().propertyId == existing().propertyId &&
+        incoming().leaseId == existing().leaseId &&
+        incoming().createdByUid == existing().createdByUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          // Action: Staff updates charge or payment status
+          (isStaff() && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'amount', 'dueDate', 'notes', 'status', 'latestPaymentId', 'tenantUid', 'tenantName', 'tenantEmail', 'updatedAt'])) ||
+          // Action: Tenant marks charge as pending_verification when attaching proof
+          (existing().tenantUid == request.auth.uid &&
+            existing().status in ['unpaid', 'rejected', 'overdue'] &&
+            incoming().status == 'pending_verification' &&
+            incoming().latestPaymentId.size() > 0 &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'latestPaymentId', 'updatedAt'])) ||
+          // Action: Tenant links own UID when claiming lease matching email
+          (existing().tenantUid == '' &&
+            existing().tenantEmail == request.auth.token.email &&
+            incoming().tenantUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['tenantUid', 'updatedAt']))
+        );
+
+      allow delete: if isValidId(chargeId) && isOwnerOrAdmin();
+    }
+
+    match /payments/{paymentId} {
+      allow get: if isValidId(paymentId) && isVerified() && (
+        isStaff() ||
+        existing().tenantUid == request.auth.uid
+      );
+      allow list: if isVerified() && (
+        isStaff() ||
+        existing().tenantUid == request.auth.uid
+      );
+
+      allow create: if isValidId(paymentId) &&
+        isVerified() &&
+        isValidPayment(incoming()) &&
+        incoming().id == paymentId &&
+        incoming().tenantUid == request.auth.uid &&
+        incoming().status == 'pending' &&
+        incoming().reviewedByUid == '' &&
+        incoming().reviewedByName == '' &&
+        incoming().rejectionReason == '' &&
+        exists(/databases/$(database)/documents/charges/$(incoming().chargeId)) &&
+        get(/databases/$(database)/documents/charges/$(incoming().chargeId)).data.tenantUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(paymentId) &&
+        isVerified() &&
+        isValidPayment(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().chargeId == existing().chargeId &&
+        incoming().leaseId == existing().leaseId &&
+        incoming().propertyId == existing().propertyId &&
+        incoming().tenantUid == existing().tenantUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          // Terminal state guard: only pending payments can be verified by staff (unless owner/admin overrides)
+          (isStaff() && existing().status == 'pending' &&
+            incoming().status in ['accepted', 'rejected'] &&
+            incoming().reviewedByUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedByUid', 'reviewedByName', 'rejectionReason', 'updatedAt'])) ||
+          (isOwnerOrAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedByUid', 'reviewedByName', 'rejectionReason', 'updatedAt']))
+        );
+
+      allow delete: if isValidId(paymentId) && isOwnerOrAdmin();
+    }
+
+    match /proofAssets/{paymentId} {
+      allow get: if isValidId(paymentId) && isVerified() && (
+        isStaff() ||
+        existing().tenantUid == request.auth.uid
+      );
+      allow list: if false;
+
+      allow create: if isValidId(paymentId) &&
+        isVerified() &&
+        isValidProofAsset(incoming()) &&
+        incoming().paymentId == paymentId &&
+        incoming().tenantUid == request.auth.uid &&
+        incoming().createdAt == request.time;
+
+      allow update: if false;
+      allow delete: if isValidId(paymentId) && isOwnerOrAdmin();
+    }
+
+    match /notifications/{notificationId} {
+      allow get: if isValidId(notificationId) && isVerified() && (
+        existing().recipientUid == request.auth.uid ||
+        existing().senderUid == request.auth.uid ||
+        isOwnerOrAdmin()
+      );
+      allow list: if isVerified() && (
+        existing().recipientUid == request.auth.uid ||
+        isOwnerOrAdmin()
+      );
+
+      allow create: if isValidId(notificationId) &&
+        isVerified() &&
+        isValidAppNotification(incoming()) &&
+        incoming().id == notificationId &&
+        incoming().senderUid == request.auth.uid &&
+        incoming().read == false &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          // Staff can send any notification to any user
+          isStaff() ||
+          // Tenants can only create payment_submitted notifications addressed to an active property staff member
+          (incoming().type == 'payment_submitted' &&
+            exists(userDocPath(incoming().recipientUid)) &&
+            get(userDocPath(incoming().recipientUid)).data.role in ['owner', 'admin', 'manager'])
+        );
+
+      allow update: if isValidId(notificationId) &&
+        isVerified() &&
+        isValidAppNotification(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().recipientUid == existing().recipientUid &&
+        incoming().senderUid == existing().senderUid &&
+        incoming().type == existing().type &&
+        incoming().title == existing().title &&
+        incoming().body == existing().body &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (existing().recipientUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['read', 'updatedAt'])) ||
+          isOwnerOrAdmin()
+        );
+
+      allow delete: if isValidId(notificationId) && isVerified() && (
+        existing().recipientUid == request.auth.uid ||
+        isOwnerOrAdmin()
+      );
+    }
+  }
+}

@@ -1,0 +1,231 @@
+import React, { useState } from 'react';
+import { doc, serverTimestamp, updateDoc } from 'firebase/firestore';
+import { KeyRound, LogOut, UserPlus } from 'lucide-react';
+import { db, handleFirestoreError, OperationType } from '../firebase';
+import { SCHEMA_LIMITS, type StaffInvite, type UserProfile, type UserRole } from '../types';
+import { clampStr, formatRoleLabel, isOwnerOrAdminRole } from '../utils/format';
+import { PWAInstallButton } from './PWAInstallButton';
+
+interface AccountViewProps {
+  currentUser: UserProfile;
+  allUsers: UserProfile[];
+  staffInvites: StaffInvite[];
+  onInviteStaff: () => void;
+  onProfileUpdated: (profile: UserProfile) => void;
+  onUserRoleUpdated: (uid: string, role: UserRole) => void;
+  onSignOut: () => void;
+}
+
+export const AccountView: React.FC<AccountViewProps> = ({
+  currentUser,
+  allUsers,
+  staffInvites,
+  onInviteStaff,
+  onProfileUpdated,
+  onUserRoleUpdated,
+  onSignOut,
+}) => {
+  const canManageRoles = isOwnerOrAdminRole(currentUser.role);
+  const [fullName, setFullName] = useState(currentUser.fullName);
+  const [phone, setPhone] = useState(currentUser.phone);
+  const [saving, setSaving] = useState(false);
+  const [savedMsg, setSavedMsg] = useState('');
+  const [error, setError] = useState('');
+
+  const handleSaveProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavedMsg('');
+    setError('');
+    const cleanName = clampStr(fullName, SCHEMA_LIMITS.fullNameMax);
+    if (!cleanName) {
+      setError('Full name cannot be empty.');
+      return;
+    }
+    setSaving(true);
+    try {
+      await updateDoc(doc(db, 'users', currentUser.uid), {
+        fullName: cleanName,
+        phone: clampStr(phone, SCHEMA_LIMITS.phoneMax),
+        updatedAt: serverTimestamp(),
+      });
+      onProfileUpdated({ ...currentUser, fullName: cleanName, phone: clampStr(phone, SCHEMA_LIMITS.phoneMax) });
+      setSavedMsg('Profile saved.');
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('Missing or insufficient permissions')) {
+        handleFirestoreError(err, OperationType.UPDATE, `users/${currentUser.uid}`);
+      }
+      setError(err instanceof Error ? err.message : 'Could not update profile.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleRoleChange = async (target: UserProfile, nextRole: UserRole) => {
+    try {
+      await updateDoc(doc(db, 'users', target.uid), {
+        role: nextRole,
+        updatedAt: serverTimestamp(),
+      });
+      onUserRoleUpdated(target.uid, nextRole);
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('Missing or insufficient permissions')) {
+        handleFirestoreError(err, OperationType.UPDATE, `users/${target.uid}`);
+      }
+      setError(err instanceof Error ? err.message : 'Could not change user role.');
+    }
+  };
+
+  return (
+    <div className="space-y-6 max-w-4xl">
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+        <div>
+          <h1 className="font-display text-2xl sm:text-3xl font-semibold text-slate-900 tracking-tight">
+            Account & Access
+          </h1>
+          <p className="mt-1 text-sm text-slate-500">
+            {currentUser.email} <span aria-hidden="true">·</span> {formatRoleLabel(currentUser.role)}
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <PWAInstallButton variant="subtle" />
+          <button
+            type="button"
+            onClick={onSignOut}
+            className="min-h-[44px] inline-flex items-center gap-1.5 px-4 rounded-xl border border-slate-200 bg-white text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+          >
+            <LogOut className="w-4 h-4" />
+            Sign Out
+          </button>
+        </div>
+      </div>
+
+      {/* Personal profile form */}
+      <section className="bg-white border border-slate-200/80 rounded-2xl p-5 sm:p-6">
+        <h2 className="font-display text-base font-semibold text-slate-900">Your Profile</h2>
+        {error && (
+          <div className="mt-3 rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-sm text-red-800">{error}</div>
+        )}
+        {savedMsg && (
+          <div className="mt-3 rounded-xl bg-[#F0FDF4] border border-emerald-200 px-3.5 py-2.5 text-sm text-[#14532D]">
+            {savedMsg}
+          </div>
+        )}
+        <form onSubmit={(e) => void handleSaveProfile(e)} className="mt-4 grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div>
+            <label className="block text-sm font-medium text-slate-700 mb-1.5">Full name</label>
+            <input
+              type="text"
+              required
+              value={fullName}
+              onChange={(e) => setFullName(e.target.value)}
+              maxLength={SCHEMA_LIMITS.fullNameMax}
+              className="w-full h-11 px-3.5 rounded-xl bg-white border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-[#14532D]/20 focus:border-[#14532D]"
+            />
+          </div>
+          <div>
+            <label className="block text-sm font-medium text-slate-700 mb-1.5">Phone number</label>
+            <input
+              type="tel"
+              value={phone}
+              onChange={(e) => setPhone(e.target.value)}
+              maxLength={SCHEMA_LIMITS.phoneMax}
+              placeholder="+63 917 000 0000"
+              className="w-full h-11 px-3.5 rounded-xl bg-white border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-[#14532D]/20 focus:border-[#14532D]"
+            />
+          </div>
+          <div className="sm:col-span-2 flex justify-end">
+            <button
+              type="submit"
+              disabled={saving}
+              className="min-h-[44px] px-5 rounded-xl bg-[#14532D] text-white text-sm font-medium hover:bg-[#166534] disabled:opacity-60 cursor-pointer"
+            >
+              {saving ? 'Saving...' : 'Save Profile'}
+            </button>
+          </div>
+        </form>
+      </section>
+
+      {/* Owner / Admin: Staff credentials & user roles */}
+      {canManageRoles && (
+        <>
+          <section className="bg-white border border-slate-200/80 rounded-2xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h2 className="font-display text-base font-semibold text-slate-900">
+                  Staff Access Codes
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Create credentials so managers, admins, and co-owners can register with their own email and password.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={onInviteStaff}
+                className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-4 rounded-xl bg-[#14532D] text-white text-sm font-medium hover:bg-[#166534] whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <UserPlus className="w-4 h-4" />
+                Invite Staff
+              </button>
+            </div>
+            {staffInvites.length === 0 ? (
+              <div className="p-6 text-sm text-slate-500 flex items-center gap-2.5">
+                <KeyRound className="w-4 h-4 text-slate-400 shrink-0" />
+                <span>No staff access codes created yet.</span>
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-100">
+                {staffInvites.map((inv) => (
+                  <div key={inv.inviteCode} className="px-5 py-3.5 flex items-center justify-between gap-4 text-sm">
+                    <div className="min-w-0">
+                      <p className="font-medium text-slate-900 truncate">
+                        {inv.fullName} · <span className="capitalize">{inv.role}</span>
+                      </p>
+                      <p className="text-xs text-slate-500 truncate">
+                        {inv.email} <span aria-hidden="true">·</span> {inv.used ? 'Claimed' : 'Unused'}
+                      </p>
+                    </div>
+                    <span className="font-mono text-xs text-slate-700 shrink-0 select-all">{inv.inviteCode}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+
+          <section className="bg-white border border-slate-200/80 rounded-2xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-100">
+              <h2 className="font-display text-base font-semibold text-slate-900">Registered Accounts</h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Promote or update access roles for any registered account.
+              </p>
+            </div>
+            <div className="divide-y divide-slate-100">
+              {allUsers.map((u) => (
+                <div
+                  key={u.uid}
+                  className="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                >
+                  <div className="min-w-0">
+                    <p className="text-sm font-medium text-slate-900 truncate">{u.fullName}</p>
+                    <p className="text-xs text-slate-500 truncate">{u.email}</p>
+                  </div>
+                  <select
+                    aria-label={`Role for ${u.fullName}`}
+                    value={u.role}
+                    disabled={u.uid === currentUser.uid}
+                    onChange={(e) => void handleRoleChange(u, e.target.value as UserRole)}
+                    className="h-10 px-3 rounded-xl bg-white border border-slate-200 text-sm disabled:bg-slate-50 disabled:text-slate-500 focus:outline-none focus:ring-2 focus:ring-[#14532D]/20 focus:border-[#14532D]"
+                  >
+                    <option value="tenant">Tenant</option>
+                    <option value="manager">Manager</option>
+                    <option value="admin">Admin</option>
+                    <option value="owner">Owner</option>
+                  </select>
+                </div>
+              ))}
+            </div>
+          </section>
+        </>
+      )}
+    </div>
+  );
+};

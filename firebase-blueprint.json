@@ -1,0 +1,213 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Registered account profile with RBAC role assignment.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fullName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "email": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "phone": { "type": "string", "maxLength": 30 },
+        "role": { "type": "string", "enum": ["tenant", "manager", "admin", "owner"] },
+        "status": { "type": "string", "enum": ["active", "inactive"] },
+        "inviteCode": { "type": "string", "maxLength": 32 },
+        "assignedPropertyIds": { "type": "array", "description": "Max 20 property IDs assigned to a manager" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "fullName", "email", "phone", "role", "status", "inviteCode", "assignedPropertyIds", "createdAt", "updatedAt"]
+    },
+    "StaffInvite": {
+      "title": "StaffInvite",
+      "description": "Pre-authorized access code for managers, admins, and owners.",
+      "type": "object",
+      "properties": {
+        "inviteCode": { "type": "string", "minLength": 6, "maxLength": 32, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "fullName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "role": { "type": "string", "enum": ["manager", "admin", "owner"] },
+        "propertyIds": { "type": "array", "description": "Max 20 property IDs" },
+        "used": { "type": "boolean" },
+        "usedByUid": { "type": "string", "maxLength": 128 },
+        "createdByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["inviteCode", "email", "fullName", "role", "propertyIds", "used", "usedByUid", "createdByUid", "createdAt", "updatedAt"]
+    },
+    "Property": {
+      "title": "Property",
+      "description": "Apartment building or residential property housing multiple tenants.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "address": { "type": "string", "minLength": 1, "maxLength": 250 },
+        "description": { "type": "string", "maxLength": 400 },
+        "totalUnits": { "type": "number" },
+        "currency": { "type": "string", "minLength": 3, "maxLength": 3, "pattern": "^[A-Z]{3}$" },
+        "paymentInstructions": { "type": "string", "maxLength": 600 },
+        "imagePath": { "type": "string", "maxLength": 200 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "managerIds": { "type": "array", "description": "Max 10 manager UIDs" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "address", "description", "totalUnits", "currency", "paymentInstructions", "imagePath", "ownerId", "managerIds", "createdAt", "updatedAt"]
+    },
+    "Lease": {
+      "title": "Lease",
+      "description": "Tenant occupancy record linking a tenant to a property unit with custom rent and due day.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "propertyId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "propertyName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "unitLabel": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "tenantUid": { "type": "string", "maxLength": 128 },
+        "tenantEmail": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "tenantName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "tenantPhone": { "type": "string", "maxLength": 30 },
+        "monthlyRent": { "type": "number" },
+        "dueDayOfMonth": { "type": "number" },
+        "leaseStartDate": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "leaseEndDate": { "type": "string", "maxLength": 10 },
+        "depositAmount": { "type": "number" },
+        "status": { "type": "string", "enum": ["active", "ended", "pending_link"] },
+        "currency": { "type": "string", "minLength": 3, "maxLength": 3, "pattern": "^[A-Z]{3}$" },
+        "createdByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "propertyId", "propertyName", "unitLabel", "tenantUid", "tenantEmail", "tenantName", "tenantPhone", "monthlyRent", "dueDayOfMonth", "leaseStartDate", "leaseEndDate", "depositAmount", "status", "currency", "createdByUid", "createdAt", "updatedAt"]
+    },
+    "Charge": {
+      "title": "Charge",
+      "description": "Rent or additional charge (water, electricity, parking, maintenance, penalty) assigned to a tenant lease.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "propertyId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "propertyName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "leaseId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "unitLabel": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "tenantUid": { "type": "string", "maxLength": 128 },
+        "tenantName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "tenantEmail": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "category": { "type": "string", "enum": ["rent", "water", "electricity", "parking", "maintenance", "penalty", "other"] },
+        "amount": { "type": "number" },
+        "currency": { "type": "string", "minLength": 3, "maxLength": 3, "pattern": "^[A-Z]{3}$" },
+        "dueDate": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "notes": { "type": "string", "maxLength": 400 },
+        "status": { "type": "string", "enum": ["unpaid", "pending_verification", "paid", "rejected", "overdue"] },
+        "latestPaymentId": { "type": "string", "maxLength": 128 },
+        "createdByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "propertyId", "propertyName", "leaseId", "unitLabel", "tenantUid", "tenantName", "tenantEmail", "title", "category", "amount", "currency", "dueDate", "notes", "status", "latestPaymentId", "createdByUid", "createdAt", "updatedAt"]
+    },
+    "Payment": {
+      "title": "Payment",
+      "description": "Tenant proof-of-payment submission and staff verification outcome.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "chargeId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "chargeTitle": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "leaseId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "propertyId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "propertyName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "unitLabel": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "tenantUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "tenantName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "amount": { "type": "number" },
+        "currency": { "type": "string", "minLength": 3, "maxLength": 3, "pattern": "^[A-Z]{3}$" },
+        "method": { "type": "string", "enum": ["bank_transfer", "ewallet", "cash", "check", "card", "other"] },
+        "referenceNumber": { "type": "string", "maxLength": 100 },
+        "paidDate": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "tenantNote": { "type": "string", "maxLength": 400 },
+        "proofUrl": { "type": "string", "maxLength": 600 },
+        "proofFileName": { "type": "string", "maxLength": 160 },
+        "proofMimeType": { "type": "string", "maxLength": 80 },
+        "hasInlineProof": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["pending", "accepted", "rejected"] },
+        "reviewedByUid": { "type": "string", "maxLength": 128 },
+        "reviewedByName": { "type": "string", "maxLength": 100 },
+        "rejectionReason": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "chargeId", "chargeTitle", "leaseId", "propertyId", "propertyName", "unitLabel", "tenantUid", "tenantName", "amount", "currency", "method", "referenceNumber", "paidDate", "tenantNote", "proofUrl", "proofFileName", "proofMimeType", "hasInlineProof", "status", "reviewedByUid", "reviewedByName", "rejectionReason", "createdAt", "updatedAt"]
+    },
+    "ProofAsset": {
+      "title": "ProofAsset",
+      "description": "Compact compressed fallback receipt image stored only when external Storage upload is unavailable.",
+      "type": "object",
+      "properties": {
+        "paymentId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "tenantUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "propertyId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "mimeType": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "dataUrl": { "type": "string", "minLength": 1, "maxLength": 220000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["paymentId", "tenantUid", "propertyId", "mimeType", "dataUrl", "createdAt"]
+    },
+    "AppNotification": {
+      "title": "AppNotification",
+      "description": "In-app notification for due date reminders, charges added, and payment status updates.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "recipientUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "senderUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "senderName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "type": { "type": "string", "enum": ["due_reminder", "payment_submitted", "payment_accepted", "payment_rejected", "charge_added", "announcement"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "body": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "relatedId": { "type": "string", "maxLength": 128 },
+        "read": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "recipientUid", "senderUid", "senderName", "type", "title", "body", "relatedId", "read", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{uid}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User accounts and role assignments. Readable only by owner or verified staff."
+    },
+    "/staffInvites/{inviteCode}": {
+      "schema": { "$ref": "#/entities/StaffInvite" },
+      "description": "Single-use staff credential invites created by owners/admins."
+    },
+    "/properties/{propertyId}": {
+      "schema": { "$ref": "#/entities/Property" },
+      "description": "Managed apartment buildings and payment instructions."
+    },
+    "/leases/{leaseId}": {
+      "schema": { "$ref": "#/entities/Lease" },
+      "description": "Tenant occupancy records per property with varying monthly rent and due day."
+    },
+    "/charges/{chargeId}": {
+      "schema": { "$ref": "#/entities/Charge" },
+      "description": "Monthly rent and custom utility/other charges assigned to tenants."
+    },
+    "/payments/{paymentId}": {
+      "schema": { "$ref": "#/entities/Payment" },
+      "description": "Tenant proof-of-payment submissions and staff verification outcomes."
+    },
+    "/proofAssets/{paymentId}": {
+      "schema": { "$ref": "#/entities/ProofAsset" },
+      "description": "Compact compressed fallback receipt images fetched on-demand by single get."
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/AppNotification" },
+      "description": "Due date alerts, payment status updates, and manager-sent payment reminders."
+    }
+  }
+}

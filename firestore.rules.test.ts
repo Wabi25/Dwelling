@@ -1,0 +1,103 @@
+/**
+ * Firestore Security Rules Verification Spec (Dirty Dozen TDD)
+ * Run with @firebase/rules-unit-testing against the Firestore emulator.
+ */
+
+export const DIRTY_DOZEN_CASES = [
+  {
+    id: 1,
+    name: 'Self-Assigned Owner Role',
+    collection: 'users/attacker_uid',
+    operation: 'create',
+    expected: 'PERMISSION_DENIED',
+    reason: 'Role must be tenant unless bootstrapped verified owner or matched unused staffInvites doc.',
+  },
+  {
+    id: 2,
+    name: 'Email Spoofing Admin',
+    collection: 'properties/prop_1',
+    operation: 'create',
+    expected: 'PERMISSION_DENIED',
+    reason: 'isBootstrappedOwner() strictly requires request.auth.token.email_verified == true.',
+  },
+  {
+    id: 3,
+    name: 'Shadow Ghost Field',
+    collection: 'payments/pay_1',
+    operation: 'create',
+    expected: 'PERMISSION_DENIED',
+    reason: 'isValidPayment enforces strict keys().hasOnly([...]).',
+  },
+  {
+    id: 4,
+    name: 'Cross-Tenant Charge List',
+    collection: 'charges',
+    operation: 'list',
+    expected: 'PERMISSION_DENIED',
+    reason: 'allow list requires tenantUid == request.auth.uid or tenantEmail == token.email or isStaff().',
+  },
+  {
+    id: 5,
+    name: 'Tenant Self-Approving Payment',
+    collection: 'payments/pay_1',
+    operation: 'update',
+    expected: 'PERMISSION_DENIED',
+    reason: 'Only verified staff can update payment status from pending to accepted/rejected.',
+  },
+  {
+    id: 6,
+    name: 'Terminal Outcome Tampering',
+    collection: 'payments/pay_accepted',
+    operation: 'update',
+    expected: 'PERMISSION_DENIED',
+    reason: 'Non-admin managers cannot reopen already accepted/rejected payments.',
+  },
+  {
+    id: 7,
+    name: 'Orphan Charge Creation',
+    collection: 'charges/chg_orphan',
+    operation: 'create',
+    expected: 'PERMISSION_DENIED',
+    reason: 'Rule checks exists(properties/propertyId) and exists(leases/leaseId).',
+  },
+  {
+    id: 8,
+    name: 'ID Poisoning',
+    collection: 'properties/' + 'a'.repeat(300),
+    operation: 'create',
+    expected: 'PERMISSION_DENIED',
+    reason: 'isValidId enforces length 1..128 and ^[a-zA-Z0-9_\\-]+$.',
+  },
+  {
+    id: 9,
+    name: 'Spoofed Timestamp',
+    collection: 'leases/lease_1',
+    operation: 'create',
+    expected: 'PERMISSION_DENIED',
+    reason: 'createdAt and updatedAt must equal request.time.',
+  },
+  {
+    id: 10,
+    name: 'PII Leak Across Tenants',
+    collection: 'users/tenant_b',
+    operation: 'get',
+    expected: 'PERMISSION_DENIED',
+    reason: 'users/{uid} get restricted to self or verified staff.',
+  },
+  {
+    id: 11,
+    name: 'Notification Value Poisoning',
+    collection: 'notifications/notif_1',
+    operation: 'update',
+    expected: 'PERMISSION_DENIED',
+    reason: 'read must be boolean and affectedKeys restricted to [read, updatedAt].',
+  },
+  {
+    id: 12,
+    name: 'Fake Payment for Another Tenant',
+    collection: 'payments/pay_fake',
+    operation: 'create',
+    expected: 'PERMISSION_DENIED',
+    reason: 'incoming().tenantUid must equal request.auth.uid and match charge tenantUid.',
+  },
+];
