@@ -1,0 +1,692 @@
+2026-12-22T03:12:54.7012507Z Current runner version: '2.338.2'
+2026-12-22T03:12:54.7043690Z ##[group]Runner Image Provisioner
+2026-12-22T03:12:54.7044730Z Hosted Compute Agent
+2026-12-22T03:12:54.7045642Z Version: 20261207.648
+2026-12-22T03:12:54.7046403Z Commit: 28fb6ac5947595b6550f32bd231881ac121b6eb5
+2026-12-22T03:12:54.7048006Z Build Date: 2026-12-07T12:11:09Z
+2026-12-22T03:12:54.7048955Z Worker ID: {e9d84765-3886-4796-9f02-85d6c607a13f}
+2026-12-22T03:12:54.7049899Z Region: eastus2
+2026-12-22T03:12:54.7050585Z Cloud: Azure
+2026-12-22T03:12:54.7051398Z ##[endgroup]
+2026-12-22T03:12:54.7053554Z ##[group]Operating System
+2026-12-22T03:12:54.7054480Z Ubuntu
+2026-12-22T03:12:54.7055184Z 26.04.1
+2026-12-22T03:12:54.7055996Z LTS
+2026-12-22T03:12:54.7056660Z ##[endgroup]
+2026-12-22T03:12:54.7057520Z ##[group]Runner Image
+2026-12-22T03:12:54.7058359Z Image: ubuntu-26.04
+2026-12-22T03:12:54.7059135Z Version: 20261214.36.1
+2026-12-22T03:12:54.7060863Z Included Software: https://github.com/actions/runner-images/blob/ubuntu26/20261214.36/images/ubuntu/Ubuntu2604-Readme.md
+2026-12-22T03:12:54.7062960Z Image Release: https://github.com/actions/runner-images/releases/tag/ubuntu26%2F20261214.36
+2026-12-22T03:12:54.7064539Z ##[endgroup]
+2026-12-22T03:12:54.7066031Z ##[group]GITHUB_TOKEN Permissions
+2026-12-22T03:12:54.7068461Z Contents: write
+2026-12-22T03:12:54.7069293Z Metadata: read
+2026-12-22T03:12:54.7070058Z ##[endgroup]
+2026-12-22T03:12:54.7072617Z Secret source: Actions
+2026-12-22T03:12:54.7074060Z Cache mode: write
+2026-12-22T03:12:54.7075197Z Prepare workflow directory
+2026-12-22T03:12:54.7462707Z Prepare all required actions
+2026-12-22T03:12:54.7518959Z Getting action download info
+2026-12-22T03:12:55.0632292Z Download action repository 'actions/checkout@v4' (SHA:11d5960a326750d5838078e36cf38b85af677262)
+2026-12-22T03:12:55.1647243Z Download action repository 'actions/setup-node@v4' (SHA:49933ea5288caeca8642d1e84afbd3f7d6820020)
+2026-12-22T03:12:55.2545700Z Download action repository 'actions/setup-java@v4' (SHA:cf277c60eb25467037889841efdb72551f06f6c3)
+2026-12-22T03:12:55.5349825Z Download action repository 'actions/upload-artifact@v4' (SHA:ea165f8d65b6e75b540449e92b4886f43607fa02)
+2026-12-22T03:12:55.6455393Z Download action repository 'softprops/action-gh-release@v2' (SHA:3bb12739c298aeb8a4eeaf626c5b8d85266b0e65)
+2026-12-22T03:12:55.8528700Z Complete job name: Build & Sign Release APK
+2026-12-22T03:12:55.9283109Z ##[group]Run actions/checkout@v4
+2026-12-22T03:12:55.9284079Z with:
+2026-12-22T03:12:55.9284481Z   repository: Wabi25/Dwelling
+2026-12-22T03:12:55.9287703Z   token: ***
+2026-12-22T03:12:55.9288100Z   ssh-strict: true
+2026-12-22T03:12:55.9288520Z   ssh-user: git
+2026-12-22T03:12:55.9288905Z   persist-credentials: true
+2026-12-22T03:12:55.9289324Z   clean: true
+2026-12-22T03:12:55.9289714Z   sparse-checkout-cone-mode: true
+2026-12-22T03:12:55.9290175Z   fetch-depth: 1
+2026-12-22T03:12:55.9290547Z   fetch-tags: false
+2026-12-22T03:12:55.9290938Z   show-progress: true
+2026-12-22T03:12:55.9291326Z   lfs: false
+2026-12-22T03:12:55.9291676Z   submodules: false
+2026-12-22T03:12:55.9292096Z   set-safe-directory: true
+2026-12-22T03:12:55.9292544Z   allow-unsafe-pr-checkout: false
+2026-12-22T03:12:55.9293130Z ##[endgroup]
+2026-12-22T03:12:56.0239750Z Syncing repository: Wabi25/Dwelling
+2026-12-22T03:12:56.0242282Z ##[group]Getting Git version info
+2026-12-22T03:12:56.0243560Z Working directory is '/home/runner/work/Dwelling/Dwelling'
+2026-12-22T03:12:56.0244930Z [command]/usr/bin/git version
+2026-12-22T03:12:56.0250923Z git version 2.56.1
+2026-12-22T03:12:56.0267561Z ##[endgroup]
+2026-12-22T03:12:56.0280057Z Temporarily overriding HOME='/home/runner/work/_temp/312d292f-a06e-4b27-b6cf-2ca6b121bcae' before making global git config changes
+2026-12-22T03:12:56.0284322Z Adding repository directory to the temporary git global config as a safe directory
+2026-12-22T03:12:56.0285793Z [command]/usr/bin/git config --global --add safe.directory /home/runner/work/Dwelling/Dwelling
+2026-12-22T03:12:56.0342961Z Deleting the contents of '/home/runner/work/Dwelling/Dwelling'
+2026-12-22T03:12:56.0347891Z ##[group]Initializing the repository
+2026-12-22T03:12:56.0352048Z [command]/usr/bin/git init /home/runner/work/Dwelling/Dwelling
+2026-12-22T03:12:56.0598493Z hint: Using 'master' as the name for the initial branch. This default branch name
+2026-12-22T03:12:56.0600558Z hint: will change to "main" in Git 3.0. To configure the initial branch name
+2026-12-22T03:12:56.0601705Z hint: to use in all of your new repositories, which will suppress this warning,
+2026-12-22T03:12:56.0602425Z hint: call:
+2026-12-22T03:12:56.0603113Z hint:
+2026-12-22T03:12:56.0604017Z hint: 	git config --global init.defaultBranch <name>
+2026-12-22T03:12:56.0604826Z hint:
+2026-12-22T03:12:56.0605547Z hint: Names commonly chosen instead of 'master' are 'main', 'trunk' and
+2026-12-22T03:12:56.0606701Z hint: 'development'. The just-created branch can be renamed via this command:
+2026-12-22T03:12:56.0607699Z hint:
+2026-12-22T03:12:56.0608250Z hint: 	git branch -m <name>
+2026-12-22T03:12:56.0608864Z hint:
+2026-12-22T03:12:56.0609721Z hint: Disable this message with "git config set advice.defaultBranchName false"
+2026-12-22T03:12:56.0611032Z Initialized empty Git repository in /home/runner/work/Dwelling/Dwelling/.git/
+2026-12-22T03:12:56.0613658Z [command]/usr/bin/git remote add origin https://github.com/Wabi25/Dwelling
+2026-12-22T03:12:56.0705881Z ##[endgroup]
+2026-12-22T03:12:56.0707477Z ##[group]Disabling automatic garbage collection
+2026-12-22T03:12:56.0720470Z [command]/usr/bin/git config --local gc.auto 0
+2026-12-22T03:12:56.0801794Z ##[endgroup]
+2026-12-22T03:12:56.0802819Z ##[group]Setting up auth
+2026-12-22T03:12:56.0808683Z [command]/usr/bin/git config --local --name-only --get-regexp core\.sshCommand
+2026-12-22T03:12:56.0846497Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :"
+2026-12-22T03:12:56.1223096Z [command]/usr/bin/git config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+2026-12-22T03:12:56.1256325Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :"
+2026-12-22T03:12:56.1505809Z [command]/usr/bin/git config --local --name-only --get-regexp ^includeIf\.gitdir:
+2026-12-22T03:12:56.1538000Z [command]/usr/bin/git submodule foreach --recursive git config --local --show-origin --name-only --get-regexp remote.origin.url
+2026-12-22T03:12:56.1792112Z [command]/usr/bin/git config --local http.https://github.com/.extraheader AUTHORIZATION: basic ***
+2026-12-22T03:12:56.1830860Z ##[endgroup]
+2026-12-22T03:12:56.1831985Z ##[group]Fetching the repository
+2026-12-22T03:12:56.1840045Z [command]/usr/bin/git -c protocol.version=2 fetch --no-tags --prune --no-recurse-submodules --depth=1 origin +4b07de60578c1c0852cced27ffaa9b5da7a98790:refs/remotes/origin/main
+2026-12-22T03:12:56.6041863Z From https://github.com/Wabi25/Dwelling
+2026-12-22T03:12:56.6042924Z  * [new ref]         4b07de60578c1c0852cced27ffaa9b5da7a98790 -> origin/main
+2026-12-22T03:12:56.6052014Z ##[endgroup]
+2026-12-22T03:12:56.6053166Z ##[group]Determining the checkout info
+2026-12-22T03:12:56.6061220Z ##[endgroup]
+2026-12-22T03:12:56.6062112Z [command]/usr/bin/git sparse-checkout disable
+2026-12-22T03:12:56.6104072Z [command]/usr/bin/git config --local --unset-all extensions.worktreeConfig
+2026-12-22T03:12:56.6133945Z ##[group]Checking out the ref
+2026-12-22T03:12:56.6137208Z [command]/usr/bin/git checkout --progress --force -B main refs/remotes/origin/main
+2026-12-22T03:12:56.6377993Z Switched to a new branch 'main'
+2026-12-22T03:12:56.6453990Z branch 'main' set up to track 'origin/main'.
+2026-12-22T03:12:56.6459707Z ##[endgroup]
+2026-12-22T03:12:56.6534750Z [command]/usr/bin/git log -1 --format=%H
+2026-12-22T03:12:56.6561825Z 4b07de60578c1c0852cced27ffaa9b5da7a98790
+2026-12-22T03:12:56.6902698Z ##[group]Run actions/setup-node@v4
+2026-12-22T03:12:56.6904018Z with:
+2026-12-22T03:12:56.6904783Z   node-version: 22
+2026-12-22T03:12:56.6905594Z   always-auth: false
+2026-12-22T03:12:56.6906417Z   check-latest: false
+2026-12-22T03:12:56.6914166Z   token: ***
+2026-12-22T03:12:56.6914941Z ##[endgroup]
+2026-12-22T03:12:57.0095506Z Found in cache @ /opt/hostedtoolcache/node/22.24.0/x64
+2026-12-22T03:12:57.0099650Z (node:2121) [DEP0040] DeprecationWarning: The `punycode` module is deprecated. Please use a userland alternative instead.
+2026-12-22T03:12:57.0103163Z (Use `node --trace-deprecation ...` to show where the warning was created)
+2026-12-22T03:12:57.0106331Z ##[group]Environment details
+2026-12-22T03:12:57.4673078Z node: v22.24.0
+2026-12-22T03:12:57.4674569Z npm: 10.9.9
+2026-12-22T03:12:57.4675613Z yarn: 1.22.22
+2026-12-22T03:12:57.4677663Z ##[endgroup]
+2026-12-22T03:12:57.4932862Z ##[group]Run actions/setup-java@v4
+2026-12-22T03:12:57.4933935Z with:
+2026-12-22T03:12:57.4934636Z   distribution: temurin
+2026-12-22T03:12:57.4935420Z   java-version: 21
+2026-12-22T03:12:57.4936187Z   java-package: jdk
+2026-12-22T03:12:57.4936942Z   check-latest: false
+2026-12-22T03:12:57.4937720Z   server-id: github
+2026-12-22T03:12:57.4938489Z   server-username: GITHUB_ACTOR
+2026-12-22T03:12:57.4939368Z   server-password: GITHUB_TOKEN
+2026-12-22T03:12:57.4940247Z   overwrite-settings: true
+2026-12-22T03:12:57.4941071Z   job-status: success
+2026-12-22T03:12:57.4948212Z   token: ***
+2026-12-22T03:12:57.4948933Z ##[endgroup]
+2026-12-22T03:12:57.6487322Z ##[warning]setup-java v4 is deprecated and will no longer receive updates. Please migrate to actions/setup-java@v5.
+2026-12-22T03:12:57.6497712Z ##[group]Installed distributions
+2026-12-22T03:12:57.6595477Z Resolved Java 21.0.13+2 from tool-cache
+2026-12-22T03:12:57.6596661Z Setting Java 21.0.13+2 as the default
+2026-12-22T03:12:57.6600945Z (node:2154) [DEP0040] DeprecationWarning: The `punycode` module is deprecated. Please use a userland alternative instead.
+2026-12-22T03:12:57.6603562Z (Use `node --trace-deprecation ...` to show where the warning was created)
+2026-12-22T03:12:57.6605399Z Creating toolchains.xml for JDK version 21 from temurin
+2026-12-22T03:12:57.6660990Z Writing to /home/runner/.m2/toolchains.xml
+2026-12-22T03:12:57.6661943Z 
+2026-12-22T03:12:57.6662359Z Java configuration:
+2026-12-22T03:12:57.6663354Z   Distribution: temurin
+2026-12-22T03:12:57.6664244Z   Version: 21.0.13+2
+2026-12-22T03:12:57.6665393Z   Path: /opt/hostedtoolcache/Java_Temurin-Hotspot_jdk/21.0.13-2/x64
+2026-12-22T03:12:57.6666354Z 
+2026-12-22T03:12:57.6667543Z ##[endgroup]
+2026-12-22T03:12:57.6672585Z Creating settings.xml with server-id: github
+2026-12-22T03:12:57.6700805Z Writing to /home/runner/.m2/settings.xml
+2026-12-22T03:12:57.6862187Z ##[group]Run SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+2026-12-22T03:12:57.6863893Z [36;1mSDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"[0m
+2026-12-22T03:12:57.6865188Z [36;1mecho "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"[0m
+2026-12-22T03:12:57.6866415Z [36;1mecho "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"[0m
+2026-12-22T03:12:57.6868116Z [36;1myes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true[0m
+2026-12-22T03:12:57.9546809Z shell: /usr/bin/bash -e {0}
+2026-12-22T03:12:57.9547754Z env:
+2026-12-22T03:12:57.9548789Z   JAVA_HOME: /opt/hostedtoolcache/Java_Temurin-Hotspot_jdk/21.0.13-2/x64
+2026-12-22T03:12:57.9550402Z   JAVA_HOME_21_X64: /opt/hostedtoolcache/Java_Temurin-Hotspot_jdk/21.0.13-2/x64
+2026-12-22T03:12:57.9551739Z ##[endgroup]
+2026-12-22T03:13:05.0688899Z yes: standard output: Broken pipe
+2026-12-22T03:13:05.0854890Z ##[group]Run if [ -f package-lock.json ]; then
+2026-12-22T03:13:05.0855411Z [36;1mif [ -f package-lock.json ]; then[0m
+2026-12-22T03:13:05.0855774Z [36;1m  npm ci --legacy-peer-deps[0m
+2026-12-22T03:13:05.0856072Z [36;1melse[0m
+2026-12-22T03:13:05.0856340Z [36;1m  npm install --legacy-peer-deps[0m
+2026-12-22T03:13:05.0856664Z [36;1mfi[0m
+2026-12-22T03:13:05.0856894Z [36;1mnpm run build[0m
+2026-12-22T03:13:05.0894376Z shell: /usr/bin/bash -e {0}
+2026-12-22T03:13:05.0894616Z env:
+2026-12-22T03:13:05.0894900Z   JAVA_HOME: /opt/hostedtoolcache/Java_Temurin-Hotspot_jdk/21.0.13-2/x64
+2026-12-22T03:13:05.0895319Z   JAVA_HOME_21_X64: /opt/hostedtoolcache/Java_Temurin-Hotspot_jdk/21.0.13-2/x64
+2026-12-22T03:13:05.0895654Z   ANDROID_HOME: /usr/local/lib/android/sdk
+2026-12-22T03:13:05.0895914Z   ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+2026-12-22T03:13:05.0896163Z ##[endgroup]
+2026-12-22T03:13:23.5660960Z npm warn EBADENGINE Unsupported engine {
+2026-12-22T03:13:23.5662156Z npm warn EBADENGINE   package: '@firebase/ai@3.2.0',
+2026-12-22T03:13:23.5663124Z npm warn EBADENGINE   required: { node: '>=24.12.0' },
+2026-12-22T03:13:23.5664296Z npm warn EBADENGINE   current: { node: 'v22.24.0', npm: '10.9.9' }
+2026-12-22T03:13:23.5665018Z npm warn EBADENGINE }
+2026-12-22T03:13:23.5665479Z npm warn EBADENGINE Unsupported engine {
+2026-12-22T03:13:23.5666059Z npm warn EBADENGINE   package: '@firebase/app@0.16.8',
+2026-12-22T03:13:23.5666717Z npm warn EBADENGINE   required: { node: '>=24.12.0' },
+2026-12-22T03:13:23.5667348Z npm warn EBADENGINE   current: { node: 'v22.24.0', npm: '10.9.9' }
+2026-12-22T03:13:23.5667813Z npm warn EBADENGINE }
+2026-12-22T03:13:23.5668272Z npm warn EBADENGINE Unsupported engine {
+2026-12-22T03:13:23.5668859Z npm warn EBADENGINE   package: '@firebase/app-check@0.14.0',
+2026-12-22T03:13:23.5669471Z npm warn EBADENGINE   required: { node: '>=24.12.0' },
+2026-12-22T03:13:23.5670170Z npm warn EBADENGINE   current: { node: 'v22.24.0', npm: '10.9.9' }
+2026-12-22T03:13:23.5670720Z npm warn EBADENGINE }
+2026-12-22T03:13:23.5671167Z npm warn EBADENGINE Unsupported engine {
+2026-12-22T03:13:23.5671754Z npm warn EBADENGINE   package: '@firebase/app-check-compat@0.5.0',
+2026-12-22T03:13:23.5672350Z npm warn EBADENGINE   required: { node: '>=24.12.0' },
+2026-12-22T03:13:23.5674538Z npm warn EBADENGINE   current: { node: 'v22.24.0', npm: '10.9.9' }
+2026-12-22T03:13:23.5675053Z npm warn EBADENGINE }
+2026-12-22T03:13:23.5675535Z npm warn EBADENGINE Unsupported engine {
+2026-12-22T03:13:23.5676094Z npm warn EBADENGINE   package: '@firebase/app-compat@0.5.24',
+2026-12-22T03:13:23.5676692Z npm warn EBADENGINE   required: { node: '>=24.12.0' },
+2026-12-22T03:13:23.5677331Z npm warn EBADENGINE   current: { node: 'v22.24.0', npm: '10.9.9' }
+2026-12-22T03:13:23.5677828Z npm warn EBADENGINE }
+2026-12-22T03:13:23.5678253Z npm warn EBADENGINE Unsupported engine {
+2026-12-22T03:13:23.5678786Z npm warn EBADENGINE   package: '@firebase/auth@1.13.13',
+2026-12-22T03:13:23.5679383Z npm warn EBADENGINE   required: { node: '>=24.12.0' },
+2026-12-22T03:13:23.5680153Z npm warn EBADENGINE   current: { node: 'v22.24.0', npm: '10.9.9' }
+2026-12-22T03:13:23.5680943Z npm warn EBADENGINE }
+2026-12-22T03:13:23.5681362Z npm warn EBADENGINE Unsupported engine {
+2026-12-22T03:13:23.5681956Z npm warn EBADENGINE   package: '@firebase/auth-compat@0.6.18',
+2026-12-22T03:13:23.5682582Z npm warn EBADENGINE   required: { node: '>=24.12.0' },
+2026-12-22T03:13:23.5683407Z npm warn EBADENGINE   current: { node: 'v22.24.0', npm: '10.9.9' }
+2026-12-22T03:13:23.5683905Z npm warn EBADENGINE }
+2026-12-22T03:13:23.5684307Z npm warn EBADENGINE Unsupported engine {
+2026-12-22T03:13:23.5684866Z npm warn EBADENGINE   package: '@firebase/database@1.1.8',
+2026-12-22T03:13:23.5685439Z npm warn EBADENGINE   required: { node: '>=24.12.0' },
+2026-12-22T03:13:23.5686071Z npm warn EBADENGINE   current: { node: 'v22.24.0', npm: '10.9.9' }
+2026-12-22T03:13:23.5686587Z npm warn EBADENGINE }
+2026-12-22T03:13:23.5687375Z npm warn EBADENGINE Unsupported engine {
+2026-12-22T03:13:23.5688200Z npm warn EBADENGINE   package: '@firebase/database-compat@2.1.10',
+2026-12-22T03:13:23.5688834Z npm warn EBADENGINE   required: { node: '>=24.12.0' },
+2026-12-22T03:13:23.5689467Z npm warn EBADENGINE   current: { node: 'v22.24.0', npm: '10.9.9' }
+2026-12-22T03:13:23.5689968Z npm warn EBADENGINE }
+2026-12-22T03:13:23.5690380Z npm warn EBADENGINE Unsupported engine {
+2026-12-22T03:13:23.5690952Z npm warn EBADENGINE   package: '@firebase/firestore@4.21.0',
+2026-12-22T03:13:23.5691791Z npm warn EBADENGINE   required: { node: '>=24.12.0' },
+2026-12-22T03:13:23.5692423Z npm warn EBADENGINE   current: { node: 'v22.24.0', npm: '10.9.9' }
+2026-12-22T03:13:23.5692929Z npm warn EBADENGINE }
+2026-12-22T03:13:23.5693491Z npm warn EBADENGINE Unsupported engine {
+2026-12-22T03:13:23.5694079Z npm warn EBADENGINE   package: '@firebase/firestore-compat@0.4.19',
+2026-12-22T03:13:23.5694721Z npm warn EBADENGINE   required: { node: '>=24.12.0' },
+2026-12-22T03:13:23.5695307Z npm warn EBADENGINE   current: { node: 'v22.24.0', npm: '10.9.9' }
+2026-12-22T03:13:23.5695788Z npm warn EBADENGINE }
+2026-12-22T03:13:23.5696187Z npm warn EBADENGINE Unsupported engine {
+2026-12-22T03:13:23.5696741Z npm warn EBADENGINE   package: '@firebase/functions@0.15.0',
+2026-12-22T03:13:23.5697335Z npm warn EBADENGINE   required: { node: '>=24.12.0' },
+2026-12-22T03:13:23.5697951Z npm warn EBADENGINE   current: { node: 'v22.24.0', npm: '10.9.9' }
+2026-12-22T03:13:23.5698452Z npm warn EBADENGINE }
+2026-12-22T03:13:23.5698882Z npm warn EBADENGINE Unsupported engine {
+2026-12-22T03:13:23.5699422Z npm warn EBADENGINE   package: '@firebase/functions-compat@0.5.1',
+2026-12-22T03:13:23.5700028Z npm warn EBADENGINE   required: { node: '>=24.12.0' },
+2026-12-22T03:13:23.5700636Z npm warn EBADENGINE   current: { node: 'v22.24.0', npm: '10.9.9' }
+2026-12-22T03:13:23.5701116Z npm warn EBADENGINE }
+2026-12-22T03:13:23.5701609Z npm warn EBADENGINE Unsupported engine {
+2026-12-22T03:13:23.5702215Z npm warn EBADENGINE   package: '@firebase/storage@0.14.7',
+2026-12-22T03:13:23.5702818Z npm warn EBADENGINE   required: { node: '>=24.12.0' },
+2026-12-22T03:13:23.5703646Z npm warn EBADENGINE   current: { node: 'v22.24.0', npm: '10.9.9' }
+2026-12-22T03:13:23.5704154Z npm warn EBADENGINE }
+2026-12-22T03:13:23.5704557Z npm warn EBADENGINE Unsupported engine {
+2026-12-22T03:13:23.5705153Z npm warn EBADENGINE   package: '@firebase/storage-compat@0.4.7',
+2026-12-22T03:13:23.5705800Z npm warn EBADENGINE   required: { node: '>=24.12.0' },
+2026-12-22T03:13:23.5706430Z npm warn EBADENGINE   current: { node: 'v22.24.0', npm: '10.9.9' }
+2026-12-22T03:13:23.5706955Z npm warn EBADENGINE }
+2026-12-22T03:13:23.5707358Z npm warn EBADENGINE Unsupported engine {
+2026-12-22T03:13:23.5707895Z npm warn EBADENGINE   package: '@firebase/util@1.15.4',
+2026-12-22T03:13:23.5708475Z npm warn EBADENGINE   required: { node: '>=24.12.0' },
+2026-12-22T03:13:23.5709086Z npm warn EBADENGINE   current: { node: 'v22.24.0', npm: '10.9.9' }
+2026-12-22T03:13:23.5709592Z npm warn EBADENGINE }
+2026-12-22T03:13:23.5710007Z npm warn EBADENGINE Unsupported engine {
+2026-12-22T03:13:23.5710572Z npm warn EBADENGINE   package: '@firebase/component@0.7.6',
+2026-12-22T03:13:23.5711157Z npm warn EBADENGINE   required: { node: '>=24.12.0' },
+2026-12-22T03:13:23.5711757Z npm warn EBADENGINE   current: { node: 'v22.24.0', npm: '10.9.9' }
+2026-12-22T03:13:23.5712216Z npm warn EBADENGINE }
+2026-12-22T03:13:27.0014960Z npm warn deprecated node-domexception@1.0.0: Use your platform's native DOMException instead
+2026-12-22T03:13:27.8671803Z npm warn deprecated glob@11.1.0: Old versions of glob are not supported, and contain widely publicized security vulnerabilities, which have been fixed in the current version. Please update. Support for old versions may be purchased (at exorbitant rates) by contacting i@izs.me
+2026-12-22T03:13:33.5804081Z 
+2026-12-22T03:13:33.5804821Z added 663 packages, and audited 670 packages in 28s
+2026-12-22T03:13:33.5805206Z 
+2026-12-22T03:13:33.5805839Z 149 packages are looking for funding
+2026-12-22T03:13:33.5806250Z   run `npm fund` for details
+2026-12-22T03:13:33.5832879Z 
+2026-12-22T03:13:33.5833563Z 4 moderate severity vulnerabilities
+2026-12-22T03:13:33.5833862Z 
+2026-12-22T03:13:33.5834177Z To address all issues (including breaking changes), run:
+2026-12-22T03:13:33.5834652Z   npm audit fix --force
+2026-12-22T03:13:33.5834860Z 
+2026-12-22T03:13:33.5835036Z Run `npm audit` for details.
+2026-12-22T03:13:33.7261986Z 
+2026-12-22T03:13:33.7262664Z > react-example@0.0.0 build
+2026-12-22T03:13:33.7263083Z > vite build
+2026-12-22T03:13:33.7263418Z 
+2026-12-22T03:13:33.9760463Z [33m(!) Your Vite config uses features that are unsupported by `configLoader: 'native'`, which is planned to become the default in a future major version of Vite:
+2026-12-22T03:13:33.9761635Z   - `__dirname` (vite.config.ts:94:40). Use `import.meta.dirname` instead
+2026-12-22T03:13:33.9762560Z Set `VITE_CONFIG_NATIVE_IGNORE_WARNING=true` to suppress this warning.[39m
+2026-12-22T03:13:33.9978523Z [36mvite v8.4.5 [32mbuilding client environment for production...[36m[39m
+2026-12-22T03:13:34.0055071Z transforming...
+2026-12-22T03:13:34.1707854Z ✓ 2010 modules transformed.
+2026-12-22T03:13:34.2104181Z rendering chunks...
+2026-12-22T03:13:34.3260398Z computing gzip size...
+2026-12-22T03:13:34.3394651Z dist/registerSW.js                0.13 kB
+2026-12-22T03:13:34.3395169Z dist/manifest.webmanifest         0.58 kB
+2026-12-22T03:13:34.3395891Z dist/index.html                   2.05 kB │ gzip:   0.86 kB
+2026-12-22T03:13:34.3396467Z dist/assets/index-DIZi19JE.css   38.48 kB │ gzip:   7.68 kB
+2026-12-22T03:13:34.3396915Z dist/assets/index-BHDfps3q.js   997.86 kB │ gzip: 290.37 kB
+2026-12-22T03:13:34.3397123Z 
+2026-12-22T03:13:34.3400290Z [33m[plugin builtin:vite-reporter] 
+2026-12-22T03:13:34.3400682Z (!) Some chunks are larger than 500 kB after minification. Consider:
+2026-12-22T03:13:34.3401079Z - Using dynamic import() to code-split the application
+2026-12-22T03:13:34.3401755Z - Use build.rolldownOptions.output.codeSplitting to improve chunking: https://rolldown.rs/reference/OutputOptions.codeSplitting
+2026-12-22T03:13:34.3402491Z - Adjust chunk size limit for this warning via build.chunkSizeWarningLimit.[39m
+2026-12-22T03:13:34.3408400Z [32m✓ built in 342ms[39m
+2026-12-22T03:13:35.9848873Z 
+2026-12-22T03:13:35.9849973Z [36mPWA v2.0.0[39m
+2026-12-22T03:13:35.9850521Z mode      [35mgenerateSW[39m
+2026-12-22T03:13:35.9851086Z precache  [32m18 entries[39m [2m(3824.59 KiB)[22m
+2026-12-22T03:13:35.9851627Z files generated
+2026-12-22T03:13:35.9852035Z   [2mdist/sw.js[22m
+2026-12-22T03:13:35.9852412Z   [2mdist/workbox-835c8c05.js[22m
+2026-12-22T03:13:36.0917550Z ##[group]Run npm install --no-save --legacy-peer-deps @capacitor/core @capacitor/cli @capacitor/android
+2026-12-22T03:13:36.0918598Z [36;1mnpm install --no-save --legacy-peer-deps @capacitor/core @capacitor/cli @capacitor/android[0m
+2026-12-22T03:13:36.0919238Z [36;1mnpx cap add android[0m
+2026-12-22T03:13:36.0919579Z [36;1mnpx cap sync android[0m
+2026-12-22T03:13:36.0966550Z shell: /usr/bin/bash -e {0}
+2026-12-22T03:13:36.0966892Z env:
+2026-12-22T03:13:36.0967309Z   JAVA_HOME: /opt/hostedtoolcache/Java_Temurin-Hotspot_jdk/21.0.13-2/x64
+2026-12-22T03:13:36.0968005Z   JAVA_HOME_21_X64: /opt/hostedtoolcache/Java_Temurin-Hotspot_jdk/21.0.13-2/x64
+2026-12-22T03:13:36.0968553Z   ANDROID_HOME: /usr/local/lib/android/sdk
+2026-12-22T03:13:36.0968971Z   ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+2026-12-22T03:13:36.0969383Z ##[endgroup]
+2026-12-22T03:13:37.7466771Z npm warn EBADENGINE Unsupported engine {
+2026-12-22T03:13:37.7470755Z npm warn EBADENGINE   package: '@firebase/ai@3.2.0',
+2026-12-22T03:13:37.7471137Z npm warn EBADENGINE   required: { node: '>=24.12.0' },
+2026-12-22T03:13:37.7471539Z npm warn EBADENGINE   current: { node: 'v22.24.0', npm: '10.9.9' }
+2026-12-22T03:13:37.7471882Z npm warn EBADENGINE }
+2026-12-22T03:13:37.7472261Z npm warn EBADENGINE Unsupported engine {
+2026-12-22T03:13:37.7472729Z npm warn EBADENGINE   package: '@firebase/app@0.16.8',
+2026-12-22T03:13:37.7473102Z npm warn EBADENGINE   required: { node: '>=24.12.0' },
+2026-12-22T03:13:37.7473655Z npm warn EBADENGINE   current: { node: 'v22.24.0', npm: '10.9.9' }
+2026-12-22T03:13:37.7473972Z npm warn EBADENGINE }
+2026-12-22T03:13:37.7474236Z npm warn EBADENGINE Unsupported engine {
+2026-12-22T03:13:37.7474744Z npm warn EBADENGINE   package: '@firebase/app-check@0.14.0',
+2026-12-22T03:13:37.7475234Z npm warn EBADENGINE   required: { node: '>=24.12.0' },
+2026-12-22T03:13:37.7476134Z npm warn EBADENGINE   current: { node: 'v22.24.0', npm: '10.9.9' }
+2026-12-22T03:13:37.7476565Z npm warn EBADENGINE }
+2026-12-22T03:13:37.7476968Z npm warn EBADENGINE Unsupported engine {
+2026-12-22T03:13:37.7477486Z npm warn EBADENGINE   package: '@firebase/app-check-compat@0.5.0',
+2026-12-22T03:13:37.7478017Z npm warn EBADENGINE   required: { node: '>=24.12.0' },
+2026-12-22T03:13:37.7478536Z npm warn EBADENGINE   current: { node: 'v22.24.0', npm: '10.9.9' }
+2026-12-22T03:13:37.7478983Z npm warn EBADENGINE }
+2026-12-22T03:13:37.7484283Z npm warn EBADENGINE Unsupported engine {
+2026-12-22T03:13:37.7484999Z npm warn EBADENGINE   package: '@firebase/app-compat@0.5.24',
+2026-12-22T03:13:37.7485673Z npm warn EBADENGINE   required: { node: '>=24.12.0' },
+2026-12-22T03:13:37.7486402Z npm warn EBADENGINE   current: { node: 'v22.24.0', npm: '10.9.9' }
+2026-12-22T03:13:37.7486984Z npm warn EBADENGINE }
+2026-12-22T03:13:37.7487470Z npm warn EBADENGINE Unsupported engine {
+2026-12-22T03:13:37.7488135Z npm warn EBADENGINE   package: '@firebase/auth@1.13.13',
+2026-12-22T03:13:37.7488796Z npm warn EBADENGINE   required: { node: '>=24.12.0' },
+2026-12-22T03:13:37.7489507Z npm warn EBADENGINE   current: { node: 'v22.24.0', npm: '10.9.9' }
+2026-12-22T03:13:37.7490072Z npm warn EBADENGINE }
+2026-12-22T03:13:37.7490532Z npm warn EBADENGINE Unsupported engine {
+2026-12-22T03:13:37.7491185Z npm warn EBADENGINE   package: '@firebase/auth-compat@0.6.18',
+2026-12-22T03:13:37.7491859Z npm warn EBADENGINE   required: { node: '>=24.12.0' },
+2026-12-22T03:13:37.7492536Z npm warn EBADENGINE   current: { node: 'v22.24.0', npm: '10.9.9' }
+2026-12-22T03:13:37.7493064Z npm warn EBADENGINE }
+2026-12-22T03:13:37.7494511Z npm warn EBADENGINE Unsupported engine {
+2026-12-22T03:13:37.7495096Z npm warn EBADENGINE   package: '@firebase/component@0.7.6',
+2026-12-22T03:13:37.7495683Z npm warn EBADENGINE   required: { node: '>=24.12.0' },
+2026-12-22T03:13:37.7496290Z npm warn EBADENGINE   current: { node: 'v22.24.0', npm: '10.9.9' }
+2026-12-22T03:13:37.7496784Z npm warn EBADENGINE }
+2026-12-22T03:13:37.7497177Z npm warn EBADENGINE Unsupported engine {
+2026-12-22T03:13:37.7498028Z npm warn EBADENGINE   package: '@firebase/database@1.1.8',
+2026-12-22T03:13:37.7498628Z npm warn EBADENGINE   required: { node: '>=24.12.0' },
+2026-12-22T03:13:37.7499233Z npm warn EBADENGINE   current: { node: 'v22.24.0', npm: '10.9.9' }
+2026-12-22T03:13:37.7499710Z npm warn EBADENGINE }
+2026-12-22T03:13:37.7500101Z npm warn EBADENGINE Unsupported engine {
+2026-12-22T03:13:37.7500689Z npm warn EBADENGINE   package: '@firebase/database-compat@2.1.10',
+2026-12-22T03:13:37.7501321Z npm warn EBADENGINE   required: { node: '>=24.12.0' },
+2026-12-22T03:13:37.7501931Z npm warn EBADENGINE   current: { node: 'v22.24.0', npm: '10.9.9' }
+2026-12-22T03:13:37.7502400Z npm warn EBADENGINE }
+2026-12-22T03:13:37.7502776Z npm warn EBADENGINE Unsupported engine {
+2026-12-22T03:13:37.7503459Z npm warn EBADENGINE   package: '@firebase/firestore@4.21.0',
+2026-12-22T03:13:37.7503978Z npm warn EBADENGINE   required: { node: '>=24.12.0' },
+2026-12-22T03:13:37.7504531Z npm warn EBADENGINE   current: { node: 'v22.24.0', npm: '10.9.9' }
+2026-12-22T03:13:37.7504982Z npm warn EBADENGINE }
+2026-12-22T03:13:37.7505348Z npm warn EBADENGINE Unsupported engine {
+2026-12-22T03:13:37.7505929Z npm warn EBADENGINE   package: '@firebase/firestore-compat@0.4.19',
+2026-12-22T03:13:37.7506504Z npm warn EBADENGINE   required: { node: '>=24.12.0' },
+2026-12-22T03:13:37.7507074Z npm warn EBADENGINE   current: { node: 'v22.24.0', npm: '10.9.9' }
+2026-12-22T03:13:37.7507517Z npm warn EBADENGINE }
+2026-12-22T03:13:37.7507866Z npm warn EBADENGINE Unsupported engine {
+2026-12-22T03:13:37.7508363Z npm warn EBADENGINE   package: '@firebase/functions@0.15.0',
+2026-12-22T03:13:37.7508888Z npm warn EBADENGINE   required: { node: '>=24.12.0' },
+2026-12-22T03:13:37.7509457Z npm warn EBADENGINE   current: { node: 'v22.24.0', npm: '10.9.9' }
+2026-12-22T03:13:37.7509925Z npm warn EBADENGINE }
+2026-12-22T03:13:37.7510576Z npm warn EBADENGINE Unsupported engine {
+2026-12-22T03:13:37.7511109Z npm warn EBADENGINE   package: '@firebase/functions-compat@0.5.1',
+2026-12-22T03:13:37.7511709Z npm warn EBADENGINE   required: { node: '>=24.12.0' },
+2026-12-22T03:13:37.7512295Z npm warn EBADENGINE   current: { node: 'v22.24.0', npm: '10.9.9' }
+2026-12-22T03:13:37.7512767Z npm warn EBADENGINE }
+2026-12-22T03:13:37.7513145Z npm warn EBADENGINE Unsupported engine {
+2026-12-22T03:13:37.7513847Z npm warn EBADENGINE   package: '@firebase/storage@0.14.7',
+2026-12-22T03:13:37.7514418Z npm warn EBADENGINE   required: { node: '>=24.12.0' },
+2026-12-22T03:13:37.7515019Z npm warn EBADENGINE   current: { node: 'v22.24.0', npm: '10.9.9' }
+2026-12-22T03:13:37.7515495Z npm warn EBADENGINE }
+2026-12-22T03:13:37.7515888Z npm warn EBADENGINE Unsupported engine {
+2026-12-22T03:13:37.7516456Z npm warn EBADENGINE   package: '@firebase/storage-compat@0.4.7',
+2026-12-22T03:13:37.7517046Z npm warn EBADENGINE   required: { node: '>=24.12.0' },
+2026-12-22T03:13:37.7517635Z npm warn EBADENGINE   current: { node: 'v22.24.0', npm: '10.9.9' }
+2026-12-22T03:13:37.7518104Z npm warn EBADENGINE }
+2026-12-22T03:13:37.7518496Z npm warn EBADENGINE Unsupported engine {
+2026-12-22T03:13:37.7519024Z npm warn EBADENGINE   package: '@firebase/util@1.15.4',
+2026-12-22T03:13:37.7519574Z npm warn EBADENGINE   required: { node: '>=24.12.0' },
+2026-12-22T03:13:37.7520179Z npm warn EBADENGINE   current: { node: 'v22.24.0', npm: '10.9.9' }
+2026-12-22T03:13:37.7520656Z npm warn EBADENGINE }
+2026-12-22T03:13:39.0384461Z 
+2026-12-22T03:13:39.0385156Z added 63 packages, and audited 733 packages in 3s
+2026-12-22T03:13:39.0385524Z 
+2026-12-22T03:13:39.0385751Z 156 packages are looking for funding
+2026-12-22T03:13:39.0386148Z   run `npm fund` for details
+2026-12-22T03:13:39.0612210Z 
+2026-12-22T03:13:39.0612895Z 9 vulnerabilities (4 moderate, 5 high)
+2026-12-22T03:13:39.0613378Z 
+2026-12-22T03:13:39.0613709Z To address issues that do not require attention, run:
+2026-12-22T03:13:39.0614177Z   npm audit fix
+2026-12-22T03:13:39.0614357Z 
+2026-12-22T03:13:39.0614662Z To address all issues (including breaking changes), run:
+2026-12-22T03:13:39.0615609Z   npm audit fix --force
+2026-12-22T03:13:39.0615849Z 
+2026-12-22T03:13:39.0616012Z Run `npm audit` for details.
+2026-12-22T03:13:39.5459123Z ✔ Adding native android project in android in 29.23ms
+2026-12-22T03:13:39.5459663Z ✔ add in 29.55ms
+2026-12-22T03:13:39.5783892Z ✔ Copying web assets from dist to android/app/src/main/assets/public in 4.95ms
+2026-12-22T03:13:39.5787873Z ✔ Creating capacitor.config.json in android/app/src/main/assets in 297.96μs
+2026-12-22T03:13:39.5865078Z ✔ copy android in 25.19ms
+2026-12-22T03:13:39.6002019Z ✔ Updating Android plugins in 4.26ms
+2026-12-22T03:13:39.6122442Z ✔ update android in 20.79ms
+2026-12-22T03:13:39.6179791Z ✔ Syncing Gradle in 197.83μs
+2026-12-22T03:13:39.6193400Z [success] android platform added!
+2026-12-22T03:13:39.6193925Z Follow the Developer Workflow guide to get building:
+2026-12-22T03:13:39.6194522Z https://capacitorjs.com/docs/basics/workflow
+2026-12-22T03:13:40.0380570Z ✔ Copying web assets from dist to android/app/src/main/assets/public in 8.13ms
+2026-12-22T03:13:40.0387445Z ✔ Creating capacitor.config.json in android/app/src/main/assets in 473.33μs
+2026-12-22T03:13:40.0460084Z ✔ copy android in 26.82ms
+2026-12-22T03:13:40.0615240Z ✔ Updating Android plugins in 4.21ms
+2026-12-22T03:13:40.0816585Z ✔ update android in 29.04ms
+2026-12-22T03:13:40.0878405Z [info] Sync finished in 0.083s
+2026-12-22T03:13:40.1141106Z ##[group]Run if [ -f "public/pwa-512x512.png" ]; then
+2026-12-22T03:13:40.1141468Z [36;1mif [ -f "public/pwa-512x512.png" ]; then[0m
+2026-12-22T03:13:40.1141871Z [36;1m  cp public/pwa-512x512.png android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png || true[0m
+2026-12-22T03:13:40.1142449Z [36;1m  cp public/pwa-maskable-512x512.png android/app/src/main/res/mipmap-xxxhdpi/ic_launcher_round.png || true[0m
+2026-12-22T03:13:40.1142850Z [36;1mfi[0m
+2026-12-22T03:13:40.1177828Z shell: /usr/bin/bash -e {0}
+2026-12-22T03:13:40.1178063Z env:
+2026-12-22T03:13:40.1178327Z   JAVA_HOME: /opt/hostedtoolcache/Java_Temurin-Hotspot_jdk/21.0.13-2/x64
+2026-12-22T03:13:40.1178728Z   JAVA_HOME_21_X64: /opt/hostedtoolcache/Java_Temurin-Hotspot_jdk/21.0.13-2/x64
+2026-12-22T03:13:40.1179070Z   ANDROID_HOME: /usr/local/lib/android/sdk
+2026-12-22T03:13:40.1179322Z   ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+2026-12-22T03:13:40.1179560Z ##[endgroup]
+2026-12-22T03:13:40.1296709Z ##[group]Run if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
+2026-12-22T03:13:40.1297075Z [36;1mif [ -z "$ANDROID_KEYSTORE_BASE64" ]; then[0m
+2026-12-22T03:13:40.1297468Z [36;1m  echo "ERROR: ANDROID_KEYSTORE_BASE64 secret is not configured. See ANDROID_APK_GUIDE.md."[0m
+2026-12-22T03:13:40.1297983Z [36;1m  exit 1[0m
+2026-12-22T03:13:40.1298163Z [36;1mfi[0m
+2026-12-22T03:13:40.1298481Z [36;1mecho "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > android/app/release.keystore[0m
+2026-12-22T03:13:40.1298949Z [36;1mecho "sdk.dir=$ANDROID_HOME" > android/local.properties[0m
+2026-12-22T03:13:40.1300235Z [36;1mprintf '\nandroid {\n    signingConfigs {\n        release {\n            storeFile file("release.keystore")\n            storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD")\n            keyAlias System.getenv("ANDROID_KEY_ALIAS")\n            keyPassword System.getenv("ANDROID_KEY_PASSWORD")\n        }\n    }\n    buildTypes {\n        release {\n            signingConfig signingConfigs.release\n            minifyEnabled false\n        }\n    }\n}\n' >> android/app/build.gradle[0m
+2026-12-22T03:13:40.1301410Z [36;1mcd android[0m
+2026-12-22T03:13:40.1301611Z [36;1mchmod +x gradlew[0m
+2026-12-22T03:13:40.1301843Z [36;1m./gradlew assembleRelease --no-daemon[0m
+2026-12-22T03:13:40.1302203Z [36;1mmv app/build/outputs/apk/release/app-release.apk ../Dwelling-release.apk[0m
+2026-12-22T03:13:40.1302558Z [36;1mrm -f app/release.keystore[0m
+2026-12-22T03:13:40.1334689Z shell: /usr/bin/bash -e {0}
+2026-12-22T03:13:40.1334930Z env:
+2026-12-22T03:13:40.1335197Z   JAVA_HOME: /opt/hostedtoolcache/Java_Temurin-Hotspot_jdk/21.0.13-2/x64
+2026-12-22T03:13:40.1335601Z   JAVA_HOME_21_X64: /opt/hostedtoolcache/Java_Temurin-Hotspot_jdk/21.0.13-2/x64
+2026-12-22T03:13:40.1335950Z   ANDROID_HOME: /usr/local/lib/android/sdk
+2026-12-22T03:13:40.1336210Z   ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+2026-12-22T03:13:40.1350246Z   ANDROID_KEYSTORE_BASE64: ***
+2026-12-22T03:13:40.1350531Z   ANDROID_KEYSTORE_PASSWORD: ***
+2026-12-22T03:13:40.1350773Z   ANDROID_KEY_ALIAS: *** 
+2026-12-22T03:13:40.1350989Z   ANDROID_KEY_PASSWORD: ***
+2026-12-22T03:13:40.1351202Z ##[endgroup]
+2026-12-22T03:13:40.2293616Z Downloading https://services.gradle.org/distributions/gradle-8.14.3-all.zip
+2026-12-22T03:13:41.9948830Z .....................10%.....................20%......................30%.....................40%......................50%.....................60%.....................70%......................80%.....................90%......................100%
+2026-12-22T03:13:45.2760851Z 
+2026-12-22T03:13:45.2761801Z Welcome to Gradle 8.14.3!
+2026-12-22T03:13:45.2762534Z 
+2026-12-22T03:13:45.2763340Z Here are the highlights of this release:
+2026-12-22T03:13:45.2763941Z  - Java 24 support
+2026-12-22T03:13:45.2764491Z  - GraalVM Native Image toolchain selection
+2026-12-22T03:13:45.2765115Z  - Enhancements to test reporting
+2026-12-22T03:13:45.2765619Z  - Build Authoring improvements
+2026-12-22T03:13:45.2765994Z 
+2026-12-22T03:13:45.2766461Z For more details see https://docs.gradle.org/8.14.3/release-notes.html
+2026-12-22T03:13:45.2766945Z 
+2026-12-22T03:13:45.3775122Z To honour the JVM settings for this build a single-use Daemon process will be forked. For more on this, please refer to https://docs.gradle.org/8.14.3/userguide/gradle_daemon.html#sec:disabling_the_daemon in the Gradle documentation.
+2026-12-22T03:13:46.4758180Z Daemon will be stopped at the end of the build 
+2026-12-22T03:14:08.9760279Z 
+2026-12-22T03:14:08.9769317Z > Configure project :app
+2026-12-22T03:14:08.9776783Z WARNING: Using flatDir should be avoided because it doesn't support any meta-data formats.
+2026-12-22T03:14:20.2756803Z 
+2026-12-22T03:14:20.2758007Z > Configure project :capacitor-cordova-android-plugins
+2026-12-22T03:14:20.2759164Z WARNING: Using flatDir should be avoided because it doesn't support any meta-data formats.
+2026-12-22T03:14:21.5755312Z 
+2026-12-22T03:14:21.5756336Z > Task :app:preBuild UP-TO-DATE
+2026-12-22T03:14:21.7163485Z > Task :app:preReleaseBuild UP-TO-DATE
+2026-12-22T03:14:21.8755346Z > Task :app:mergeReleaseJniLibFolders
+2026-12-22T03:14:21.8755966Z > Task :capacitor-android:preBuild UP-TO-DATE
+2026-12-22T03:14:21.8756533Z > Task :capacitor-android:preReleaseBuild UP-TO-DATE
+2026-12-22T03:14:21.8758014Z > Task :capacitor-android:mergeReleaseJniLibFolders
+2026-12-22T03:14:21.8758618Z > Task :capacitor-android:mergeReleaseNativeLibs NO-SOURCE
+2026-12-22T03:14:21.8759255Z > Task :capacitor-cordova-android-plugins:preBuild UP-TO-DATE
+2026-12-22T03:14:21.8759758Z > Task :capacitor-cordova-android-plugins:preReleaseBuild UP-TO-DATE
+2026-12-22T03:14:21.8760166Z > Task :capacitor-android:copyReleaseJniLibsProjectOnly
+2026-12-22T03:14:21.8760582Z > Task :capacitor-cordova-android-plugins:mergeReleaseJniLibFolders
+2026-12-22T03:14:21.8761052Z > Task :capacitor-cordova-android-plugins:mergeReleaseNativeLibs NO-SOURCE
+2026-12-22T03:14:21.8761524Z > Task :capacitor-cordova-android-plugins:copyReleaseJniLibsProjectOnly
+2026-12-22T03:14:21.8761940Z > Task :capacitor-android:generateReleaseResValues
+2026-12-22T03:14:25.4758296Z > Task :app:mergeReleaseNativeLibs NO-SOURCE
+2026-12-22T03:14:25.4759362Z > Task :app:stripReleaseDebugSymbols NO-SOURCE
+2026-12-22T03:14:25.4760105Z > Task :app:extractReleaseNativeSymbolTables NO-SOURCE
+2026-12-22T03:14:25.4760885Z > Task :app:mergeReleaseNativeDebugMetadata NO-SOURCE
+2026-12-22T03:14:25.4761593Z > Task :capacitor-android:generateReleaseResources
+2026-12-22T03:14:25.5755996Z > Task :capacitor-android:packageReleaseResources
+2026-12-22T03:14:25.5757093Z > Task :capacitor-android:processReleaseNavigationResources
+2026-12-22T03:14:26.6825277Z > Task :capacitor-cordova-android-plugins:generateReleaseResValues
+2026-12-22T03:14:26.6826106Z > Task :capacitor-cordova-android-plugins:generateReleaseResources
+2026-12-22T03:14:26.6826735Z > Task :capacitor-android:javaPreCompileRelease
+2026-12-22T03:14:26.6827389Z > Task :capacitor-cordova-android-plugins:packageReleaseResources
+2026-12-22T03:14:26.6828213Z > Task :capacitor-cordova-android-plugins:processReleaseNavigationResources
+2026-12-22T03:14:26.6828969Z > Task :capacitor-cordova-android-plugins:javaPreCompileRelease
+2026-12-22T03:14:26.6829716Z > Task :capacitor-cordova-android-plugins:parseReleaseLocalResources
+2026-12-22T03:14:26.9761398Z > Task :capacitor-android:parseReleaseLocalResources
+2026-12-22T03:14:26.9762825Z > Task :app:checkReleaseDuplicateClasses
+2026-12-22T03:14:26.9763992Z > Task :app:javaPreCompileRelease
+2026-12-22T03:14:26.9764864Z > Task :capacitor-android:writeReleaseAarMetadata
+2026-12-22T03:14:26.9765574Z > Task :capacitor-cordova-android-plugins:writeReleaseAarMetadata
+2026-12-22T03:14:26.9768179Z > Task :capacitor-cordova-android-plugins:generateReleaseRFile
+2026-12-22T03:14:26.9768965Z > Task :capacitor-android:generateReleaseRFile
+2026-12-22T03:14:27.0765817Z > Task :app:processReleaseNavigationResources
+2026-12-22T03:14:31.4755647Z 
+2026-12-22T03:14:31.4756979Z Note: Some input files use unchecked or unsafe operations.
+2026-12-22T03:14:31.4757647Z > Task :capacitor-android:compileReleaseJavaWithJavac
+2026-12-22T03:14:31.4758659Z Note: Recompile with -Xlint:unchecked for details.
+2026-12-22T03:14:33.4772639Z 
+2026-12-22T03:14:33.4776810Z > Task :capacitor-cordova-android-plugins:compileReleaseJavaWithJavac NO-SOURCE
+2026-12-22T03:14:33.4777986Z > Task :capacitor-cordova-android-plugins:bundleLibRuntimeToDirRelease
+2026-12-22T03:14:33.4778863Z > Task :capacitor-android:bundleLibRuntimeToDirRelease
+2026-12-22T03:14:33.5765783Z > Task :app:checkReleaseAarMetadata
+2026-12-22T03:14:33.8764681Z > Task :app:generateReleaseResValues
+2026-12-22T03:14:33.8794838Z > Task :app:compileReleaseNavigationResources
+2026-12-22T03:14:33.9759714Z > Task :app:mapReleaseSourceSetPaths
+2026-12-22T03:14:33.9766803Z > Task :app:generateReleaseResources
+2026-12-22T03:14:34.6765056Z > Task :app:packageReleaseResources
+2026-12-22T03:14:35.4759667Z > Task :app:parseReleaseLocalResources
+2026-12-22T03:14:35.4785053Z > Task :app:createReleaseCompatibleScreenManifests
+2026-12-22T03:14:35.4814387Z > Task :app:extractDeepLinksRelease
+2026-12-22T03:14:35.4815542Z > Task :capacitor-android:extractDeepLinksRelease
+2026-12-22T03:14:35.5794920Z > Task :capacitor-cordova-android-plugins:extractDeepLinksRelease
+2026-12-22T03:14:35.6782579Z > Task :capacitor-android:processReleaseManifest
+2026-12-22T03:14:35.6797773Z > Task :capacitor-cordova-android-plugins:processReleaseManifest
+2026-12-22T03:14:35.7777218Z > Task :app:mergeReleaseResources
+2026-12-22T03:14:35.7804470Z > Task :capacitor-android:compileReleaseLibraryResources
+2026-12-22T03:14:35.9765090Z > Task :app:processReleaseMainManifest
+2026-12-22T03:14:36.3765102Z > Task :app:processReleaseManifest
+2026-12-22T03:14:36.3781419Z > Task :capacitor-cordova-android-plugins:compileReleaseLibraryResources
+2026-12-22T03:14:36.3815673Z > Task :app:processReleaseManifestForPackage
+2026-12-22T03:14:37.0815114Z > Task :capacitor-cordova-android-plugins:bundleLibCompileToJarRelease
+2026-12-22T03:14:37.0874729Z > Task :app:desugarReleaseFileDependencies
+2026-12-22T03:14:37.0884199Z > Task :app:mergeReleaseStartupProfile
+2026-12-22T03:14:37.6774710Z > Task :app:processReleaseResources
+2026-12-22T03:14:37.6794640Z > Task :capacitor-android:bundleLibCompileToJarRelease
+2026-12-22T03:14:53.2781163Z > Task :app:compileReleaseJavaWithJavac
+2026-12-22T03:14:53.6754581Z > Task :app:dexBuilderRelease
+2026-12-22T03:14:53.6794486Z > Task :capacitor-android:prepareReleaseArtProfile
+2026-12-22T03:14:53.6795679Z > Task :capacitor-cordova-android-plugins:prepareReleaseArtProfile
+2026-12-22T03:14:53.7766102Z > Task :capacitor-cordova-android-plugins:bundleLibRuntimeToJarRelease
+2026-12-22T03:14:53.7767185Z > Task :app:mergeReleaseArtProfile
+2026-12-22T03:14:53.7794626Z > Task :capacitor-android:bundleLibRuntimeToJarRelease
+2026-12-22T03:14:53.7814290Z > Task :app:mergeReleaseShaders
+2026-12-22T03:14:53.7854271Z > Task :app:compileReleaseShaders NO-SOURCE
+2026-12-22T03:14:53.7874023Z > Task :app:generateReleaseAssets UP-TO-DATE
+2026-12-22T03:14:53.7874945Z > Task :capacitor-android:mergeReleaseShaders
+2026-12-22T03:14:53.7904624Z > Task :capacitor-android:compileReleaseShaders NO-SOURCE
+2026-12-22T03:14:53.7934066Z > Task :capacitor-android:generateReleaseAssets UP-TO-DATE
+2026-12-22T03:14:53.8761356Z > Task :capacitor-android:mergeReleaseAssets
+2026-12-22T03:14:53.8806064Z > Task :capacitor-cordova-android-plugins:mergeReleaseShaders
+2026-12-22T03:14:53.8835386Z > Task :capacitor-cordova-android-plugins:compileReleaseShaders NO-SOURCE
+2026-12-22T03:14:53.8840903Z > Task :capacitor-cordova-android-plugins:generateReleaseAssets UP-TO-DATE
+2026-12-22T03:14:53.8854281Z > Task :capacitor-cordova-android-plugins:mergeReleaseAssets
+2026-12-22T03:14:54.0764461Z > Task :app:mergeReleaseAssets
+2026-12-22T03:14:54.2756478Z > Task :app:extractReleaseVersionControlInfo
+2026-12-22T03:14:54.2794753Z > Task :app:extractProguardFiles
+2026-12-22T03:14:54.2795641Z > Task :app:compressReleaseAssets
+2026-12-22T03:14:54.3756038Z > Task :capacitor-android:processReleaseJavaRes
+2026-12-22T03:14:54.3773920Z > Task :capacitor-android:createFullJarRelease
+2026-12-22T03:14:54.3786923Z > Task :capacitor-android:extractProguardFiles
+2026-12-22T03:14:55.4756537Z > Task :capacitor-android:generateReleaseLintModel
+2026-12-22T03:14:55.5785583Z > Task :app:mergeReleaseGlobalSynthetics
+2026-12-22T03:14:55.5804153Z > Task :capacitor-cordova-android-plugins:processReleaseJavaRes NO-SOURCE
+2026-12-22T03:14:55.5805333Z > Task :capacitor-android:prepareLintJarForPublish
+2026-12-22T03:14:55.5834072Z > Task :capacitor-cordova-android-plugins:createFullJarRelease
+2026-12-22T03:14:55.5864090Z > Task :capacitor-cordova-android-plugins:extractProguardFiles
+2026-12-22T03:14:56.0756159Z > Task :app:mergeExtDexRelease
+2026-12-22T03:14:57.1769557Z > Task :capacitor-cordova-android-plugins:generateReleaseLintModel
+2026-12-22T03:14:57.1794533Z > Task :capacitor-cordova-android-plugins:prepareLintJarForPublish
+2026-12-22T03:14:57.1824284Z > Task :capacitor-android:checkReleaseAarMetadata
+2026-12-22T03:14:57.2770097Z > Task :app:generateReleaseLintVitalReportModel
+2026-12-22T03:14:57.2771310Z > Task :capacitor-android:stripReleaseDebugSymbols NO-SOURCE
+2026-12-22T03:14:57.2772461Z > Task :capacitor-android:copyReleaseJniLibsProjectAndLocalJars
+2026-12-22T03:14:57.2773454Z > Task :capacitor-android:extractDeepLinksForAarRelease
+2026-12-22T03:14:58.8756252Z > Task :app:mergeDexRelease
+2026-12-22T03:15:01.4794724Z > Task :capacitor-android:extractReleaseAnnotations
+2026-12-22T03:15:01.4824646Z > Task :capacitor-android:mergeReleaseGeneratedProguardFiles
+2026-12-22T03:15:01.4857498Z > Task :capacitor-android:mergeReleaseConsumerProguardFiles
+2026-12-22T03:15:01.5764678Z > Task :capacitor-cordova-android-plugins:stripReleaseDebugSymbols NO-SOURCE
+2026-12-22T03:15:01.5875685Z > Task :capacitor-cordova-android-plugins:checkReleaseAarMetadata
+2026-12-22T03:15:01.5904705Z > Task :capacitor-cordova-android-plugins:copyReleaseJniLibsProjectAndLocalJars
+2026-12-22T03:15:01.5934543Z > Task :capacitor-cordova-android-plugins:extractDeepLinksForAarRelease
+2026-12-22T03:15:01.6755091Z > Task :capacitor-android:mergeReleaseJavaResource
+2026-12-22T03:15:01.8774636Z > Task :app:compileReleaseArtProfile
+2026-12-22T03:15:01.8804644Z > Task :capacitor-cordova-android-plugins:extractReleaseAnnotations
+2026-12-22T03:15:01.9765605Z > Task :capacitor-android:syncReleaseLibJars
+2026-12-22T03:15:01.9773964Z > Task :capacitor-android:bundleReleaseLocalLintAar
+2026-12-22T03:15:01.9785345Z > Task :capacitor-cordova-android-plugins:mergeReleaseGeneratedProguardFiles
+2026-12-22T03:15:01.9814674Z > Task :capacitor-cordova-android-plugins:mergeReleaseConsumerProguardFiles
+2026-12-22T03:15:01.9844296Z > Task :capacitor-cordova-android-plugins:mergeReleaseJavaResource
+2026-12-22T03:15:02.0755210Z > Task :capacitor-cordova-android-plugins:syncReleaseLibJars
+2026-12-22T03:15:02.0784661Z > Task :capacitor-cordova-android-plugins:bundleReleaseLocalLintAar
+2026-12-22T03:15:02.0814164Z > Task :capacitor-android:writeReleaseLintModelMetadata
+2026-12-22T03:15:02.1770868Z > Task :capacitor-cordova-android-plugins:writeReleaseLintModelMetadata
+2026-12-22T03:15:02.1804863Z > Task :capacitor-android:generateReleaseLintVitalModel
+2026-12-22T03:15:02.2789817Z > Task :capacitor-cordova-android-plugins:generateReleaseLintVitalModel
+2026-12-22T03:15:02.2814106Z > Task :app:processReleaseJavaRes NO-SOURCE
+2026-12-22T03:15:02.4785835Z > Task :app:optimizeReleaseResources
+2026-12-22T03:15:02.5757726Z > Task :app:collectReleaseDependencies
+2026-12-22T03:15:02.7755606Z > Task :app:sdkReleaseDependencyData
+2026-12-22T03:15:02.7756535Z > Task :app:validateSigningRelease
+2026-12-22T03:15:02.7757342Z > Task :app:writeReleaseAppMetadata
+2026-12-22T03:15:02.7757898Z > Task :app:writeReleaseSigningConfigVersions
+2026-12-22T03:15:02.8774683Z > Task :capacitor-android:bundleReleaseAar
+2026-12-22T03:15:02.8814558Z > Task :app:mergeReleaseJavaResource
+2026-12-22T03:15:02.8844545Z > Task :capacitor-android:mapReleaseSourceSetPaths
+2026-12-22T03:15:03.2755845Z > Task :capacitor-android:mergeReleaseResources
+2026-12-22T03:15:03.2814518Z > Task :capacitor-cordova-android-plugins:bundleReleaseAar
+2026-12-22T03:15:03.2844345Z > Task :capacitor-cordova-android-plugins:mapReleaseSourceSetPaths
+2026-12-22T03:15:03.7755849Z > Task :capacitor-cordova-android-plugins:mergeReleaseResources
+2026-12-22T03:15:04.3764557Z > Task :capacitor-android:verifyReleaseResources
+2026-12-22T03:15:04.3793862Z > Task :capacitor-android:assembleRelease
+2026-12-22T03:15:04.7784798Z > Task :capacitor-cordova-android-plugins:verifyReleaseResources
+2026-12-22T03:15:04.7854380Z > Task :capacitor-cordova-android-plugins:assembleRelease
+2026-12-22T03:15:07.3784771Z > Task :capacitor-cordova-android-plugins:lintVitalAnalyzeRelease
+2026-12-22T03:15:08.8775326Z > Task :capacitor-android:lintVitalAnalyzeRelease
+2026-12-22T03:15:09.6755137Z > Task :app:lintVitalAnalyzeRelease
+2026-12-22T03:15:09.6757156Z > Task :app:lintVitalReportRelease
+2026-12-22T03:15:09.6757833Z > Task :app:lintVitalRelease
+2026-12-22T03:15:09.8756912Z 
+2026-12-22T03:15:09.8758200Z > Task :app:packageRelease FAILED
+2026-12-22T03:15:09.8760245Z 
+2026-12-22T03:15:09.8761149Z [Incubating] Problems report is available at: file:///home/runner/work/Dwelling/Dwelling/android/build/reports/problems/problems-report.html
+2026-12-22T03:15:09.8761780Z 
+2026-12-22T03:15:09.8762227Z Deprecated Gradle features were used in this build, making it incompatible with Gradle 9.0.
+2026-12-22T03:15:09.8762658Z 
+2026-12-22T03:15:09.8763473Z You can use '--warning-mode all' to show the individual deprecation warnings and determine if they come from your own scripts or plugins.
+2026-12-22T03:15:09.8764087Z 
+2026-12-22T03:15:09.8764936Z For more on this, please refer to https://docs.gradle.org/8.14.3/userguide/command_line_interface.html#sec:command_line_warnings in the Gradle documentation.
+2026-12-22T03:15:09.8765832Z 124 actionable tasks: 124 executed
+2026-12-22T03:15:09.8766298Z FAILURE: Build failed with an exception.
+2026-12-22T03:15:09.8768723Z 
+2026-12-22T03:15:09.8768926Z * What went wrong:
+2026-12-22T03:15:09.8769346Z Execution failed for task ':app:packageRelease'.
+2026-12-22T03:15:09.8770343Z > A failure occurred while executing com.android.build.gradle.tasks.PackageAndroidArtifact$IncrementalSplitterRunnable
+2026-12-22T03:15:09.8772511Z    > com.android.ide.common.signing.KeytoolException: Failed to read key ***  from store "/home/runner/work/Dwelling/Dwelling/android/app/release.keystore": No key with alias '*** ' found in keystore /home/runner/work/Dwelling/Dwelling/android/app/release.keystore
+2026-12-22T03:15:09.8773471Z 
+2026-12-22T03:15:09.8773555Z * Try:
+2026-12-22T03:15:09.8773843Z > Run with --stacktrace option to get the stack trace.
+2026-12-22T03:15:09.8774216Z > Run with --info or --debug option to get more log output.
+2026-12-22T03:15:09.8774540Z > Run with --scan to get full insights.
+2026-12-22T03:15:09.8774853Z > Get more help at https://help.gradle.org.
+2026-12-22T03:15:09.8775033Z 
+2026-12-22T03:15:09.8775133Z BUILD FAILED in 1m 29s
+2026-12-22T03:15:10.2687889Z ##[error]Process completed with exit code 1.
+2026-12-22T03:15:10.2802261Z Post job cleanup.
+2026-12-22T03:15:10.3961500Z (node:2806) [DEP0040] DeprecationWarning: The `punycode` module is deprecated. Please use a userland alternative instead.
+2026-12-22T03:15:10.3962177Z (Use `node --trace-deprecation ...` to show where the warning was created)
+2026-12-22T03:15:10.4158315Z Post job cleanup.
+2026-12-22T03:15:10.4947061Z [command]/usr/bin/git version
+2026-12-22T03:15:10.4990142Z git version 2.56.1
+2026-12-22T03:15:10.5021587Z Temporarily overriding HOME='/home/runner/work/_temp/9390a70b-b20a-4424-8f07-499958b4d040' before making global git config changes
+2026-12-22T03:15:10.5022794Z Adding repository directory to the temporary git global config as a safe directory
+2026-12-22T03:15:10.5026553Z [command]/usr/bin/git config --global --add safe.directory /home/runner/work/Dwelling/Dwelling
+2026-12-22T03:15:10.5072197Z [command]/usr/bin/git config --local --name-only --get-regexp core\.sshCommand
+2026-12-22T03:15:10.5111160Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :"
+2026-12-22T03:15:10.5446880Z [command]/usr/bin/git config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+2026-12-22T03:15:10.5466151Z http.https://github.com/.extraheader
+2026-12-22T03:15:10.5476512Z [command]/usr/bin/git config --local --unset-all http.https://github.com/.extraheader
+2026-12-22T03:15:10.5521276Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :"
+2026-12-22T03:15:10.5837483Z [command]/usr/bin/git config --local --name-only --get-regexp ^includeIf\.gitdir:
+2026-12-22T03:15:10.5874129Z [command]/usr/bin/git submodule foreach --recursive git config --local --show-origin --name-only --get-regexp remote.origin.url
+2026-12-22T03:15:10.6267279Z Cleaning up orphan processes
+2026-12-22T03:15:10.6615053Z ##[warning]Node.js 20 is deprecated. The following actions target Node.js 20 but are being forced to run on Node.js 24: actions/checkout@v4, actions/setup-java@v4, actions/setup-node@v4. For more information see: https://github.blog/changelog/2025-09-19-deprecation-of-node-20-on-github-actions-runners/

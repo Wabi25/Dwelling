@@ -53,10 +53,22 @@ jobs:
 
       - name: Configure app icon & version
         run: |
+          RES_DIR="android/app/src/main/res"
+          mkdir -p "$RES_DIR/values" "$RES_DIR/drawable" "$RES_DIR/mipmap-anydpi-v26"
+          rm -f "$RES_DIR"/drawable*/ic_launcher_background.* "$RES_DIR"/drawable*/ic_launcher_foreground.* "$RES_DIR"/mipmap-*/ic_launcher_foreground.*
+          printf '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">#14532D</color>\n</resources>\n' > "$RES_DIR/values/ic_launcher_background.xml"
+          printf '<?xml version="1.0" encoding="utf-8"?>\n<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">\n    <group android:scaleX="0.15" android:scaleY="0.15" android:translateX="15.60" android:translateY="15.60">\n        <path android:pathData="M256 122L126 226v164h94v-96h72v96h94V226L256 122z" android:fillColor="#00000000" android:strokeColor="#FFFFFF" android:strokeWidth="30" android:strokeLineJoin="round" android:strokeLineCap="round" />\n    </group>\n</vector>\n' > "$RES_DIR/drawable/ic_launcher_foreground.xml"
+          printf '<?xml version="1.0" encoding="utf-8"?>\n<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n    <background android:drawable="@color/ic_launcher_background"/>\n    <foreground android:drawable="@drawable/ic_launcher_foreground"/>\n</adaptive-icon>\n' > "$RES_DIR/mipmap-anydpi-v26/ic_launcher.xml"
+          cp "$RES_DIR/mipmap-anydpi-v26/ic_launcher.xml" "$RES_DIR/mipmap-anydpi-v26/ic_launcher_round.xml"
           if [ -f "public/pwa-512x512.png" ]; then
-            cp public/pwa-512x512.png android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png || true
-            cp public/pwa-maskable-512x512.png android/app/src/main/res/mipmap-xxxhdpi/ic_launcher_round.png || true
+            for dir in "$RES_DIR"/mipmap-mdpi "$RES_DIR"/mipmap-hdpi "$RES_DIR"/mipmap-xhdpi "$RES_DIR"/mipmap-xxhdpi "$RES_DIR"/mipmap-xxxhdpi; do
+              mkdir -p "$dir"
+              cp public/pwa-512x512.png "$dir/ic_launcher.png"
+              cp public/pwa-maskable-512x512.png "$dir/ic_launcher_round.png"
+            done
           fi
+          sed -i "s/versionCode [0-9]\+/versionCode ${{ github.run_number }}/" android/app/build.gradle
+          sed -i "s/versionName \"[^\"]*\"/versionName \"1.0.${{ github.run_number }}\"/" android/app/build.gradle
 
       - name: Decode signing keystore & build signed APK
         env:
@@ -71,7 +83,7 @@ jobs:
           fi
           echo "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > android/app/release.keystore
           echo "sdk.dir=$ANDROID_HOME" > android/local.properties
-          printf '\nandroid {\n    signingConfigs {\n        release {\n            storeFile file("release.keystore")\n            storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD")\n            keyAlias System.getenv("ANDROID_KEY_ALIAS")\n            keyPassword System.getenv("ANDROID_KEY_PASSWORD")\n        }\n    }\n    buildTypes {\n        release {\n            signingConfig signingConfigs.release\n            minifyEnabled false\n        }\n    }\n}\n' >> android/app/build.gradle
+          printf '\nandroid {\n    signingConfigs {\n        release {\n            storeFile file("release.keystore")\n            storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD")?.trim()\n            keyAlias System.getenv("ANDROID_KEY_ALIAS")?.trim()\n            keyPassword System.getenv("ANDROID_KEY_PASSWORD")?.trim()\n        }\n    }\n    buildTypes {\n        release {\n            signingConfig signingConfigs.release\n            minifyEnabled false\n        }\n    }\n}\n' >> android/app/build.gradle
           cd android
           chmod +x gradlew
           ./gradlew assembleRelease --no-daemon

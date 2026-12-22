@@ -14,6 +14,7 @@ import { Eye, EyeOff, KeyRound, Mail, RefreshCw, ShieldCheck } from 'lucide-reac
 import { auth, db, googleProvider } from '../firebase';
 import { BOOTSTRAPPED_OWNER_EMAIL, SCHEMA_LIMITS, type UserProfile, type UserRole } from '../types';
 import { clampStr, normalizeEmail } from '../utils/format';
+import { isNativeApp } from '../utils/platform';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface AuthViewProps {
@@ -55,9 +56,15 @@ export const AuthView: React.FC<AuthViewProps> = ({
     if (code === 'auth/weak-password') return 'Password must be at least 6 characters long.';
     if (code === 'auth/invalid-email') return 'Please enter a valid email address.';
     if (code === 'auth/too-many-requests') return 'Too many attempts. Please wait a moment and try again.';
+    if (code === 'auth/unauthorized-domain') {
+      return 'Google Sign-In cannot run from this app domain. Please sign in with your registered email and password instead (or tap Forgot password? to set a password for your email).';
+    }
     if (code === 'auth/popup-closed-by-user') return 'Sign-in window was closed before finishing.';
+    if (code === 'auth/popup-blocked') return 'Sign-in window was blocked. Please use your email and password instead.';
     return err instanceof Error ? err.message : 'Authentication failed. Please try again.';
   };
+
+  const nativeApp = isNativeApp();
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -278,7 +285,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
       </div>
 
       {/* Right auth form panel */}
-      <div className="lg:col-span-6 xl:col-span-5 flex flex-col justify-center px-5 py-8 sm:px-10 lg:px-14 min-h-screen lg:min-h-0">
+      <div className="lg:col-span-6 xl:col-span-5 flex flex-col justify-center px-5 pt-[max(2rem,env(safe-area-inset-top))] pb-[max(2rem,env(safe-area-inset-bottom))] sm:px-10 lg:px-14 min-h-screen lg:min-h-0">
         <div className="w-full max-w-md mx-auto">
           <div className="flex items-center justify-between gap-4 mb-8 lg:mb-10">
             <div className="flex items-center gap-2.5 lg:hidden">
@@ -478,7 +485,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
             )}
           </form>
 
-          {mode !== 'reset' && (
+          {mode !== 'reset' && !nativeApp && (
             <>
               <div className="my-5 flex items-center gap-3 text-xs text-slate-400">
                 <div className="flex-1 h-px bg-slate-200" />
@@ -500,6 +507,12 @@ export const AuthView: React.FC<AuthViewProps> = ({
                 Continue with Google
               </button>
             </>
+          )}
+
+          {mode === 'login' && nativeApp && (
+            <p className="mt-4 rounded-xl bg-slate-100 px-3.5 py-2.5 text-xs text-slate-600 leading-relaxed">
+              Sign in with your full email address and password. Originally signed up with Google? Tap <strong className="text-slate-800">Forgot password?</strong> above to set a password for your email.
+            </p>
           )}
 
           <div className="mt-6 flex items-start gap-2 text-xs text-slate-500 leading-relaxed">
