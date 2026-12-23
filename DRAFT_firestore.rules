@@ -243,6 +243,25 @@ service cloud.firestore {
         data.createdAt is timestamp;
     }
 
+    function isValidUtilitySchedule(data) {
+      return data.keys().hasAll(['id', 'propertyId', 'propertyName', 'category', 'splitBasis', 'defaultTotalAmount', 'dueDayOfMonth', 'enabled', 'autoApplyOnOpen', 'lastAppliedMonth', 'notes', 'updatedByUid', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'propertyId', 'propertyName', 'category', 'splitBasis', 'defaultTotalAmount', 'dueDayOfMonth', 'enabled', 'autoApplyOnOpen', 'lastAppliedMonth', 'notes', 'updatedByUid', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        isValidId(data.propertyId) &&
+        data.propertyName is string && data.propertyName.size() >= 1 && data.propertyName.size() <= 120 &&
+        data.category in ['electricity', 'water'] &&
+        data.splitBasis in ['tenant', 'unit'] &&
+        data.defaultTotalAmount is number && data.defaultTotalAmount >= 0 && data.defaultTotalAmount <= 100000000 &&
+        data.dueDayOfMonth is number && data.dueDayOfMonth >= 1 && data.dueDayOfMonth <= 31 &&
+        data.enabled is bool &&
+        data.autoApplyOnOpen is bool &&
+        data.lastAppliedMonth is string && (data.lastAppliedMonth.size() == 0 || (data.lastAppliedMonth.size() == 7 && data.lastAppliedMonth.matches('^\\d{4}-\\d{2}$'))) &&
+        data.notes is string && data.notes.size() <= 400 &&
+        isValidId(data.updatedByUid) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
     // ---------- Helper for Staff Invite Verification ----------
     function matchesValidStaffInvite(data) {
       let invitePath = /databases/$(database)/documents/staffInvites/$(data.inviteCode);
@@ -598,6 +617,31 @@ service cloud.firestore {
         isOwnerOrAdmin() ||
         (isStaff() && existing().senderUid == request.auth.uid)
       );
+    }
+
+    match /utilitySchedules/{scheduleId} {
+      allow get: if isValidId(scheduleId) && isStaff();
+      allow list: if isStaff();
+
+      allow create: if isValidId(scheduleId) &&
+        isStaff() &&
+        isValidUtilitySchedule(incoming()) &&
+        incoming().id == scheduleId &&
+        incoming().updatedByUid == request.auth.uid &&
+        exists(/databases/$(database)/documents/properties/$(incoming().propertyId)) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(scheduleId) &&
+        isStaff() &&
+        isValidUtilitySchedule(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().propertyId == existing().propertyId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedByUid == request.auth.uid &&
+        incoming().updatedAt == request.time;
+
+      allow delete: if isValidId(scheduleId) && isOwnerOrAdmin();
     }
   }
 }

@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import {
   BellRing,
+  CalendarClock,
   Check,
   CheckSquare,
   Download,
@@ -34,6 +35,7 @@ interface ChargesViewProps {
   properties: Property[];
   onAddCharge: () => void;
   onApplyElectricAll: () => void;
+  onOpenAutoElectric?: () => void;
   onOpenStatement: (charges: Charge[], label: string) => void;
   onUploadProof: (charge: Charge) => void;
   onSendReminder: (charge: Charge) => void;
@@ -51,6 +53,7 @@ export const ChargesView: React.FC<ChargesViewProps> = ({
   properties,
   onAddCharge,
   onApplyElectricAll,
+  onOpenAutoElectric,
   onOpenStatement,
   onUploadProof,
   onSendReminder,
@@ -202,6 +205,17 @@ export const ChargesView: React.FC<ChargesViewProps> = ({
                 <Zap className="w-4 h-4" />
                 All Electric
               </button>
+              {onOpenAutoElectric && (
+                <button
+                  type="button"
+                  onClick={onOpenAutoElectric}
+                  className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3.5 rounded-xl border border-slate-200 bg-white text-slate-700 text-xs sm:text-sm font-medium hover:bg-slate-50 whitespace-nowrap cursor-pointer"
+                  title="Schedule automatic equal-split monthly electricity or water bills"
+                >
+                  <CalendarClock className="w-4 h-4" />
+                  Auto Split
+                </button>
+              )}
               <button
                 type="button"
                 onClick={onAddCharge}

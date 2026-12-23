@@ -19,6 +19,7 @@ import {
   Home,
   MessageSquare,
   Receipt,
+  Settings,
   UserCircle2,
 } from 'lucide-react';
 import { auth, db, handleFirestoreError, OperationType } from './firebase';
@@ -33,6 +34,7 @@ import type {
   StaffMessage,
   UserProfile,
   UserRole,
+  UtilitySchedule,
 } from './types';
 import {
   formatCurrency,
@@ -53,6 +55,15 @@ import {
   wasVersionNotified,
   type AppUpdateInfo,
 } from './utils/appUpdate';
+import {
+  applyThemeMode,
+  loadNotificationPrefs,
+  loadThemeMode,
+  saveNotificationPrefs,
+  saveThemeMode,
+  type NotificationPrefs,
+  type ThemeMode,
+} from './utils/preferences';
 import { AuthView, ensureUserProfile } from './components/AuthView';
 import { DashboardView } from './components/DashboardView';
 import { ChargesView } from './components/ChargesView';
@@ -61,11 +72,13 @@ import { PaymentsView } from './components/PaymentsView';
 import { StaffChatView } from './components/StaffChatView';
 import { NotificationsView } from './components/NotificationsView';
 import { AccountView } from './components/AccountView';
+import { SettingsView } from './components/SettingsView';
 import { UpdateBanner } from './components/UpdateBanner';
 import { PropertyModal } from './components/PropertyModal';
 import { DeletePropertyModal } from './components/DeletePropertyModal';
 import { LeaseModal } from './components/LeaseModal';
 import { ChargeModal, type ChargeModalScope } from './components/ChargeModal';
+import { AutoElectricModal, getMonthKey, runEqualUtilitySplit } from './components/AutoElectricModal';
 import { ChargeRemarksModal } from './components/ChargeRemarksModal';
 import { DeleteChargeModal } from './components/DeleteChargeModal';
 import { SplitBillModal } from './components/SplitBillModal';
@@ -97,7 +110,12 @@ export default function App() {
   const [allUsers, setAllUsers] = useState<UserProfile[]>([]);
   const [staffInvites, setStaffInvites] = useState<StaffInvite[]>([]);
   const [staffMessages, setStaffMessages] = useState<StaffMessage[]>([]);
+  const [utilitySchedules, setUtilitySchedules] = useState<UtilitySchedule[]>([]);
   const [unreadChatCount, setUnreadChatCount] = useState(0);
+
+  // User preferences (theme + notification toggles)
+  const [themeMode, setThemeMode] = useState<ThemeMode>(() => loadThemeMode());
+  const [notifPrefs, setNotifPrefs] = useState<NotificationPrefs>(() => loadNotificationPrefs());
 
   // App update state (from GitHub Releases)
   const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
@@ -134,6 +152,7 @@ export default function App() {
   const [reminderTargetCharge, setReminderTargetCharge] = useState<Charge | null>(null);
 
   const [inviteModalOpen, setInviteModalOpen] = useState(false);
+  const [autoElectricModalOpen, setAutoElectricModalOpen] = useState(false);
 
   const seenNotifIds = useRef<Set<string>>(new Set());
   const firstNotifSnapshot = useRef(true);
@@ -141,6 +160,31 @@ export default function App() {
   const firstChatSnapshot = useRef(true);
   const activeTabRef = useRef<AppTab>('home');
   const linkedRecordIds = useRef<Set<string>>(new Set());
+  const autoAppliedScheduleIds = useRef<Set<string>>(new Set());
+  const notifPrefsRef = useRef<NotificationPrefs>(notifPrefs);
+
+  useEffect(() => {
+    notifPrefsRef.current = notifPrefs;
+  }, [notifPrefs]);
+
+  useEffect(() => {
+    applyThemeMode(themeMode);
+    if (themeMode !== 'system' || typeof window === 'undefined' || !window.matchMedia) return;
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const handler = () => applyThemeMode('system');
+    mq.addEventListener('change', handler);
+    return () => mq.removeEventListener('change', handler);
+  }, [themeMode]);
+
+  const handleChangeTheme = useCallback((mode: ThemeMode) => {
+    setThemeMode(mode);
+    saveThemeMode(mode);
+  }, []);
+
+  const handleChangeNotifPrefs = useCallback((next: NotificationPrefs) => {
+    setNotifPrefs(next);
+    saveNotificationPrefs(next);
+  }, []);
 
   useEffect(() => {
     activeTabRef.current = activeTab;
@@ -221,12 +265,14 @@ export default function App() {
       setAllUsers([]);
       setStaffInvites([]);
       setStaffMessages([]);
+      setUtilitySchedules([]);
       setUnreadChatCount(0);
       seenNotifIds.current.clear();
       firstNotifSnapshot.current = true;
       seenChatIds.current.clear();
       firstChatSnapshot.current = true;
       linkedRecordIds.current.clear();
+      autoAppliedScheduleIds.current.clear();
     }
   }, [profile]);
 
@@ -239,7 +285,7 @@ export default function App() {
         setUpdateInfo(info);
         if (info.hasUpdate) {
           setBannerDismissed(!force && isVersionDismissed(info.latestVersion));
-          if (!wasVersionNotified(info.latestVersion)) {
+          if (notifPrefsRef.current.updateAlerts && !wasVersionNotified(info.latestVersion)) {
             markVersionNotified(info.latestVersion);
             showLocalNotification(
               `Dwelling update v${info.latestVersion} available`,
@@ -293,9 +339,22 @@ export default function App() {
             });
 
           if (!firstNotifSnapshot.current) {
+            const prefs = notifPrefsRef.current;
             for (const item of items) {
               if (!item.read && !seenNotifIds.current.has(item.id)) {
-                showLocalNotification(item.title, item.body, item.id);
+                const isPayment =
+                  item.type === 'payment_submitted' ||
+                  item.type === 'payment_accepted' ||
+                  item.type === 'payment_rejected';
+                const isChat = item.type === 'chat_message';
+                const allowed = isPayment
+                  ? prefs.paymentAlerts
+                  : isChat
+                    ? prefs.chatAlerts
+                    : prefs.billingAlerts;
+                if (allowed) {
+                  showLocalNotification(item.title, item.body, item.id);
+                }
               }
             }
           }
@@ -370,7 +429,7 @@ export default function App() {
               for (const msg of list) {
                 if (msg.senderUid !== uid && !seenChatIds.current.has(msg.id)) {
                   newlyArrived += 1;
-                  if (activeTabRef.current !== 'chat') {
+                  if (activeTabRef.current !== 'chat' && notifPrefsRef.current.chatAlerts) {
                     showLocalNotification(
                       `${msg.senderName} (${formatRoleLabel(msg.senderRole)})`,
                       msg.text.slice(0, 140),
@@ -388,6 +447,13 @@ export default function App() {
             setStaffMessages(list);
           },
           (error) => handleFirestoreError(error, OperationType.LIST, 'staffMessages'),
+        ),
+      );
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'utilitySchedules'), limit(40)),
+          (snap) => setUtilitySchedules(snap.docs.map((d) => d.data() as UtilitySchedule)),
+          (error) => handleFirestoreError(error, OperationType.LIST, 'utilitySchedules'),
         ),
       );
     } else {
@@ -484,9 +550,52 @@ export default function App() {
     });
   }, [isStaff, uid, email, leases, charges]);
 
+  // Staff helper: auto-apply scheduled equal-split electricity/water charges once per month when enabled
+  useEffect(() => {
+    if (!isStaff || !profile || utilitySchedules.length === 0 || properties.length === 0 || leases.length === 0) return;
+    const monthKey = getMonthKey();
+    const todayDay = new Date().getDate();
+    for (const sched of utilitySchedules) {
+      const runKey = `${sched.id}:${monthKey}`;
+      if (
+        !sched.enabled ||
+        !sched.autoApplyOnOpen ||
+        sched.defaultTotalAmount <= 0 ||
+        sched.lastAppliedMonth === monthKey ||
+        todayDay < sched.dueDayOfMonth ||
+        autoAppliedScheduleIds.current.has(runKey)
+      ) {
+        continue;
+      }
+      const prop = properties.find((p) => p.id === sched.propertyId);
+      if (!prop) continue;
+      autoAppliedScheduleIds.current.add(runKey);
+      void runEqualUtilitySplit({
+        property: prop,
+        leases,
+        existingCharges: charges,
+        totalAmount: sched.defaultTotalAmount,
+        category: sched.category,
+        splitBasis: sched.splitBasis,
+        dueDayOfMonth: sched.dueDayOfMonth,
+        notes: sched.notes,
+        currentUser: profile,
+        scheduleId: sched.id,
+      })
+        .then((res) => {
+          if (res.createdCount > 0) {
+            showToast(`Auto-applied ${sched.category} split to ${res.createdCount} ${sched.splitBasis}(s) in ${prop.name}.`);
+          }
+        })
+        .catch((err) => {
+          console.error('Auto-apply utility schedule failed:', err);
+        });
+    }
+  }, [isStaff, profile, utilitySchedules, properties, leases, charges, showToast]);
+
   // Tenant helper: fire a local/native push alert once per day for bills due within 3 days or overdue
   useEffect(() => {
-    if (isStaff || !uid || charges.length === 0) return;
+    if (isStaff || !uid || charges.length === 0 || !notifPrefs.dailyDueReminder) return;
     const todayKey = `dwelling_due_alert_${uid}_${todayISO()}`;
     try {
       if (localStorage.getItem(todayKey) === '1') return;
@@ -514,7 +623,37 @@ export default function App() {
     } catch {
       // ignore
     }
-  }, [isStaff, uid, charges]);
+  }, [isStaff, uid, charges, notifPrefs.dailyDueReminder]);
+
+  const handleRunDueSchedule = async (sched: UtilitySchedule) => {
+    if (!profile) return;
+    const prop = properties.find((p) => p.id === sched.propertyId);
+    if (!prop) return;
+    try {
+      const res = await runEqualUtilitySplit({
+        property: prop,
+        leases,
+        existingCharges: charges,
+        totalAmount: sched.defaultTotalAmount,
+        category: sched.category,
+        splitBasis: sched.splitBasis,
+        dueDayOfMonth: sched.dueDayOfMonth,
+        notes: sched.notes,
+        currentUser: profile,
+        scheduleId: sched.id,
+      });
+      if (res.createdCount === 0) {
+        showToast(res.skippedDuplicates > 0 ? 'Already billed for this month.' : 'No active tenants found.');
+      } else {
+        showToast(`Applied equal ${sched.category} bill to ${res.createdCount} ${sched.splitBasis}(s).`);
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('Missing or insufficient permissions')) {
+        handleFirestoreError(err, OperationType.WRITE, 'charges');
+      }
+      showToast('Could not apply scheduled split.');
+    }
+  };
 
   const unreadCount = useMemo(() => notifications.filter((n) => !n.read).length, [notifications]);
   const pendingProofCount = useMemo(() => payments.filter((p) => p.status === 'pending').length, [payments]);
@@ -705,6 +844,18 @@ export default function App() {
               </button>
             </>
           )}
+          <button
+            type="button"
+            onClick={() => setActiveTab('settings')}
+            className={`w-full min-h-[44px] flex items-center gap-3 px-3.5 rounded-xl text-sm font-medium transition-colors cursor-pointer whitespace-nowrap ${
+              activeTab === 'settings'
+                ? 'bg-[#F0FDF4] text-[#14532D]'
+                : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+            }`}
+          >
+            <Settings className="w-[18px] h-[18px] shrink-0" />
+            <span>Settings</span>
+          </button>
         </nav>
 
         <div className="p-4 border-t border-slate-100">
@@ -752,6 +903,16 @@ export default function App() {
           )}
           <button
             type="button"
+            onClick={() => setActiveTab('settings')}
+            className={`min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl transition-colors cursor-pointer ${
+              activeTab === 'settings' ? 'text-[#14532D] bg-[#F0FDF4]' : 'text-slate-600 hover:bg-slate-100'
+            }`}
+            aria-label="Open settings"
+          >
+            <Settings className="w-5 h-5" />
+          </button>
+          <button
+            type="button"
             onClick={() => setActiveTab('account')}
             className="min-h-[44px] px-2 flex items-center gap-1.5 text-xs font-medium text-slate-700 hover:text-slate-900 cursor-pointer"
             aria-label="Open account"
@@ -781,6 +942,7 @@ export default function App() {
               leases={leases}
               charges={charges}
               payments={payments}
+              utilitySchedules={utilitySchedules}
               onNavigate={setActiveTab}
               onAddProperty={() => {
                 setEditingProperty(null);
@@ -797,12 +959,20 @@ export default function App() {
                 setDefaultChargePropertyId('all');
                 setChargeModalOpen(true);
               }}
+              onGenerateMonthRent={() => {
+                setDefaultChargeLeaseId(undefined);
+                setDefaultChargeScope('batch_rent');
+                setDefaultChargePropertyId('all');
+                setChargeModalOpen(true);
+              }}
               onApplyElectricAll={() => {
                 setDefaultChargeLeaseId(undefined);
                 setDefaultChargeScope('batch_utility');
                 setDefaultChargePropertyId('all');
                 setChargeModalOpen(true);
               }}
+              onOpenAutoElectric={() => setAutoElectricModalOpen(true)}
+              onRunDueSchedule={(sched) => void handleRunDueSchedule(sched)}
               onSendReminder={(charge) => {
                 setReminderTargetCharge(charge || null);
                 setReminderModalOpen(true);
@@ -868,6 +1038,7 @@ export default function App() {
                 setDefaultChargePropertyId('all');
                 setChargeModalOpen(true);
               }}
+              onOpenAutoElectric={() => setAutoElectricModalOpen(true)}
               onOpenStatement={(list, label) =>
                 setStatementState({ open: true, title: label, charges: list })
               }
@@ -920,6 +1091,7 @@ export default function App() {
               updateInfo={updateInfo}
               checkingUpdate={checkingUpdate}
               onCheckForUpdates={() => runUpdateCheck(true)}
+              onOpenSettings={() => setActiveTab('settings')}
               onInviteStaff={() => setInviteModalOpen(true)}
               onProfileUpdated={(updated) => {
                 setProfile(updated);
@@ -929,6 +1101,19 @@ export default function App() {
                 showToast(`Account role updated to ${formatRoleLabel(nextRole)}.`);
               }}
               onSignOut={() => void handleSignOut()}
+            />
+          )}
+
+          {activeTab === 'settings' && (
+            <SettingsView
+              currentUser={profile}
+              themeMode={themeMode}
+              onChangeTheme={handleChangeTheme}
+              notifPrefs={notifPrefs}
+              onChangeNotifPrefs={handleChangeNotifPrefs}
+              updateInfo={updateInfo}
+              checkingUpdate={checkingUpdate}
+              onCheckForUpdates={() => runUpdateCheck(true)}
             />
           )}
         </div>
@@ -1025,6 +1210,17 @@ export default function App() {
               : `Created ${created.length} bills.`,
           )
         }
+      />
+
+      <AutoElectricModal
+        open={autoElectricModalOpen}
+        onClose={() => setAutoElectricModalOpen(false)}
+        currentUser={profile}
+        properties={properties}
+        leases={leases}
+        charges={charges}
+        schedules={utilitySchedules}
+        onSaved={(msg) => showToast(msg)}
       />
 
       <ChargeRemarksModal

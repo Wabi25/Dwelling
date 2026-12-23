@@ -1,0 +1,500 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import { format } from 'date-fns';
+import { doc, serverTimestamp, setDoc, writeBatch } from 'firebase/firestore';
+import { CalendarClock, Zap } from 'lucide-react';
+import { db, handleFirestoreError, OperationType } from '../firebase';
+import {
+  SCHEMA_LIMITS,
+  type Charge,
+  type Lease,
+  type Property,
+  type UserProfile,
+  type UtilitySchedule,
+} from '../types';
+import {
+  clampStr,
+  formatCurrency,
+  generateSafeId,
+  getDaysUntilDue,
+  getNextDueDateForDay,
+} from '../utils/format';
+import { BottomSheet } from './BottomSheet';
+
+interface AutoElectricModalProps {
+  open: boolean;
+  onClose: () => void;
+  currentUser: UserProfile;
+  properties: Property[];
+  leases: Lease[];
+  charges: Charge[];
+  schedules: UtilitySchedule[];
+  onSaved: (message: string) => void;
+}
+
+function roundMoney(n: number): number {
+  return Math.round((n + Number.EPSILON) * 100) / 100;
+}
+
+export function getMonthKey(date = new Date()): string {
+  return format(date, 'yyyy-MM');
+}
+
+export function getMonthlyTargets(
+  leases: Lease[],
+  propertyId: string,
+  basis: 'tenant' | 'unit',
+): Lease[] {
+  const active = leases.filter((l) => l.status !== 'ended' && l.propertyId === propertyId);
+  if (basis === 'tenant') return active;
+  const seen = new Set<string>();
+  const unique: Lease[] = [];
+  for (const l of active) {
+    const key = l.unitLabel.trim().toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      unique.push(l);
+    }
+  }
+  return unique;
+}
+
+export async function runEqualUtilitySplit(params: {
+  property: Property;
+  leases: Lease[];
+  existingCharges: Charge[];
+  totalAmount: number;
+  category: 'electricity' | 'water';
+  splitBasis: 'tenant' | 'unit';
+  dueDayOfMonth: number;
+  notes: string;
+  currentUser: UserProfile;
+  scheduleId?: string;
+}): Promise<{ createdCount: number; skippedDuplicates: number }> {
+  const {
+    property,
+    leases,
+    existingCharges,
+    totalAmount,
+    category,
+    splitBasis,
+    dueDayOfMonth,
+    notes,
+    currentUser,
+    scheduleId,
+  } = params;
+
+  const monthKey = getMonthKey();
+  const monthLabel = format(new Date(), 'MMMM yyyy');
+  const title = `${monthLabel} ${category === 'electricity' ? 'Electricity Bill' : 'Water Bill'}`;
+  const dueDate = getNextDueDateForDay(dueDayOfMonth, 0);
+  const days = getDaysUntilDue(dueDate);
+  const status: 'unpaid' | 'overdue' = days !== null && days < 0 ? 'overdue' : 'unpaid';
+
+  const targets = getMonthlyTargets(leases, property.id, splitBasis);
+  if (targets.length === 0) return { createdCount: 0, skippedDuplicates: 0 };
+
+  const existingLeaseIds = new Set(
+    existingCharges
+      .filter(
+        (c) =>
+          c.propertyId === property.id &&
+          c.category === category &&
+          c.title.toLowerCase() === title.toLowerCase(),
+      )
+      .map((c) => c.leaseId),
+  );
+
+  const pending = targets.filter((t) => !existingLeaseIds.has(t.id));
+  const skippedDuplicates = targets.length - pending.length;
+  if (pending.length === 0) return { createdCount: 0, skippedDuplicates };
+
+  const base = Math.floor((totalAmount * 100) / targets.length) / 100;
+  const totalBaseCents = Math.round(base * 100) * targets.length;
+  const remainderCents = Math.round(totalAmount * 100) - totalBaseCents;
+
+  const batch = writeBatch(db);
+  for (let i = 0; i < pending.length; i += 1) {
+    const lease = pending[i];
+    const shareAmt = roundMoney(base + (i < remainderCents ? 0.01 : 0));
+    const chargeId = generateSafeId('chg');
+    const autoNote = clampStr(
+      `Auto equal split (${targets.length} ${splitBasis === 'unit' ? 'units' : 'tenants'}) of ${formatCurrency(totalAmount, property.currency)}${notes.trim() ? ` · ${notes.trim()}` : ''}`,
+      SCHEMA_LIMITS.notesMax,
+    );
+
+    batch.set(doc(db, 'charges', chargeId), {
+      id: chargeId,
+      propertyId: property.id,
+      propertyName: property.name,
+      leaseId: lease.id,
+      unitLabel: lease.unitLabel,
+      tenantUid: lease.tenantUid,
+      tenantName: lease.tenantName,
+      tenantEmail: lease.tenantEmail,
+      title: clampStr(title, SCHEMA_LIMITS.titleMax),
+      category,
+      amount: shareAmt,
+      currency: lease.currency || property.currency,
+      dueDate,
+      notes: autoNote,
+      status,
+      latestPaymentId: '',
+      createdByUid: currentUser.uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    if (lease.tenantUid) {
+      const notifId = generateSafeId('ntf');
+      batch.set(doc(db, 'notifications', notifId), {
+        id: notifId,
+        recipientUid: lease.tenantUid,
+        senderUid: currentUser.uid,
+        senderName: currentUser.fullName,
+        type: 'billing_notice',
+        title: clampStr(`New bill: ${title}`, SCHEMA_LIMITS.notifTitleMax),
+        body: clampStr(
+          `Your equal share for ${lease.unitLabel} is ${formatCurrency(shareAmt, lease.currency || property.currency)}, due ${dueDate}.`,
+          SCHEMA_LIMITS.notifBodyMax,
+        ),
+        relatedId: chargeId,
+        read: false,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  }
+
+  if (scheduleId) {
+    batch.update(doc(db, 'utilitySchedules', scheduleId), {
+      lastAppliedMonth: monthKey,
+      updatedByUid: currentUser.uid,
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  await batch.commit();
+  return { createdCount: pending.length, skippedDuplicates };
+}
+
+export const AutoElectricModal: React.FC<AutoElectricModalProps> = ({
+  open,
+  onClose,
+  currentUser,
+  properties,
+  leases,
+  charges,
+  schedules,
+  onSaved,
+}) => {
+  const [propertyId, setPropertyId] = useState('');
+  const [category, setCategory] = useState<'electricity' | 'water'>('electricity');
+  const [splitBasis, setSplitBasis] = useState<'tenant' | 'unit'>('tenant');
+  const [defaultTotal, setDefaultTotal] = useState('');
+  const [dueDay, setDueDay] = useState('15');
+  const [enabled, setEnabled] = useState(true);
+  const [autoApplyOnOpen, setAutoApplyOnOpen] = useState(false);
+  const [notes, setNotes] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const currentSchedule = useMemo(
+    () => schedules.find((s) => s.propertyId === propertyId && s.category === category) || null,
+    [schedules, propertyId, category],
+  );
+
+  useEffect(() => {
+    if (!open) return;
+    const initialPropId = propertyId && properties.some((p) => p.id === propertyId)
+      ? propertyId
+      : properties[0]?.id || '';
+    setPropertyId(initialPropId);
+    setError(null);
+  }, [open, properties]);
+
+  useEffect(() => {
+    if (!open || !propertyId) return;
+    if (currentSchedule) {
+      setSplitBasis(currentSchedule.splitBasis);
+      setDefaultTotal(currentSchedule.defaultTotalAmount > 0 ? String(currentSchedule.defaultTotalAmount) : '');
+      setDueDay(String(currentSchedule.dueDayOfMonth));
+      setEnabled(currentSchedule.enabled);
+      setAutoApplyOnOpen(currentSchedule.autoApplyOnOpen);
+      setNotes(currentSchedule.notes || '');
+    } else {
+      setSplitBasis('tenant');
+      setDefaultTotal('');
+      setDueDay('15');
+      setEnabled(true);
+      setAutoApplyOnOpen(false);
+      setNotes('');
+    }
+  }, [open, propertyId, category, currentSchedule?.id]);
+
+  const selectedProperty = properties.find((p) => p.id === propertyId) || null;
+  const targets = useMemo(
+    () => (selectedProperty ? getMonthlyTargets(leases, selectedProperty.id, splitBasis) : []),
+    [leases, selectedProperty, splitBasis],
+  );
+
+  const totalNum = Number(defaultTotal);
+  const perShare =
+    targets.length > 0 && Number.isFinite(totalNum) && totalNum > 0
+      ? roundMoney(totalNum / targets.length)
+      : 0;
+
+  const saveSchedule = async (alsoRunNow: boolean) => {
+    setError(null);
+    if (!selectedProperty) {
+      setError('Add a property first.');
+      return;
+    }
+    const amt = Number(defaultTotal);
+    if (Number.isNaN(amt) || amt <= 0) {
+      setError('Enter a total monthly bill amount greater than zero.');
+      return;
+    }
+    const due = Math.min(31, Math.max(1, Number(dueDay) || 15));
+
+    setSaving(true);
+    try {
+      const scheduleId = currentSchedule?.id || `usch_${selectedProperty.id}_${category}`;
+      const cleanNotes = clampStr(notes, SCHEMA_LIMITS.notesMax);
+      const lastApplied = currentSchedule?.lastAppliedMonth || '';
+
+      await setDoc(doc(db, 'utilitySchedules', scheduleId), {
+        id: scheduleId,
+        propertyId: selectedProperty.id,
+        propertyName: selectedProperty.name,
+        category,
+        splitBasis,
+        defaultTotalAmount: roundMoney(amt),
+        dueDayOfMonth: due,
+        enabled,
+        autoApplyOnOpen,
+        lastAppliedMonth: lastApplied,
+        notes: cleanNotes,
+        updatedByUid: currentUser.uid,
+        createdAt: currentSchedule?.createdAt || serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      if (alsoRunNow) {
+        const res = await runEqualUtilitySplit({
+          property: selectedProperty,
+          leases,
+          existingCharges: charges,
+          totalAmount: roundMoney(amt),
+          category,
+          splitBasis,
+          dueDayOfMonth: due,
+          notes: cleanNotes,
+          currentUser,
+          scheduleId,
+        });
+        if (res.createdCount === 0) {
+          onSaved(
+            res.skippedDuplicates > 0
+              ? 'Schedule saved. All tenants were already billed for this month.'
+              : 'Schedule saved. No active tenants found in this building.',
+          );
+        } else {
+          onSaved(
+            `Schedule saved & applied equal ${category} bill to ${res.createdCount} ${splitBasis === 'unit' ? 'unit(s)' : 'tenant(s)'}.`,
+          );
+        }
+      } else {
+        onSaved(`Auto ${category} schedule saved for ${selectedProperty.name}.`);
+      }
+      onClose();
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('Missing or insufficient permissions')) {
+        handleFirestoreError(err, OperationType.WRITE, 'utilitySchedules');
+      }
+      setError(err instanceof Error ? err.message : 'Could not save auto-electricity schedule.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <BottomSheet
+      open={open}
+      onClose={() => !saving && onClose()}
+      title="Auto-Split Electricity & Water"
+      subtitle="Automatically divide a monthly utility bill equally across every active tenant or unit."
+      maxWidthClass="sm:max-w-lg"
+    >
+      <div className="space-y-4">
+        {error && (
+          <div className="rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-sm text-red-800">{error}</div>
+        )}
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">Property</label>
+            <select
+              value={propertyId}
+              onChange={(e) => setPropertyId(e.target.value)}
+              className="w-full h-10 px-3 rounded-xl bg-white border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-[#14532D]/20 focus:border-[#14532D]"
+            >
+              {properties.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">Utility</label>
+            <select
+              value={category}
+              onChange={(e) => setCategory(e.target.value as 'electricity' | 'water')}
+              className="w-full h-10 px-3 rounded-xl bg-white border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-[#14532D]/20 focus:border-[#14532D]"
+            >
+              <option value="electricity">Electricity</option>
+              <option value="water">Water</option>
+            </select>
+          </div>
+        </div>
+
+        <div>
+          <label className="block text-xs font-medium text-slate-700 mb-1">Divide equally by</label>
+          <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-xl">
+            <button
+              type="button"
+              onClick={() => setSplitBasis('tenant')}
+              className={`min-h-[38px] rounded-lg text-xs sm:text-sm font-medium cursor-pointer ${
+                splitBasis === 'tenant' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+              }`}
+            >
+              Each Tenant ({selectedProperty ? getMonthlyTargets(leases, selectedProperty.id, 'tenant').length : 0})
+            </button>
+            <button
+              type="button"
+              onClick={() => setSplitBasis('unit')}
+              className={`min-h-[38px] rounded-lg text-xs sm:text-sm font-medium cursor-pointer ${
+                splitBasis === 'unit' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+              }`}
+            >
+              Each Unit ({selectedProperty ? getMonthlyTargets(leases, selectedProperty.id, 'unit').length : 0})
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              Total monthly bill ({selectedProperty?.currency || 'PHP'})
+            </label>
+            <input
+              type="number"
+              min="0.01"
+              step="0.01"
+              value={defaultTotal}
+              onChange={(e) => setDefaultTotal(e.target.value)}
+              placeholder="e.g. 12000"
+              className="w-full h-11 px-3.5 rounded-xl bg-white border border-slate-200 text-sm font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-[#14532D]/20 focus:border-[#14532D]"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">Monthly due day (1–31)</label>
+            <input
+              type="number"
+              min="1"
+              max="31"
+              value={dueDay}
+              onChange={(e) => setDueDay(e.target.value)}
+              className="w-full h-11 px-3.5 rounded-xl bg-white border border-slate-200 text-sm font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-[#14532D]/20 focus:border-[#14532D]"
+            />
+          </div>
+        </div>
+
+        {perShare > 0 && (
+          <div className="rounded-xl bg-[#F0FDF4] border border-emerald-200 p-3.5 flex items-center justify-between gap-3">
+            <div>
+              <p className="text-xs font-medium text-[#14532D]">
+                Estimated equal share ({targets.length} {splitBasis === 'unit' ? 'units' : 'tenants'})
+              </p>
+              <p className="mt-0.5 font-mono text-xl font-semibold text-[#14532D] tabular-nums">
+                {formatCurrency(perShare, selectedProperty?.currency || 'PHP')} each
+              </p>
+            </div>
+            <Zap className="w-6 h-6 text-[#14532D] shrink-0" />
+          </div>
+        )}
+
+        <div>
+          <label className="block text-xs font-medium text-slate-700 mb-1">Default remarks (optional)</label>
+          <input
+            type="text"
+            value={notes}
+            onChange={(e) => setNotes(e.target.value)}
+            maxLength={SCHEMA_LIMITS.notesMax}
+            placeholder="e.g. Main Meralco meter divided equally"
+            className="w-full h-10 px-3.5 rounded-xl bg-white border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-[#14532D]/20 focus:border-[#14532D]"
+          />
+        </div>
+
+        <div className="space-y-2.5 rounded-xl border border-slate-200/80 p-3.5 text-xs">
+          <label className="flex items-start gap-2.5 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={enabled}
+              onChange={(e) => setEnabled(e.target.checked)}
+              className="mt-0.5 h-4 w-4 rounded accent-[#14532D]"
+            />
+            <span className="text-slate-700">
+              <strong className="text-slate-900">Enable monthly schedule</strong> — remember this equal-split setup for future months (shared with all management accounts).
+            </span>
+          </label>
+          <label className="flex items-start gap-2.5 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={autoApplyOnOpen}
+              onChange={(e) => setAutoApplyOnOpen(e.target.checked)}
+              className="mt-0.5 h-4 w-4 rounded accent-[#14532D]"
+            />
+            <span className="text-slate-700">
+              <strong className="text-slate-900">Auto-apply on open</strong> — automatically post the equal-split charge once per month when management opens Dwelling (duplicate-safe).
+            </span>
+          </label>
+        </div>
+
+        {currentSchedule?.lastAppliedMonth && (
+          <p className="text-xs text-slate-500 flex items-center gap-1.5">
+            <CalendarClock className="w-3.5 h-3.5" />
+            Last applied for billing month: <span className="font-mono font-medium">{currentSchedule.lastAppliedMonth}</span>
+          </p>
+        )}
+
+        <div className="flex flex-col-reverse sm:flex-row sm:items-center justify-end gap-2 pt-2">
+          <button
+            type="button"
+            disabled={saving}
+            onClick={onClose}
+            className="min-h-[44px] px-4 rounded-xl border border-slate-200 text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            disabled={saving}
+            onClick={() => void saveSchedule(false)}
+            className="min-h-[44px] px-4 rounded-xl border border-emerald-200 bg-[#F0FDF4] text-[#14532D] text-sm font-medium hover:bg-emerald-100/70 disabled:opacity-60 cursor-pointer"
+          >
+            Save Schedule
+          </button>
+          <button
+            type="button"
+            disabled={saving}
+            onClick={() => void saveSchedule(true)}
+            className="min-h-[44px] px-5 rounded-xl bg-[#14532D] text-white text-sm font-medium hover:bg-[#166534] disabled:opacity-60 cursor-pointer"
+          >
+            {saving ? 'Applying...' : 'Save & Split Now'}
+          </button>
+        </div>
+      </div>
+    </BottomSheet>
+  );
+};

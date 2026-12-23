@@ -188,6 +188,28 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "senderUid", "senderName", "senderRole", "text", "createdAt"]
+    },
+    "UtilitySchedule": {
+      "title": "UtilitySchedule",
+      "description": "Recurring monthly utility split configuration to automatically divide electricity or water charges across active tenants or units.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "propertyId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "propertyName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "category": { "type": "string", "enum": ["electricity", "water"] },
+        "splitBasis": { "type": "string", "enum": ["tenant", "unit"] },
+        "defaultTotalAmount": { "type": "number" },
+        "dueDayOfMonth": { "type": "number" },
+        "enabled": { "type": "boolean" },
+        "autoApplyOnOpen": { "type": "boolean" },
+        "lastAppliedMonth": { "type": "string", "maxLength": 7 },
+        "notes": { "type": "string", "maxLength": 400 },
+        "updatedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "propertyId", "propertyName", "category", "splitBasis", "defaultTotalAmount", "dueDayOfMonth", "enabled", "autoApplyOnOpen", "lastAppliedMonth", "notes", "updatedByUid", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -226,6 +248,10 @@
     "/staffMessages/{messageId}": {
       "schema": { "$ref": "#/entities/StaffMessage" },
       "description": "Private real-time chat channel accessible only to verified managers, admins, and owners."
+    },
+    "/utilitySchedules/{scheduleId}": {
+      "schema": { "$ref": "#/entities/UtilitySchedule" },
+      "description": "Shared monthly auto-split electricity/water billing schedules managed by staff."
     }
   }
 }

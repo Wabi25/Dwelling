@@ -1,6 +1,7 @@
 import React from 'react';
-import { BellRing, Building2, ChevronRight, Plus, Receipt, Upload, Zap } from 'lucide-react';
-import type { AppTab, Charge, Lease, Payment, Property, UserProfile } from '../types';
+import { format } from 'date-fns';
+import { BellRing, Building2, CalendarClock, ChevronRight, Plus, Receipt, Upload, Zap } from 'lucide-react';
+import type { AppTab, Charge, Lease, Payment, Property, UserProfile, UtilitySchedule } from '../types';
 import {
   formatCurrency,
   formatDueSummary,
@@ -19,11 +20,15 @@ interface DashboardViewProps {
   leases: Lease[];
   charges: Charge[];
   payments: Payment[];
+  utilitySchedules?: UtilitySchedule[];
   onNavigate: (tab: AppTab) => void;
   onAddProperty: () => void;
   onAddLease: () => void;
   onAddCharge: () => void;
+  onGenerateMonthRent?: () => void;
   onApplyElectricAll: () => void;
+  onOpenAutoElectric?: () => void;
+  onRunDueSchedule?: (schedule: UtilitySchedule) => void;
   onSendReminder: (charge?: Charge) => void;
   onUploadProof: (charge: Charge) => void;
   onReviewPayment: (payment: Payment) => void;
@@ -35,11 +40,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   leases,
   charges,
   payments,
+  utilitySchedules = [],
   onNavigate,
   onAddProperty,
   onAddLease,
   onAddCharge,
+  onGenerateMonthRent,
   onApplyElectricAll,
+  onOpenAutoElectric,
+  onRunDueSchedule,
   onSendReminder,
   onUploadProof,
   onReviewPayment,
@@ -58,6 +67,23 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     .reduce((sum, c) => sum + c.amount, 0);
   const outstandingTotal = outstanding.reduce((sum, c) => sum + c.amount, 0);
   const activeLeaseCount = leases.filter((l) => l.status !== 'ended').length;
+  const totalUnits = properties.reduce((sum, p) => sum + (p.totalUnits || 0), 0);
+  const occupancyPct = totalUnits > 0 ? Math.min(100, Math.round((activeLeaseCount / totalUnits) * 100)) : 0;
+  const totalBilled = normalizedCharges.reduce((sum, c) => sum + c.amount, 0);
+  const collectionPct = totalBilled > 0 ? Math.min(100, Math.round((collectedTotal / totalBilled) * 100)) : 0;
+
+  const currentMonthKey = format(new Date(), 'yyyy-MM');
+  const currentMonthLabel = format(new Date(), 'MMMM yyyy');
+  const rentTitleLower = `${currentMonthLabel} rent`.toLowerCase();
+  const missingRentCount = leases.filter(
+    (l) =>
+      l.status !== 'ended' &&
+      l.monthlyRent > 0 &&
+      !charges.some((c) => c.leaseId === l.id && c.category === 'rent' && c.title.toLowerCase() === rentTitleLower),
+  ).length;
+  const dueSchedules = utilitySchedules.filter(
+    (s) => s.enabled && s.defaultTotalAmount > 0 && s.lastAppliedMonth !== currentMonthKey,
+  );
 
   const upcomingCharges = [...outstanding]
     .sort((a, b) => a.dueDate.localeCompare(b.dueDate))
@@ -308,6 +334,17 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <Zap className="w-4 h-4" />
             All Electric
           </button>
+          {onOpenAutoElectric && (
+            <button
+              type="button"
+              onClick={onOpenAutoElectric}
+              disabled={properties.length === 0}
+              className="min-h-[44px] inline-flex items-center gap-1.5 px-4 rounded-xl border border-slate-200 bg-white text-slate-800 text-sm font-medium hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <CalendarClock className="w-4 h-4" />
+              Auto Split
+            </button>
+          )}
           <button
             type="button"
             onClick={() => onSendReminder()}
@@ -403,6 +440,82 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               </p>
               <p className="mt-1 text-xs text-slate-500">Total collected</p>
             </button>
+          </div>
+
+          {/* Operational health bars + smart one-click actions */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+            <div className="lg:col-span-6 bg-white border border-slate-200/80 rounded-2xl p-4 sm:p-5 space-y-3.5">
+              <div>
+                <div className="flex items-center justify-between text-xs mb-1.5">
+                  <span className="font-medium text-slate-700">Collection Rate</span>
+                  <span className="font-mono font-semibold text-[#166534] tabular-nums">{collectionPct}%</span>
+                </div>
+                <div className="h-2 rounded-full bg-slate-100 overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-[#14532D] transition-all duration-300"
+                    style={{ width: `${collectionPct}%` }}
+                  />
+                </div>
+              </div>
+              <div>
+                <div className="flex items-center justify-between text-xs mb-1.5">
+                  <span className="font-medium text-slate-700">Unit Occupancy</span>
+                  <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                    {activeLeaseCount}/{totalUnits} ({occupancyPct}%)
+                  </span>
+                </div>
+                <div className="h-2 rounded-full bg-slate-100 overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-[#15803D] transition-all duration-300"
+                    style={{ width: `${occupancyPct}%` }}
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="lg:col-span-6 bg-white border border-slate-200/80 rounded-2xl p-4 sm:p-5 flex flex-col justify-center gap-2.5">
+              <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                Smart Billing Actions
+              </p>
+              {dueSchedules.length > 0 && onRunDueSchedule && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[#F0FDF4] border border-emerald-200 px-3.5 py-2.5">
+                  <div className="min-w-0">
+                    <p className="text-xs font-semibold text-[#14532D] truncate">
+                      {dueSchedules[0].propertyName} · Monthly {dueSchedules[0].category} split ready
+                    </p>
+                    <p className="text-[11px] text-slate-600">
+                      {formatCurrency(dueSchedules[0].defaultTotalAmount, defaultCurrency)} divided equally by {dueSchedules[0].splitBasis}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onRunDueSchedule(dueSchedules[0])}
+                    className="min-h-[36px] px-3 rounded-lg bg-[#14532D] text-white text-xs font-medium hover:bg-[#166534] whitespace-nowrap cursor-pointer"
+                  >
+                    Apply Now
+                  </button>
+                </div>
+              )}
+              {missingRentCount > 0 && onGenerateMonthRent && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-amber-50/70 border border-amber-200 px-3.5 py-2.5">
+                  <p className="text-xs font-medium text-amber-900">
+                    {missingRentCount} {missingRentCount === 1 ? 'tenant is' : 'tenants are'} missing {currentMonthLabel} rent.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={onGenerateMonthRent}
+                    className="min-h-[36px] px-3 rounded-lg bg-[#14532D] text-white text-xs font-medium hover:bg-[#166534] whitespace-nowrap cursor-pointer"
+                  >
+                    Generate Rent
+                  </button>
+                </div>
+              )}
+              {dueSchedules.length === 0 && missingRentCount === 0 && (
+                <p className="text-xs text-slate-600">
+                  All scheduled monthly rent and utility splits are up to date for {currentMonthLabel}.
+                </p>
+              )}
+            </div>
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">

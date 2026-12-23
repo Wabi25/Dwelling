@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { doc, serverTimestamp, updateDoc } from 'firebase/firestore';
-import { Bell, Download, KeyRound, LogOut, RefreshCw, UserPlus } from 'lucide-react';
+import { Bell, Download, KeyRound, LogOut, RefreshCw, Settings, UserPlus } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import { SCHEMA_LIMITS, type StaffInvite, type UserProfile, type UserRole } from '../types';
 import { clampStr, formatRoleLabel, isOwnerOrAdminRole } from '../utils/format';
@@ -19,6 +19,7 @@ interface AccountViewProps {
   updateInfo: AppUpdateInfo | null;
   checkingUpdate: boolean;
   onCheckForUpdates: () => Promise<AppUpdateInfo | null>;
+  onOpenSettings?: () => void;
   onInviteStaff: () => void;
   onProfileUpdated: (profile: UserProfile) => void;
   onUserRoleUpdated: (uid: string, role: UserRole) => void;
@@ -32,6 +33,7 @@ export const AccountView: React.FC<AccountViewProps> = ({
   updateInfo,
   checkingUpdate,
   onCheckForUpdates,
+  onOpenSettings,
   onInviteStaff,
   onProfileUpdated,
   onUserRoleUpdated,
@@ -123,8 +125,18 @@ export const AccountView: React.FC<AccountViewProps> = ({
             {currentUser.email} <span aria-hidden="true">·</span> {formatRoleLabel(currentUser.role)}
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <PWAInstallButton variant="subtle" />
+          {onOpenSettings && (
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              className="min-h-[44px] inline-flex items-center gap-1.5 px-4 rounded-xl border border-slate-200 bg-white text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+            >
+              <Settings className="w-4 h-4" />
+              Settings
+            </button>
+          )}
           <button
             type="button"
             onClick={onSignOut}

@@ -47,6 +47,7 @@ export const SCHEMA_LIMITS = {
   notifBodyMax: 500,
   chatTextMax: 1000,
   inlineProofMaxChars: 220000,
+  monthKeyRegex: /^\d{4}-\d{2}$/,
 };
 
 export interface UserProfile {
@@ -184,4 +185,29 @@ export interface StaffMessage {
   createdAt?: Timestamp | null;
 }
 
-export type AppTab = 'home' | 'charges' | 'properties' | 'payments' | 'chat' | 'notifications' | 'account';
+export interface UtilitySchedule {
+  id: string;
+  propertyId: string;
+  propertyName: string;
+  category: 'electricity' | 'water';
+  splitBasis: 'tenant' | 'unit';
+  defaultTotalAmount: number;
+  dueDayOfMonth: number;
+  enabled: boolean;
+  autoApplyOnOpen: boolean;
+  lastAppliedMonth: string;
+  notes: string;
+  updatedByUid: string;
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
+}
+
+export type AppTab =
+  | 'home'
+  | 'charges'
+  | 'properties'
+  | 'payments'
+  | 'chat'
+  | 'notifications'
+  | 'account'
+  | 'settings';
