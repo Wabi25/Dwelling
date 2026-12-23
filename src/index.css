@@ -21,6 +21,8 @@ body {
   font-family: var(--font-sans);
   background-color: #F6F7F8;
   color: #111827;
+  min-height: 100dvh;
+  overflow-x: hidden;
   -webkit-tap-highlight-color: transparent;
 }
 
@@ -38,6 +40,11 @@ h1, h2, h3, h4, .font-display {
 
 .pt-safe {
   padding-top: env(safe-area-inset-top, 0px);
+}
+
+.px-safe {
+  padding-left: max(0px, env(safe-area-inset-left, 0px));
+  padding-right: max(0px, env(safe-area-inset-right, 0px));
 }
 
 @keyframes sheetSlideUp {

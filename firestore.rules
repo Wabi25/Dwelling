@@ -185,7 +185,7 @@ service cloud.firestore {
         isValidId(data.propertyId) &&
         data.propertyName is string && data.propertyName.size() >= 1 && data.propertyName.size() <= 120 &&
         data.unitLabel is string && data.unitLabel.size() >= 1 && data.unitLabel.size() <= 40 &&
-        isValidId(data.tenantUid) &&
+        data.tenantUid is string && data.tenantUid.size() <= 128 &&
         data.tenantName is string && data.tenantName.size() >= 1 && data.tenantName.size() <= 100 &&
         data.amount is number && data.amount > 0 && data.amount <= 100000000 &&
         isValidCurrency(data.currency) &&
@@ -223,13 +223,24 @@ service cloud.firestore {
         isValidId(data.recipientUid) &&
         isValidId(data.senderUid) &&
         data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 100 &&
-        data.type in ['due_reminder', 'payment_submitted', 'payment_accepted', 'payment_rejected', 'charge_added', 'announcement'] &&
+        data.type in ['due_reminder', 'billing_notice', 'payment_submitted', 'payment_accepted', 'payment_rejected', 'charge_added', 'chat_message', 'announcement'] &&
         data.title is string && data.title.size() >= 1 && data.title.size() <= 140 &&
         data.body is string && data.body.size() >= 1 && data.body.size() <= 500 &&
         data.relatedId is string && data.relatedId.size() <= 128 &&
         data.read is bool &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
+    }
+
+    function isValidStaffMessage(data) {
+      return data.keys().hasAll(['id', 'senderUid', 'senderName', 'senderRole', 'text', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'senderUid', 'senderName', 'senderRole', 'text', 'createdAt']) &&
+        isValidId(data.id) &&
+        isValidId(data.senderUid) &&
+        data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 100 &&
+        data.senderRole in ['manager', 'admin', 'owner'] &&
+        data.text is string && data.text.size() >= 1 && data.text.size() <= 1000 &&
+        data.createdAt is timestamp;
     }
 
     // ---------- Helper for Staff Invite Verification ----------
@@ -438,7 +449,10 @@ service cloud.firestore {
             incoming().diff(existing()).affectedKeys().hasOnly(['tenantUid', 'updatedAt']))
         );
 
-      allow delete: if isValidId(chargeId) && isOwnerOrAdmin();
+      allow delete: if isValidId(chargeId) && (
+        isOwnerOrAdmin() ||
+        (isStaff() && existing().status in ['unpaid', 'overdue', 'rejected'])
+      );
     }
 
     match /payments/{paymentId} {
@@ -455,15 +469,25 @@ service cloud.firestore {
         isVerified() &&
         isValidPayment(incoming()) &&
         incoming().id == paymentId &&
-        incoming().tenantUid == request.auth.uid &&
-        incoming().status == 'pending' &&
-        incoming().reviewedByUid == '' &&
-        incoming().reviewedByName == '' &&
-        incoming().rejectionReason == '' &&
         exists(/databases/$(database)/documents/charges/$(incoming().chargeId)) &&
-        get(/databases/$(database)/documents/charges/$(incoming().chargeId)).data.tenantUid == request.auth.uid &&
         incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
+        incoming().updatedAt == request.time &&
+        (
+          // Tenant submitting proof of payment for their own charge
+          (incoming().tenantUid == request.auth.uid &&
+            incoming().status == 'pending' &&
+            incoming().reviewedByUid == '' &&
+            incoming().reviewedByName == '' &&
+            incoming().rejectionReason == '' &&
+            get(/databases/$(database)/documents/charges/$(incoming().chargeId)).data.tenantUid == request.auth.uid) ||
+          // Staff manually declaring a tenant paid without proof of payment
+          (isStaff() &&
+            incoming().status == 'accepted' &&
+            incoming().reviewedByUid == request.auth.uid &&
+            incoming().proofUrl == '' &&
+            incoming().hasInlineProof == false &&
+            incoming().rejectionReason == '')
+        );
 
       allow update: if isValidId(paymentId) &&
         isVerified() &&
@@ -554,6 +578,25 @@ service cloud.firestore {
       allow delete: if isValidId(notificationId) && isVerified() && (
         existing().recipientUid == request.auth.uid ||
         isOwnerOrAdmin()
+      );
+    }
+
+    match /staffMessages/{messageId} {
+      allow get: if isValidId(messageId) && isStaff();
+      allow list: if isStaff();
+
+      allow create: if isValidId(messageId) &&
+        isStaff() &&
+        isValidStaffMessage(incoming()) &&
+        incoming().id == messageId &&
+        incoming().senderUid == request.auth.uid &&
+        incoming().createdAt == request.time;
+
+      allow update: if false;
+
+      allow delete: if isValidId(messageId) && (
+        isOwnerOrAdmin() ||
+        (isStaff() && existing().senderUid == request.auth.uid)
       );
     }
   }

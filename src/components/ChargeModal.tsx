@@ -1,12 +1,14 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { format } from 'date-fns';
 import { doc, serverTimestamp, writeBatch } from 'firebase/firestore';
+import { Calculator, Zap } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import {
   SCHEMA_LIMITS,
   type Charge,
   type ChargeCategory,
   type Lease,
+  type Property,
   type UserProfile,
 } from '../types';
 import {
@@ -19,44 +21,148 @@ import {
 } from '../utils/format';
 import { BottomSheet } from './BottomSheet';
 
+export type ChargeModalScope = 'single' | 'batch_rent' | 'batch_utility';
+
 interface ChargeModalProps {
   open: boolean;
   onClose: () => void;
   currentUser: UserProfile;
+  properties: Property[];
   leases: Lease[];
+  existingCharges: Charge[];
   defaultLeaseId?: string;
+  defaultScope?: ChargeModalScope;
+  defaultPropertyId?: string;
   onCreated: (charges: Charge[]) => void;
+}
+
+interface MeterDraft {
+  prev: string;
+  curr: string;
+  customAmount: string;
+}
+
+function roundMoney(n: number): number {
+  return Math.round((n + Number.EPSILON) * 100) / 100;
 }
 
 export const ChargeModal: React.FC<ChargeModalProps> = ({
   open,
   onClose,
   currentUser,
+  properties,
   leases,
+  existingCharges,
   defaultLeaseId,
+  defaultScope = 'single',
+  defaultPropertyId = 'all',
   onCreated,
 }) => {
-  const activeLeases = leases.filter((l) => l.status !== 'ended');
-  const [scope, setScope] = useState<'single' | 'batch_rent'>('single');
+  const activeLeases = useMemo(
+    () => leases.filter((l) => l.status !== 'ended'),
+    [leases],
+  );
+
+  const [scope, setScope] = useState<ChargeModalScope>('single');
+  const [propertyFilter, setPropertyFilter] = useState<string>('all');
+
+  // Single bill state
   const [leaseId, setLeaseId] = useState('');
   const [category, setCategory] = useState<ChargeCategory>('rent');
   const [title, setTitle] = useState('');
   const [amount, setAmount] = useState('');
   const [dueDate, setDueDate] = useState('');
   const [notes, setNotes] = useState('');
+  const [singlePrevMeter, setSinglePrevMeter] = useState('');
+  const [singleCurrMeter, setSingleCurrMeter] = useState('');
+  const [singleRate, setSingleRate] = useState('');
+
+  // Batch rent state
   const [monthOffset, setMonthOffset] = useState(0);
+  const [skipDuplicates, setSkipDuplicates] = useState(true);
+
+  // Batch electric / utility state
+  const [utilityCategory, setUtilityCategory] = useState<'electricity' | 'water' | 'other'>('electricity');
+  const [targetBasis, setTargetBasis] = useState<'unit' | 'tenant'>('unit');
+  const [calcMode, setCalcMode] = useState<'split_total' | 'fixed_each' | 'meter'>('split_total');
+  const [utilityTotal, setUtilityTotal] = useState('');
+  const [utilityFixed, setUtilityFixed] = useState('');
+  const [utilityRate, setUtilityRate] = useState('');
+  const [utilityTitle, setUtilityTitle] = useState('');
+  const [utilityDueDate, setUtilityDueDate] = useState('');
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [meterDrafts, setMeterDrafts] = useState<Record<string, MeterDraft>>({});
+  const [notifyTenants, setNotifyTenants] = useState(true);
+
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const targetMonthLabel = format(
+    new Date(new Date().getFullYear(), new Date().getMonth() + monthOffset, 1),
+    'MMMM yyyy',
+  );
+
+  // Filtered leases by selected building
+  const scopedLeases = useMemo(
+    () =>
+      propertyFilter === 'all'
+        ? activeLeases
+        : activeLeases.filter((l) => l.propertyId === propertyFilter),
+    [activeLeases, propertyFilter],
+  );
+
+  // Unique target rows for utility billing: either 1 row per unique unit or 1 row per tenant lease
+  const utilityTargets = useMemo(() => {
+    if (targetBasis === 'tenant') return scopedLeases;
+    const seenUnits = new Set<string>();
+    const unique: Lease[] = [];
+    for (const l of scopedLeases) {
+      const unitKey = `${l.propertyId}::${l.unitLabel.trim().toLowerCase()}`;
+      if (!seenUnits.has(unitKey)) {
+        seenUnits.add(unitKey);
+        unique.push(l);
+      }
+    }
+    return unique;
+  }, [scopedLeases, targetBasis]);
+
+  // Existing rent charges for the chosen billing month (to detect duplicates)
+  const duplicateRentLeaseIds = useMemo(() => {
+    const titleLower = `${targetMonthLabel} Rent`.toLowerCase();
+    return new Set(
+      existingCharges
+        .filter((c) => c.category === 'rent' && c.title.toLowerCase() === titleLower)
+        .map((c) => c.leaseId),
+    );
+  }, [existingCharges, targetMonthLabel]);
+
   useEffect(() => {
+    if (!open) return;
+    const monthLabel = format(new Date(), 'MMMM yyyy');
     const initialLease =
       activeLeases.find((l) => l.id === defaultLeaseId) || activeLeases[0];
-    setScope('single');
+
+    setScope(defaultScope);
+    setPropertyFilter(defaultPropertyId || 'all');
     setLeaseId(initialLease?.id || '');
-    setCategory('rent');
+    setCategory(defaultScope === 'batch_utility' ? 'electricity' : 'rent');
     setMonthOffset(0);
+    setSkipDuplicates(true);
+    setUtilityCategory('electricity');
+    setTargetBasis('unit');
+    setCalcMode('split_total');
+    setUtilityTotal('');
+    setUtilityFixed('');
+    setUtilityRate('');
+    setUtilityTitle(`${monthLabel} Electricity Bill`);
+    setUtilityDueDate(getNextDueDateForDay(initialLease?.dueDayOfMonth || 15, 0));
+    setMeterDrafts({});
+    setNotifyTenants(true);
+    setSinglePrevMeter('');
+    setSingleCurrMeter('');
+    setSingleRate('');
+
     if (initialLease) {
-      const monthLabel = format(new Date(), 'MMMM yyyy');
       setTitle(`${monthLabel} Rent`);
       setAmount(String(initialLease.monthlyRent));
       setDueDate(getNextDueDateForDay(initialLease.dueDayOfMonth, 0));
@@ -67,7 +173,37 @@ export const ChargeModal: React.FC<ChargeModalProps> = ({
     }
     setNotes('');
     setError(null);
-  }, [open, defaultLeaseId, leases.length]);
+  }, [open, defaultLeaseId, defaultScope, defaultPropertyId, activeLeases.length]);
+
+  // Keep all targets selected by default when property filter or basis changes
+  useEffect(() => {
+    if (!open) return;
+    setSelectedIds(new Set(utilityTargets.map((l) => l.id)));
+  }, [open, propertyFilter, targetBasis, utilityTargets.length]);
+
+  // Auto-calculate single bill meter amount when user enters prev/curr/rate
+  useEffect(() => {
+    if (category !== 'electricity' && category !== 'water') return;
+    const prev = Number(singlePrevMeter);
+    const curr = Number(singleCurrMeter);
+    const rate = Number(singleRate);
+    if (
+      singlePrevMeter !== '' &&
+      singleCurrMeter !== '' &&
+      singleRate !== '' &&
+      Number.isFinite(prev) &&
+      Number.isFinite(curr) &&
+      Number.isFinite(rate) &&
+      curr >= prev &&
+      rate > 0
+    ) {
+      const usage = roundMoney(curr - prev);
+      const total = roundMoney(usage * rate);
+      setAmount(total > 0 ? String(total) : '');
+      const unitStr = category === 'electricity' ? 'kWh' : 'cu.m.';
+      setNotes(`Meter: ${prev} → ${curr} ${unitStr} (${usage} ${unitStr} × ${rate}/${unitStr})`);
+    }
+  }, [category, singlePrevMeter, singleCurrMeter, singleRate]);
 
   const handleLeaseChange = (nextLeaseId: string) => {
     setLeaseId(nextLeaseId);
@@ -92,10 +228,108 @@ export const ChargeModal: React.FC<ChargeModalProps> = ({
     }
   };
 
-  const targetMonthLabel = format(
-    new Date(new Date().getFullYear(), new Date().getMonth() + monthOffset, 1),
-    'MMMM yyyy',
+  const handleUtilityCategoryChange = (nextCat: 'electricity' | 'water' | 'other') => {
+    setUtilityCategory(nextCat);
+    const monthLabel = format(new Date(), 'MMMM yyyy');
+    const label =
+      nextCat === 'electricity'
+        ? 'Electricity Bill'
+        : nextCat === 'water'
+          ? 'Water Bill'
+          : 'Shared Utility Charge';
+    setUtilityTitle(`${monthLabel} ${label}`);
+  };
+
+  const toggleTarget = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleAllTargets = () => {
+    if (selectedIds.size === utilityTargets.length) {
+      setSelectedIds(new Set());
+    } else {
+      setSelectedIds(new Set(utilityTargets.map((l) => l.id)));
+    }
+  };
+
+  // Compute planned batch utility rows
+  const plannedUtilityRows = useMemo(() => {
+    const chosen = utilityTargets.filter((l) => selectedIds.has(l.id));
+    if (chosen.length === 0) return [];
+
+    if (calcMode === 'split_total') {
+      const total = Number(utilityTotal);
+      if (!Number.isFinite(total) || total <= 0) return [];
+      const base = Math.floor((total * 100) / chosen.length) / 100;
+      const totalBaseCents = Math.round(base * 100) * chosen.length;
+      const remainderCents = Math.round(total * 100) - totalBaseCents;
+      return chosen.map((lease, idx) => ({
+        lease,
+        amount: roundMoney(base + (idx < remainderCents ? 0.01 : 0)),
+        autoNote: `Equal split (${chosen.length} ${targetBasis === 'unit' ? 'units' : 'tenants'}) of ${formatCurrency(total, lease.currency)}`,
+      }));
+    }
+
+    if (calcMode === 'fixed_each') {
+      const fixed = Number(utilityFixed);
+      if (!Number.isFinite(fixed) || fixed <= 0) return [];
+      return chosen.map((lease) => ({
+        lease,
+        amount: roundMoney(fixed),
+        autoNote: `Standard ${utilityCategory} rate per ${targetBasis}`,
+      }));
+    }
+
+    // Meter / custom per unit mode
+    const rate = Number(utilityRate);
+    const unitStr = utilityCategory === 'electricity' ? 'kWh' : utilityCategory === 'water' ? 'cu.m.' : 'units';
+    return chosen
+      .map((lease) => {
+        const draft = meterDrafts[lease.id] || { prev: '', curr: '', customAmount: '' };
+        const hasMeter = draft.prev !== '' && draft.curr !== '' && Number.isFinite(rate) && rate > 0;
+        if (hasMeter) {
+          const prev = Number(draft.prev);
+          const curr = Number(draft.curr);
+          if (Number.isFinite(prev) && Number.isFinite(curr) && curr >= prev) {
+            const usage = roundMoney(curr - prev);
+            const amt = roundMoney(usage * rate);
+            return {
+              lease,
+              amount: amt,
+              autoNote: `Meter: ${prev} → ${curr} ${unitStr} (${usage} ${unitStr} × ${rate}/${unitStr})`,
+            };
+          }
+        }
+        const custom = Number(draft.customAmount);
+        if (Number.isFinite(custom) && custom > 0) {
+          return {
+            lease,
+            amount: roundMoney(custom),
+            autoNote: `${utilityCategory} charge`,
+          };
+        }
+        return null;
+      })
+      .filter((row): row is { lease: Lease; amount: number; autoNote: string } => row !== null && row.amount > 0);
+  }, [utilityTargets, selectedIds, calcMode, utilityTotal, utilityFixed, utilityRate, meterDrafts, targetBasis, utilityCategory]);
+
+  const plannedUtilityTotal = useMemo(
+    () => roundMoney(plannedUtilityRows.reduce((s, r) => s + r.amount, 0)),
+    [plannedUtilityRows],
   );
+
+  const rentCandidates = useMemo(() => {
+    return scopedLeases.filter((l) => {
+      if (l.monthlyRent <= 0) return false;
+      if (skipDuplicates && duplicateRentLeaseIds.has(l.id)) return false;
+      return true;
+    });
+  }, [scopedLeases, skipDuplicates, duplicateRentLeaseIds]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -112,8 +346,7 @@ export const ChargeModal: React.FC<ChargeModalProps> = ({
       const created: Charge[] = [];
 
       if (scope === 'batch_rent') {
-        for (const lease of activeLeases) {
-          if (lease.monthlyRent <= 0) continue;
+        for (const lease of rentCandidates) {
           const id = generateSafeId('chg');
           const leaseDueDate = getNextDueDateForDay(lease.dueDayOfMonth, monthOffset);
           const days = getDaysUntilDue(leaseDueDate);
@@ -144,7 +377,7 @@ export const ChargeModal: React.FC<ChargeModalProps> = ({
           });
           created.push(chargeData);
 
-          if (lease.tenantUid) {
+          if (notifyTenants && lease.tenantUid) {
             const notifId = generateSafeId('ntf');
             batch.set(doc(db, 'notifications', notifId), {
               id: notifId,
@@ -154,6 +387,75 @@ export const ChargeModal: React.FC<ChargeModalProps> = ({
               type: 'charge_added',
               title: `New bill: ${chargeData.title}`,
               body: `${formatCurrency(chargeData.amount, chargeData.currency)} for ${lease.unitLabel} is due on ${leaseDueDate}.`,
+              relatedId: id,
+              read: false,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+        }
+      } else if (scope === 'batch_utility') {
+        const cleanTitle = clampStr(utilityTitle, SCHEMA_LIMITS.titleMax);
+        if (!cleanTitle || !utilityDueDate) {
+          setError('Utility bill title and due date are required.');
+          setSaving(false);
+          return;
+        }
+        if (plannedUtilityRows.length === 0) {
+          setError('Select at least one unit/tenant and enter valid amounts or meter readings.');
+          setSaving(false);
+          return;
+        }
+
+        const days = getDaysUntilDue(utilityDueDate);
+        const status: 'unpaid' | 'overdue' = days !== null && days < 0 ? 'overdue' : 'unpaid';
+
+        for (const row of plannedUtilityRows) {
+          const { lease, amount: rowAmt, autoNote } = row;
+          const id = generateSafeId('chg');
+          const combinedNote = clampStr(
+            notes.trim() ? `${autoNote} · ${notes.trim()}` : autoNote,
+            SCHEMA_LIMITS.notesMax,
+          );
+          const chargeData: Charge = {
+            id,
+            propertyId: lease.propertyId,
+            propertyName: lease.propertyName,
+            leaseId: lease.id,
+            unitLabel: lease.unitLabel,
+            tenantUid: lease.tenantUid,
+            tenantName: lease.tenantName,
+            tenantEmail: lease.tenantEmail,
+            title: cleanTitle,
+            category: utilityCategory,
+            amount: rowAmt,
+            currency: lease.currency,
+            dueDate: utilityDueDate,
+            notes: combinedNote,
+            status,
+            latestPaymentId: '',
+            createdByUid: currentUser.uid,
+          };
+          batch.set(doc(db, 'charges', id), {
+            ...chargeData,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          created.push(chargeData);
+
+          if (notifyTenants && lease.tenantUid) {
+            const notifId = generateSafeId('ntf');
+            batch.set(doc(db, 'notifications', notifId), {
+              id: notifId,
+              recipientUid: lease.tenantUid,
+              senderUid: currentUser.uid,
+              senderName: currentUser.fullName,
+              type: 'billing_notice',
+              title: `New bill: ${cleanTitle}`,
+              body: clampStr(
+                `${formatCurrency(rowAmt, lease.currency)} for ${lease.unitLabel} is due on ${utilityDueDate}. ${combinedNote}`,
+                SCHEMA_LIMITS.notifBodyMax,
+              ),
               relatedId: id,
               read: false,
               createdAt: serverTimestamp(),
@@ -195,7 +497,7 @@ export const ChargeModal: React.FC<ChargeModalProps> = ({
           tenantEmail: lease.tenantEmail,
           title: cleanTitle,
           category,
-          amount: amt,
+          amount: roundMoney(amt),
           currency: lease.currency,
           dueDate,
           notes: clampStr(notes, SCHEMA_LIMITS.notesMax),
@@ -210,7 +512,7 @@ export const ChargeModal: React.FC<ChargeModalProps> = ({
         });
         created.push(chargeData);
 
-        if (lease.tenantUid) {
+        if (notifyTenants && lease.tenantUid) {
           const notifId = generateSafeId('ntf');
           batch.set(doc(db, 'notifications', notifId), {
             id: notifId,
@@ -229,7 +531,7 @@ export const ChargeModal: React.FC<ChargeModalProps> = ({
       }
 
       if (created.length === 0) {
-        setError('No active leases had a rent amount greater than zero.');
+        setError('No bills to create with the current filters and settings.');
         setSaving(false);
         return;
       }
@@ -247,38 +549,84 @@ export const ChargeModal: React.FC<ChargeModalProps> = ({
     }
   };
 
+  const defaultCurrency =
+    scopedLeases[0]?.currency || properties[0]?.currency || 'PHP';
+
+  const unitLabel =
+    utilityCategory === 'electricity'
+      ? 'kWh'
+      : utilityCategory === 'water'
+        ? 'cu.m.'
+        : 'units';
+
   return (
     <BottomSheet
       open={open}
       onClose={onClose}
-      title="Add Rent or Other Charge"
-      subtitle="Bill an individual tenant or generate rent for all active units using each tenant's due date."
+      title={
+        scope === 'batch_utility'
+          ? 'Apply Electric / Utility Bill'
+          : scope === 'batch_rent'
+            ? 'Generate Monthly Rent'
+            : 'Add Rent or Utility Charge'
+      }
+      subtitle="Bill one tenant, generate rent for all units, or apply electricity charges across units and tenants."
+      maxWidthClass="sm:max-w-xl"
     >
       <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
         {error && (
           <div className="rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-sm text-red-800">{error}</div>
         )}
 
-        <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-xl">
+        <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-xl">
           <button
             type="button"
             onClick={() => setScope('single')}
-            className={`min-h-[40px] rounded-lg text-sm font-medium transition-colors cursor-pointer ${
+            className={`min-h-[40px] rounded-lg text-xs sm:text-sm font-medium transition-colors cursor-pointer px-1 ${
               scope === 'single' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            Single Tenant
+            Single Bill
           </button>
           <button
             type="button"
             onClick={() => setScope('batch_rent')}
-            className={`min-h-[40px] rounded-lg text-sm font-medium transition-colors cursor-pointer ${
+            className={`min-h-[40px] rounded-lg text-xs sm:text-sm font-medium transition-colors cursor-pointer px-1 ${
               scope === 'batch_rent' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            All Units Rent
+            All Rent
+          </button>
+          <button
+            type="button"
+            onClick={() => setScope('batch_utility')}
+            className={`min-h-[40px] inline-flex items-center justify-center gap-1 rounded-lg text-xs sm:text-sm font-medium transition-colors cursor-pointer px-1 ${
+              scope === 'batch_utility' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <Zap className="w-3.5 h-3.5 shrink-0 text-[#14532D]" />
+            <span>All Electric</span>
           </button>
         </div>
+
+        {/* Property scope selector for batch modes */}
+        {scope !== 'single' && properties.length > 1 && (
+          <div>
+            <label className="block text-xs font-medium text-slate-600 mb-1">Property filter</label>
+            <select
+              value={propertyFilter}
+              onChange={(e) => setPropertyFilter(e.target.value)}
+              className="w-full h-10 px-3 rounded-xl bg-white border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-[#14532D]/20 focus:border-[#14532D]"
+            >
+              <option value="all">All properties ({activeLeases.length} active leases)</option>
+              {properties.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
 
         {scope === 'batch_rent' ? (
           <div className="space-y-3">
@@ -307,9 +655,260 @@ export const ChargeModal: React.FC<ChargeModalProps> = ({
                 })}
               </div>
             </div>
+
+            <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={skipDuplicates}
+                onChange={(e) => setSkipDuplicates(e.target.checked)}
+                className="h-4 w-4 rounded accent-[#14532D]"
+              />
+              <span>Skip units that already have a {targetMonthLabel} Rent bill</span>
+            </label>
+
             <div className="rounded-xl bg-slate-50 border border-slate-200/80 p-3.5 text-sm text-slate-600 leading-relaxed">
-              This creates <strong className="text-slate-900">{activeLeases.filter((l) => l.monthlyRent > 0).length}</strong>{' '}
-              rent bills for <strong className="text-slate-900">{targetMonthLabel}</strong>, automatically applying each tenant&apos;s individual monthly rate and due day.
+              This creates <strong className="text-slate-900">{rentCandidates.length}</strong>{' '}
+              rent {rentCandidates.length === 1 ? 'bill' : 'bills'} for{' '}
+              <strong className="text-slate-900">{targetMonthLabel}</strong> using each tenant&apos;s monthly rent and due day.
+              {skipDuplicates && duplicateRentLeaseIds.size > 0 && (
+                <span className="block mt-1 text-xs text-slate-500">
+                  Skipping {duplicateRentLeaseIds.size} unit(s) already billed for {targetMonthLabel}.
+                </span>
+              )}
+            </div>
+          </div>
+        ) : scope === 'batch_utility' ? (
+          <div className="space-y-3.5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Utility type</label>
+                <select
+                  value={utilityCategory}
+                  onChange={(e) => handleUtilityCategoryChange(e.target.value as 'electricity' | 'water' | 'other')}
+                  className="w-full h-10 px-3 rounded-xl bg-white border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-[#14532D]/20 focus:border-[#14532D]"
+                >
+                  <option value="electricity">Electricity Bill</option>
+                  <option value="water">Water Bill</option>
+                  <option value="other">Other Shared Utility</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Due date</label>
+                <input
+                  type="date"
+                  required
+                  value={utilityDueDate}
+                  onChange={(e) => setUtilityDueDate(e.target.value)}
+                  className="w-full h-10 px-3 rounded-xl bg-white border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-[#14532D]/20 focus:border-[#14532D]"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Bill title</label>
+              <input
+                type="text"
+                required
+                value={utilityTitle}
+                onChange={(e) => setUtilityTitle(e.target.value)}
+                maxLength={SCHEMA_LIMITS.titleMax}
+                placeholder="e.g. December Electricity Bill"
+                className="w-full h-10 px-3.5 rounded-xl bg-white border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-[#14532D]/20 focus:border-[#14532D]"
+              />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Apply to</label>
+                <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-xl">
+                  <button
+                    type="button"
+                    onClick={() => setTargetBasis('unit')}
+                    className={`min-h-[34px] rounded-lg text-xs font-medium cursor-pointer ${
+                      targetBasis === 'unit' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+                    }`}
+                  >
+                    Per Unit
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTargetBasis('tenant')}
+                    className={`min-h-[34px] rounded-lg text-xs font-medium cursor-pointer ${
+                      targetBasis === 'tenant' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+                    }`}
+                  >
+                    Per Tenant
+                  </button>
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Calculation</label>
+                <select
+                  value={calcMode}
+                  onChange={(e) => setCalcMode(e.target.value as 'split_total' | 'fixed_each' | 'meter')}
+                  className="w-full h-10 px-3 rounded-xl bg-white border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-[#14532D]/20 focus:border-[#14532D]"
+                >
+                  <option value="split_total">Equal split of master bill</option>
+                  <option value="fixed_each">Same fixed amount each</option>
+                  <option value="meter">Per-unit meter / custom</option>
+                </select>
+              </div>
+            </div>
+
+            {calcMode === 'split_total' && (
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Total master {utilityCategory} bill ({defaultCurrency})
+                </label>
+                <input
+                  type="number"
+                  min="0.01"
+                  step="0.01"
+                  required
+                  value={utilityTotal}
+                  onChange={(e) => setUtilityTotal(e.target.value)}
+                  placeholder="e.g. 12000"
+                  className="w-full h-11 px-3.5 rounded-xl bg-white border border-slate-200 text-sm font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-[#14532D]/20 focus:border-[#14532D]"
+                />
+              </div>
+            )}
+
+            {calcMode === 'fixed_each' && (
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Amount per {targetBasis} ({defaultCurrency})
+                </label>
+                <input
+                  type="number"
+                  min="0.01"
+                  step="0.01"
+                  required
+                  value={utilityFixed}
+                  onChange={(e) => setUtilityFixed(e.target.value)}
+                  placeholder="e.g. 1500"
+                  className="w-full h-11 px-3.5 rounded-xl bg-white border border-slate-200 text-sm font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-[#14532D]/20 focus:border-[#14532D]"
+                />
+              </div>
+            )}
+
+            {calcMode === 'meter' && (
+              <div className="rounded-xl bg-slate-50 border border-slate-200/80 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs text-slate-600">
+                  <Calculator className="w-4 h-4 text-[#14532D] shrink-0" />
+                  <span>Rate per {unitLabel} (for auto-calc)</span>
+                </div>
+                <input
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  value={utilityRate}
+                  onChange={(e) => setUtilityRate(e.target.value)}
+                  placeholder="e.g. 12.50"
+                  className="sm:w-36 h-9 px-3 rounded-lg bg-white border border-slate-200 text-xs font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-[#14532D]/20 focus:border-[#14532D]"
+                />
+              </div>
+            )}
+
+            {/* Target selection & per-unit preview */}
+            <div className="rounded-xl border border-slate-200/80 bg-white overflow-hidden">
+              <div className="px-3.5 py-2 bg-slate-50 border-b border-slate-200/70 flex items-center justify-between text-xs">
+                <button
+                  type="button"
+                  onClick={toggleAllTargets}
+                  className="font-medium text-[#14532D] hover:underline cursor-pointer"
+                >
+                  {selectedIds.size === utilityTargets.length ? 'Deselect all' : 'Select all'}
+                </button>
+                <span className="text-slate-600 tabular-nums">
+                  {selectedIds.size} of {utilityTargets.length} selected
+                </span>
+              </div>
+              <div className="max-h-56 overflow-y-auto divide-y divide-slate-100">
+                {utilityTargets.map((lease) => {
+                  const checked = selectedIds.has(lease.id);
+                  const planned = plannedUtilityRows.find((r) => r.lease.id === lease.id);
+                  const draft = meterDrafts[lease.id] || { prev: '', curr: '', customAmount: '' };
+                  return (
+                    <div key={lease.id} className={`px-3.5 py-2.5 text-xs ${checked ? 'bg-[#F0FDF4]/40' : ''}`}>
+                      <div className="flex items-center justify-between gap-2">
+                        <label className="flex items-center gap-2 min-w-0 cursor-pointer flex-1">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggleTarget(lease.id)}
+                            className="h-4 w-4 rounded accent-[#14532D] shrink-0"
+                          />
+                          <div className="min-w-0">
+                            <p className="font-medium text-slate-900 truncate">
+                              {lease.unitLabel} · {lease.tenantName}
+                            </p>
+                            <p className="text-[11px] text-slate-500 truncate">{lease.propertyName}</p>
+                          </div>
+                        </label>
+                        {checked && planned && (
+                          <span className="font-mono font-semibold text-[#14532D] tabular-nums shrink-0">
+                            {formatCurrency(planned.amount, lease.currency)}
+                          </span>
+                        )}
+                      </div>
+                      {checked && calcMode === 'meter' && (
+                        <div className="mt-2 pl-6 grid grid-cols-3 gap-1.5">
+                          <input
+                            type="number"
+                            step="0.01"
+                            placeholder={`Prev ${unitLabel}`}
+                            value={draft.prev}
+                            onChange={(e) =>
+                              setMeterDrafts((prev) => ({
+                                ...prev,
+                                [lease.id]: { ...draft, prev: e.target.value },
+                              }))
+                            }
+                            className="h-8 px-2 rounded-lg border border-slate-200 bg-white text-[11px] font-mono tabular-nums"
+                          />
+                          <input
+                            type="number"
+                            step="0.01"
+                            placeholder={`Curr ${unitLabel}`}
+                            value={draft.curr}
+                            onChange={(e) =>
+                              setMeterDrafts((prev) => ({
+                                ...prev,
+                                [lease.id]: { ...draft, curr: e.target.value },
+                              }))
+                            }
+                            className="h-8 px-2 rounded-lg border border-slate-200 bg-white text-[11px] font-mono tabular-nums"
+                          />
+                          <input
+                            type="number"
+                            min="0.01"
+                            step="0.01"
+                            placeholder="Or exact amt"
+                            value={draft.customAmount}
+                            onChange={(e) =>
+                              setMeterDrafts((prev) => ({
+                                ...prev,
+                                [lease.id]: { ...draft, customAmount: e.target.value },
+                              }))
+                            }
+                            className="h-8 px-2 rounded-lg border border-slate-200 bg-white text-[11px] font-mono tabular-nums"
+                          />
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+              {plannedUtilityRows.length > 0 && (
+                <div className="px-3.5 py-2.5 bg-slate-50 border-t border-slate-200/70 flex items-center justify-between text-xs">
+                  <span className="text-slate-600">
+                    Creating <strong className="text-slate-900">{plannedUtilityRows.length}</strong> bills
+                  </span>
+                  <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                    Total {formatCurrency(plannedUtilityTotal, defaultCurrency)}
+                  </span>
+                </div>
+              )}
             </div>
           </div>
         ) : (
@@ -357,6 +956,41 @@ export const ChargeModal: React.FC<ChargeModalProps> = ({
               </div>
             </div>
 
+            {(category === 'electricity' || category === 'water') && (
+              <div className="rounded-xl bg-slate-50 border border-slate-200/80 p-3 space-y-2">
+                <div className="flex items-center gap-1.5 text-xs font-medium text-slate-700">
+                  <Calculator className="w-3.5 h-3.5 text-[#14532D]" />
+                  <span>Meter calculator (optional)</span>
+                </div>
+                <div className="grid grid-cols-3 gap-2">
+                  <input
+                    type="number"
+                    step="0.01"
+                    value={singlePrevMeter}
+                    onChange={(e) => setSinglePrevMeter(e.target.value)}
+                    placeholder={`Prev ${category === 'electricity' ? 'kWh' : 'cu.m.'}`}
+                    className="h-9 px-2.5 rounded-lg bg-white border border-slate-200 text-xs font-mono tabular-nums"
+                  />
+                  <input
+                    type="number"
+                    step="0.01"
+                    value={singleCurrMeter}
+                    onChange={(e) => setSingleCurrMeter(e.target.value)}
+                    placeholder={`Curr ${category === 'electricity' ? 'kWh' : 'cu.m.'}`}
+                    className="h-9 px-2.5 rounded-lg bg-white border border-slate-200 text-xs font-mono tabular-nums"
+                  />
+                  <input
+                    type="number"
+                    step="0.01"
+                    value={singleRate}
+                    onChange={(e) => setSingleRate(e.target.value)}
+                    placeholder={`Rate/${category === 'electricity' ? 'kWh' : 'cu.m.'}`}
+                    className="h-9 px-2.5 rounded-lg bg-white border border-slate-200 text-xs font-mono tabular-nums"
+                  />
+                </div>
+              </div>
+            )}
+
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block text-sm font-medium text-slate-700 mb-1.5">Charge title</label>
@@ -399,7 +1033,17 @@ export const ChargeModal: React.FC<ChargeModalProps> = ({
           />
         </div>
 
-        <div className="flex items-center justify-end gap-2.5 pt-2">
+        <label className="flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={notifyTenants}
+            onChange={(e) => setNotifyTenants(e.target.checked)}
+            className="h-4 w-4 rounded accent-[#14532D]"
+          />
+          <span>Notify linked tenant(s) with a push alert</span>
+        </label>
+
+        <div className="flex flex-col-reverse sm:flex-row sm:items-center justify-end gap-2.5 pt-2">
           <button
             type="button"
             onClick={onClose}
@@ -415,8 +1059,10 @@ export const ChargeModal: React.FC<ChargeModalProps> = ({
             {saving
               ? 'Creating...'
               : scope === 'batch_rent'
-                ? `Generate ${targetMonthLabel} Rent`
-                : 'Add Charge'}
+                ? `Generate ${rentCandidates.length} Rent Bills`
+                : scope === 'batch_utility'
+                  ? `Apply to ${plannedUtilityRows.length} ${targetBasis === 'unit' ? 'Units' : 'Tenants'}`
+                  : 'Add Charge'}
           </button>
         </div>
       </form>

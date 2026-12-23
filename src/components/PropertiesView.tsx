@@ -1,5 +1,5 @@
 import React from 'react';
-import { Building2, Edit3, Plus, Trash2, UserPlus } from 'lucide-react';
+import { Building2, Edit3, Plus, Trash2, UserPlus, Zap } from 'lucide-react';
 import type { Lease, Property } from '../types';
 import { formatCurrency, ordinalDay } from '../utils/format';
 
@@ -13,6 +13,7 @@ interface PropertiesViewProps {
   onAddLease: (propertyId: string) => void;
   onEditLease: (lease: Lease) => void;
   onAddChargeForLease: (leaseId: string) => void;
+  onApplyElectricForProperty?: (propertyId: string) => void;
 }
 
 export const PropertiesView: React.FC<PropertiesViewProps> = ({
@@ -25,6 +26,7 @@ export const PropertiesView: React.FC<PropertiesViewProps> = ({
   onAddLease,
   onEditLease,
   onAddChargeForLease,
+  onApplyElectricForProperty,
 }) => {
   return (
     <div className="space-y-6">
@@ -141,6 +143,16 @@ export const PropertiesView: React.FC<PropertiesViewProps> = ({
                         <UserPlus className="w-4 h-4" />
                         Add Tenant
                       </button>
+                      {occupiedCount > 0 && onApplyElectricForProperty && (
+                        <button
+                          type="button"
+                          onClick={() => onApplyElectricForProperty(prop.id)}
+                          className="min-h-[42px] inline-flex items-center gap-1.5 px-4 rounded-xl border border-emerald-200 bg-[#F0FDF4] text-[#14532D] text-sm font-medium hover:bg-emerald-100/70 cursor-pointer"
+                        >
+                          <Zap className="w-4 h-4" />
+                          Apply Electric Bill
+                        </button>
+                      )}
                     </div>
                   </div>
                 </div>

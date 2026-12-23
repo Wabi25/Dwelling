@@ -1,5 +1,5 @@
 import React from 'react';
-import { BellRing, Building2, ChevronRight, Plus, Receipt, Upload } from 'lucide-react';
+import { BellRing, Building2, ChevronRight, Plus, Receipt, Upload, Zap } from 'lucide-react';
 import type { AppTab, Charge, Lease, Payment, Property, UserProfile } from '../types';
 import {
   formatCurrency,
@@ -23,6 +23,7 @@ interface DashboardViewProps {
   onAddProperty: () => void;
   onAddLease: () => void;
   onAddCharge: () => void;
+  onApplyElectricAll: () => void;
   onSendReminder: (charge?: Charge) => void;
   onUploadProof: (charge: Charge) => void;
   onReviewPayment: (payment: Payment) => void;
@@ -38,6 +39,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onAddProperty,
   onAddLease,
   onAddCharge,
+  onApplyElectricAll,
   onSendReminder,
   onUploadProof,
   onReviewPayment,
@@ -287,7 +289,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             Overview
           </h1>
         </div>
-        <div className="flex items-center gap-2 overflow-x-auto pb-1 sm:pb-0">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={onAddCharge}
@@ -299,12 +301,21 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </button>
           <button
             type="button"
+            onClick={onApplyElectricAll}
+            disabled={activeLeaseCount === 0}
+            className="min-h-[44px] inline-flex items-center gap-1.5 px-4 rounded-xl border border-emerald-200 bg-[#F0FDF4] text-[#14532D] text-sm font-medium hover:bg-emerald-100/70 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Zap className="w-4 h-4" />
+            All Electric
+          </button>
+          <button
+            type="button"
             onClick={() => onSendReminder()}
             disabled={activeLeaseCount === 0}
             className="min-h-[44px] inline-flex items-center gap-1.5 px-4 rounded-xl border border-slate-200 bg-white text-slate-800 text-sm font-medium hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
           >
             <BellRing className="w-4 h-4" />
-            Send Reminder
+            Send Notice / Reminder
           </button>
         </div>
       </div>
@@ -339,8 +350,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </div>
       ) : (
         <>
-          {/* 4-column flat KPI strip */}
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+          {/* Adaptive KPI strip */}
+          <div className="grid grid-cols-1 min-[340px]:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
             <button
               type="button"
               onClick={() => onNavigate('payments')}

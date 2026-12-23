@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Bell, BellRing, CheckCheck } from 'lucide-react';
 import type { AppNotification, UserProfile } from '../types';
 import { isStaffRole } from '../utils/format';
@@ -6,6 +6,7 @@ import {
   getNotificationPermission,
   requestNotificationPermission,
   showLocalNotification,
+  syncNotificationPermission,
 } from '../utils/notifications';
 
 interface NotificationsViewProps {
@@ -27,13 +28,17 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
   const [perm, setPerm] = useState(getNotificationPermission());
   const unreadCount = notifications.filter((n) => !n.read).length;
 
+  useEffect(() => {
+    void syncNotificationPermission().then((res) => setPerm(res));
+  }, []);
+
   const handleEnableDeviceAlerts = async () => {
     const result = await requestNotificationPermission();
     setPerm(result);
     if (result === 'granted') {
       showLocalNotification(
         'Dwelling Alerts Enabled',
-        'You will receive notifications for upcoming rent dues and payment updates.',
+        'You will receive notifications for billing notices, due reminders, team chat, and app updates.',
       );
     }
   };
@@ -41,10 +46,12 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
   const typeLabel = (type: AppNotification['type']): string => {
     const map: Record<AppNotification['type'], string> = {
       due_reminder: 'Reminder',
+      billing_notice: 'Billing Notice',
       payment_submitted: 'Proof Submitted',
       payment_accepted: 'Payment Accepted',
       payment_rejected: 'Payment Rejected',
       charge_added: 'New Charge',
+      chat_message: 'Team Chat',
       announcement: 'Notice',
     };
     return map[type] || 'Update';
@@ -147,7 +154,7 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
                             ? 'text-[#166534]'
                             : n.type === 'payment_rejected'
                               ? 'text-[#B91C1C]'
-                              : n.type === 'due_reminder' || n.type === 'payment_submitted'
+                              : n.type === 'due_reminder' || n.type === 'billing_notice' || n.type === 'payment_submitted'
                                 ? 'text-[#B45309]'
                                 : 'text-slate-600'
                         }`}

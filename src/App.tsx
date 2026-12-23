@@ -17,6 +17,7 @@ import {
   Building2,
   FileCheck2,
   Home,
+  MessageSquare,
   Receipt,
   UserCircle2,
 } from 'lucide-react';
@@ -29,28 +30,47 @@ import type {
   Payment,
   Property,
   StaffInvite,
+  StaffMessage,
   UserProfile,
   UserRole,
 } from './types';
 import {
+  formatCurrency,
   formatRoleLabel,
-  generateSafeId,
+  getDaysUntilDue,
+  getEffectiveChargeStatus,
   isOwnerOrAdminRole,
   isStaffRole,
   normalizeEmail,
+  todayISO,
 } from './utils/format';
-import { showLocalNotification } from './utils/notifications';
+import { showLocalNotification, syncNotificationPermission } from './utils/notifications';
+import {
+  checkForGitHubUpdate,
+  dismissVersionBanner,
+  isVersionDismissed,
+  markVersionNotified,
+  wasVersionNotified,
+  type AppUpdateInfo,
+} from './utils/appUpdate';
 import { AuthView, ensureUserProfile } from './components/AuthView';
 import { DashboardView } from './components/DashboardView';
 import { ChargesView } from './components/ChargesView';
 import { PropertiesView } from './components/PropertiesView';
 import { PaymentsView } from './components/PaymentsView';
+import { StaffChatView } from './components/StaffChatView';
 import { NotificationsView } from './components/NotificationsView';
 import { AccountView } from './components/AccountView';
+import { UpdateBanner } from './components/UpdateBanner';
 import { PropertyModal } from './components/PropertyModal';
 import { DeletePropertyModal } from './components/DeletePropertyModal';
 import { LeaseModal } from './components/LeaseModal';
-import { ChargeModal } from './components/ChargeModal';
+import { ChargeModal, type ChargeModalScope } from './components/ChargeModal';
+import { ChargeRemarksModal } from './components/ChargeRemarksModal';
+import { DeleteChargeModal } from './components/DeleteChargeModal';
+import { SplitBillModal } from './components/SplitBillModal';
+import { StatementModal } from './components/StatementModal';
+import { ManualPaymentModal } from './components/ManualPaymentModal';
 import { ProofUploadModal } from './components/ProofUploadModal';
 import { ProofReviewModal } from './components/ProofReviewModal';
 import { ReminderModal } from './components/ReminderModal';
@@ -76,6 +96,13 @@ export default function App() {
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [allUsers, setAllUsers] = useState<UserProfile[]>([]);
   const [staffInvites, setStaffInvites] = useState<StaffInvite[]>([]);
+  const [staffMessages, setStaffMessages] = useState<StaffMessage[]>([]);
+  const [unreadChatCount, setUnreadChatCount] = useState(0);
+
+  // App update state (from GitHub Releases)
+  const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [bannerDismissed, setBannerDismissed] = useState(false);
 
   // Modal state
   const [propertyModalOpen, setPropertyModalOpen] = useState(false);
@@ -88,6 +115,17 @@ export default function App() {
 
   const [chargeModalOpen, setChargeModalOpen] = useState(false);
   const [defaultChargeLeaseId, setDefaultChargeLeaseId] = useState<string | undefined>(undefined);
+  const [defaultChargeScope, setDefaultChargeScope] = useState<ChargeModalScope>('single');
+  const [defaultChargePropertyId, setDefaultChargePropertyId] = useState<string>('all');
+  const [manualPayCharge, setManualPayCharge] = useState<Charge | null>(null);
+  const [remarksCharge, setRemarksCharge] = useState<Charge | null>(null);
+  const [splittingCharge, setSplittingCharge] = useState<Charge | null>(null);
+  const [chargesToDelete, setChargesToDelete] = useState<Charge[]>([]);
+  const [statementState, setStatementState] = useState<{ open: boolean; title: string; charges: Charge[] }>({
+    open: false,
+    title: '',
+    charges: [],
+  });
 
   const [proofUploadCharge, setProofUploadCharge] = useState<Charge | null>(null);
   const [reviewPayment, setReviewPayment] = useState<Payment | null>(null);
@@ -99,7 +137,17 @@ export default function App() {
 
   const seenNotifIds = useRef<Set<string>>(new Set());
   const firstNotifSnapshot = useRef(true);
+  const seenChatIds = useRef<Set<string>>(new Set());
+  const firstChatSnapshot = useRef(true);
+  const activeTabRef = useRef<AppTab>('home');
   const linkedRecordIds = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    activeTabRef.current = activeTab;
+    if (activeTab === 'chat') {
+      setUnreadChatCount(0);
+    }
+  }, [activeTab]);
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -172,11 +220,47 @@ export default function App() {
       setNotifications([]);
       setAllUsers([]);
       setStaffInvites([]);
+      setStaffMessages([]);
+      setUnreadChatCount(0);
       seenNotifIds.current.clear();
       firstNotifSnapshot.current = true;
+      seenChatIds.current.clear();
+      firstChatSnapshot.current = true;
       linkedRecordIds.current.clear();
     }
   }, [profile]);
+
+  // Sync native notification permissions & check GitHub Releases for app updates
+  const runUpdateCheck = useCallback(async (force = false): Promise<AppUpdateInfo | null> => {
+    setCheckingUpdate(true);
+    try {
+      const info = await checkForGitHubUpdate(force);
+      if (info) {
+        setUpdateInfo(info);
+        if (info.hasUpdate) {
+          setBannerDismissed(!force && isVersionDismissed(info.latestVersion));
+          if (!wasVersionNotified(info.latestVersion)) {
+            markVersionNotified(info.latestVersion);
+            showLocalNotification(
+              `Dwelling update v${info.latestVersion} available`,
+              `You are on v${info.currentVersion}. Tap to download the latest APK from GitHub.`,
+              `app-update-${info.latestVersion}`,
+            );
+          }
+        } else {
+          setBannerDismissed(false);
+        }
+      }
+      return info;
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void syncNotificationPermission();
+    void runUpdateCheck(false);
+  }, [runUpdateCheck]);
 
   const uid = profile?.uid;
   const role = profile?.role;
@@ -269,6 +353,43 @@ export default function App() {
           ),
         );
       }
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'staffMessages'), limit(80)),
+          (snap) => {
+            const list = snap.docs
+              .map((d) => d.data() as StaffMessage)
+              .sort((a, b) => {
+                const ta = a.createdAt && typeof a.createdAt.toMillis === 'function' ? a.createdAt.toMillis() : Number.MAX_SAFE_INTEGER;
+                const tb = b.createdAt && typeof b.createdAt.toMillis === 'function' ? b.createdAt.toMillis() : Number.MAX_SAFE_INTEGER;
+                return ta - tb;
+              });
+
+            if (!firstChatSnapshot.current) {
+              let newlyArrived = 0;
+              for (const msg of list) {
+                if (msg.senderUid !== uid && !seenChatIds.current.has(msg.id)) {
+                  newlyArrived += 1;
+                  if (activeTabRef.current !== 'chat') {
+                    showLocalNotification(
+                      `${msg.senderName} (${formatRoleLabel(msg.senderRole)})`,
+                      msg.text.slice(0, 140),
+                      `chat-${msg.id}`,
+                    );
+                  }
+                }
+              }
+              if (newlyArrived > 0 && activeTabRef.current !== 'chat') {
+                setUnreadChatCount((prev) => prev + newlyArrived);
+              }
+            }
+            firstChatSnapshot.current = false;
+            for (const msg of list) seenChatIds.current.add(msg.id);
+            setStaffMessages(list);
+          },
+          (error) => handleFirestoreError(error, OperationType.LIST, 'staffMessages'),
+        ),
+      );
     } else {
       // Tenant listeners strictly scoped to own email/uid
       unsubs.push(
@@ -363,8 +484,41 @@ export default function App() {
     });
   }, [isStaff, uid, email, leases, charges]);
 
+  // Tenant helper: fire a local/native push alert once per day for bills due within 3 days or overdue
+  useEffect(() => {
+    if (isStaff || !uid || charges.length === 0) return;
+    const todayKey = `dwelling_due_alert_${uid}_${todayISO()}`;
+    try {
+      if (localStorage.getItem(todayKey) === '1') return;
+    } catch {
+      // ignore storage restrictions
+    }
+
+    const urgent = charges.filter((c) => {
+      const eff = getEffectiveChargeStatus(c);
+      if (eff !== 'unpaid' && eff !== 'overdue' && eff !== 'rejected') return false;
+      const days = getDaysUntilDue(c.dueDate);
+      return days !== null && days <= 3;
+    });
+    if (urgent.length === 0) return;
+
+    const first = urgent[0];
+    const body =
+      urgent.length === 1
+        ? `${first.title} (${formatCurrency(first.amount, first.currency)}) for ${first.unitLabel} is ${getDaysUntilDue(first.dueDate)! < 0 ? 'overdue' : 'due soon'}.`
+        : `You have ${urgent.length} bills due soon or overdue. Open Dwelling to review and upload proof.`;
+
+    showLocalNotification('Rent & billing reminder', body, todayKey);
+    try {
+      localStorage.setItem(todayKey, '1');
+    } catch {
+      // ignore
+    }
+  }, [isStaff, uid, charges]);
+
   const unreadCount = useMemo(() => notifications.filter((n) => !n.read).length, [notifications]);
   const pendingProofCount = useMemo(() => payments.filter((p) => p.status === 'pending').length, [payments]);
+  const staffMembers = useMemo(() => allUsers.filter((u) => isStaffRole(u.role)), [allUsers]);
 
   const handleMarkNotifRead = async (notif: AppNotification) => {
     if (notif.read) return;
@@ -396,35 +550,8 @@ export default function App() {
     }
   };
 
-  const handleMarkPaidManually = async (charge: Charge) => {
-    if (!profile) return;
-    try {
-      const batch = writeBatch(db);
-      batch.update(doc(db, 'charges', charge.id), {
-        status: 'paid',
-        updatedAt: serverTimestamp(),
-      });
-      if (charge.tenantUid) {
-        const notifId = generateSafeId('ntf');
-        batch.set(doc(db, 'notifications', notifId), {
-          id: notifId,
-          recipientUid: charge.tenantUid,
-          senderUid: profile.uid,
-          senderName: profile.fullName,
-          type: 'payment_accepted',
-          title: `Marked paid: ${charge.title}`,
-          body: `${profile.fullName} recorded your payment for ${charge.unitLabel} as paid.`,
-          relatedId: charge.id,
-          read: false,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      }
-      await batch.commit();
-      showToast(`${charge.unitLabel} bill marked as paid.`);
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `charges/${charge.id}`);
-    }
+  const handleMarkPaidManually = (charge: Charge) => {
+    setManualPayCharge(charge);
   };
 
   const handleSignOut = async () => {
@@ -495,7 +622,7 @@ export default function App() {
           { id: 'properties', label: 'Properties', shortLabel: 'Units', icon: Building2 },
           { id: 'charges', label: 'Charges', shortLabel: 'Charges', icon: Receipt },
           { id: 'payments', label: 'Verify Proofs', shortLabel: 'Proofs', icon: FileCheck2, count: pendingProofCount },
-          { id: 'notifications', label: 'Notifications', shortLabel: 'Alerts', icon: Bell, count: unreadCount },
+          { id: 'chat', label: 'Team Chat', shortLabel: 'Chat', icon: MessageSquare, count: unreadChatCount },
         ]
       : [
           { id: 'home', label: 'Home', shortLabel: 'Home', icon: Home },
@@ -546,18 +673,37 @@ export default function App() {
             );
           })}
           {isStaff && (
-            <button
-              type="button"
-              onClick={() => setActiveTab('account')}
-              className={`w-full min-h-[44px] flex items-center gap-3 px-3.5 rounded-xl text-sm font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                activeTab === 'account'
-                  ? 'bg-[#F0FDF4] text-[#14532D]'
-                  : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
-              }`}
-            >
-              <UserCircle2 className="w-[18px] h-[18px] shrink-0" />
-              <span>Account & Roles</span>
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => setActiveTab('notifications')}
+                className={`w-full min-h-[44px] flex items-center justify-between gap-3 px-3.5 rounded-xl text-sm font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                  activeTab === 'notifications'
+                    ? 'bg-[#F0FDF4] text-[#14532D]'
+                    : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+                }`}
+              >
+                <span className="flex items-center gap-3">
+                  <Bell className="w-[18px] h-[18px] shrink-0" />
+                  <span>Notifications</span>
+                </span>
+                {unreadCount > 0 && (
+                  <span className="font-mono text-xs font-semibold text-[#14532D] tabular-nums">{unreadCount}</span>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('account')}
+                className={`w-full min-h-[44px] flex items-center gap-3 px-3.5 rounded-xl text-sm font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                  activeTab === 'account'
+                    ? 'bg-[#F0FDF4] text-[#14532D]'
+                    : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+                }`}
+              >
+                <UserCircle2 className="w-[18px] h-[18px] shrink-0" />
+                <span>Account & Roles</span>
+              </button>
+            </>
           )}
         </nav>
 
@@ -575,31 +721,59 @@ export default function App() {
         </div>
       </aside>
 
-      {/* Mobile Top Bar (<= 56px to respect 15% sticky cap with bottom nav) */}
-      <header className="lg:hidden sticky top-0 z-30 h-14 px-4 bg-white/95 backdrop-blur-md border-b border-slate-200/80 flex items-center justify-between gap-4 pt-safe">
+      {/* Mobile Top Bar (<= 56px + safe-area top) */}
+      <header className="lg:hidden sticky top-0 z-30 min-h-[3.5rem] px-3.5 min-[400px]:px-4 bg-white/95 backdrop-blur-md border-b border-slate-200/80 flex items-center justify-between gap-2 pt-safe px-safe">
         <button
           type="button"
           onClick={() => setActiveTab('home')}
-          className="flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+          className="flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer min-h-[44px]"
         >
           <img src="/icon.svg" alt="" className="w-7 h-7 rounded-lg" />
           <span className="font-display text-base font-semibold text-slate-900 tracking-tight">Dwelling</span>
         </button>
 
-        <button
-          type="button"
-          onClick={() => setActiveTab('account')}
-          className="min-h-[44px] px-2 flex items-center gap-2 text-xs font-medium text-slate-700 hover:text-slate-900 cursor-pointer"
-          aria-label="Open account"
-        >
-          <span className="truncate max-w-[110px]">{formatRoleLabel(profile.role)}</span>
-          <UserCircle2 className="w-5 h-5 text-slate-500 shrink-0" />
-        </button>
+        <div className="flex items-center gap-1 shrink-0">
+          {isStaff && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('notifications')}
+              className={`relative min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl transition-colors cursor-pointer ${
+                activeTab === 'notifications' ? 'text-[#14532D] bg-[#F0FDF4]' : 'text-slate-600 hover:bg-slate-100'
+              }`}
+              aria-label="Open notifications"
+            >
+              <Bell className="w-5 h-5" />
+              {unreadCount > 0 && (
+                <span className="absolute top-2 right-2 min-w-[16px] h-4 px-1 rounded-full bg-[#14532D] text-white text-[10px] font-semibold flex items-center justify-center leading-none">
+                  {unreadCount > 9 ? '9+' : unreadCount}
+                </span>
+              )}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setActiveTab('account')}
+            className="min-h-[44px] px-2 flex items-center gap-1.5 text-xs font-medium text-slate-700 hover:text-slate-900 cursor-pointer"
+            aria-label="Open account"
+          >
+            <span className="hidden min-[380px]:inline truncate max-w-[96px]">{formatRoleLabel(profile.role)}</span>
+            <UserCircle2 className="w-5 h-5 text-slate-500 shrink-0" />
+          </button>
+        </div>
       </header>
 
       {/* Main Content Area */}
       <main className="flex-1 lg:pl-64 pb-24 lg:pb-10">
-        <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-10 py-5 sm:py-8">
+        <div className="max-w-7xl mx-auto px-3.5 min-[400px]:px-4 sm:px-6 lg:px-8 xl:px-10 py-4 sm:py-7 px-safe">
+          {updateInfo?.hasUpdate && !bannerDismissed && (
+            <UpdateBanner
+              update={updateInfo}
+              onDismiss={() => {
+                dismissVersionBanner(updateInfo.latestVersion);
+                setBannerDismissed(true);
+              }}
+            />
+          )}
           {activeTab === 'home' && (
             <DashboardView
               currentUser={profile}
@@ -619,6 +793,14 @@ export default function App() {
               }}
               onAddCharge={() => {
                 setDefaultChargeLeaseId(undefined);
+                setDefaultChargeScope('single');
+                setDefaultChargePropertyId('all');
+                setChargeModalOpen(true);
+              }}
+              onApplyElectricAll={() => {
+                setDefaultChargeLeaseId(undefined);
+                setDefaultChargeScope('batch_utility');
+                setDefaultChargePropertyId('all');
                 setChargeModalOpen(true);
               }}
               onSendReminder={(charge) => {
@@ -656,6 +838,14 @@ export default function App() {
               }}
               onAddChargeForLease={(leaseId) => {
                 setDefaultChargeLeaseId(leaseId);
+                setDefaultChargeScope('single');
+                setDefaultChargePropertyId('all');
+                setChargeModalOpen(true);
+              }}
+              onApplyElectricForProperty={(propId) => {
+                setDefaultChargeLeaseId(undefined);
+                setDefaultChargeScope('batch_utility');
+                setDefaultChargePropertyId(propId);
                 setChargeModalOpen(true);
               }}
             />
@@ -665,16 +855,31 @@ export default function App() {
             <ChargesView
               currentUser={profile}
               charges={charges}
+              properties={properties}
               onAddCharge={() => {
                 setDefaultChargeLeaseId(undefined);
+                setDefaultChargeScope('single');
+                setDefaultChargePropertyId('all');
                 setChargeModalOpen(true);
               }}
+              onApplyElectricAll={() => {
+                setDefaultChargeLeaseId(undefined);
+                setDefaultChargeScope('batch_utility');
+                setDefaultChargePropertyId('all');
+                setChargeModalOpen(true);
+              }}
+              onOpenStatement={(list, label) =>
+                setStatementState({ open: true, title: label, charges: list })
+              }
               onUploadProof={(charge) => setProofUploadCharge(charge)}
               onSendReminder={(charge) => {
                 setReminderTargetCharge(charge);
                 setReminderModalOpen(true);
               }}
-              onMarkPaidManually={(charge) => void handleMarkPaidManually(charge)}
+              onMarkPaidManually={(charge) => handleMarkPaidManually(charge)}
+              onEditRemarks={(charge) => setRemarksCharge(charge)}
+              onSplitCharge={(charge) => setSplittingCharge(charge)}
+              onDeleteCharges={(targets) => setChargesToDelete(targets)}
             />
           )}
 
@@ -683,6 +888,14 @@ export default function App() {
               currentUser={profile}
               payments={payments}
               onInspectPayment={(payment) => setReviewPayment(payment)}
+            />
+          )}
+
+          {activeTab === 'chat' && isStaff && (
+            <StaffChatView
+              currentUser={profile}
+              messages={staffMessages}
+              staffMembers={staffMembers}
             />
           )}
 
@@ -704,6 +917,9 @@ export default function App() {
               currentUser={profile}
               allUsers={allUsers}
               staffInvites={staffInvites}
+              updateInfo={updateInfo}
+              checkingUpdate={checkingUpdate}
+              onCheckForUpdates={() => runUpdateCheck(true)}
               onInviteStaff={() => setInviteModalOpen(true)}
               onProfileUpdated={(updated) => {
                 setProfile(updated);
@@ -796,10 +1012,68 @@ export default function App() {
         open={chargeModalOpen}
         onClose={() => setChargeModalOpen(false)}
         currentUser={profile}
+        properties={properties}
         leases={leases}
+        existingCharges={charges}
         defaultLeaseId={defaultChargeLeaseId}
+        defaultScope={defaultChargeScope}
+        defaultPropertyId={defaultChargePropertyId}
         onCreated={(created) =>
-          showToast(created.length === 1 ? 'Charge added.' : `Generated ${created.length} rent bills.`)
+          showToast(
+            created.length === 1
+              ? 'Bill added.'
+              : `Created ${created.length} bills.`,
+          )
+        }
+      />
+
+      <ChargeRemarksModal
+        open={!!remarksCharge}
+        onClose={() => setRemarksCharge(null)}
+        currentUser={profile}
+        charge={remarksCharge}
+        onSaved={(_updated, notified) =>
+          showToast(notified ? 'Remarks saved & billing notice sent.' : 'Remarks saved.')
+        }
+      />
+
+      <SplitBillModal
+        open={!!splittingCharge}
+        onClose={() => setSplittingCharge(null)}
+        currentUser={profile}
+        charge={splittingCharge}
+        leases={leases}
+        onSplitComplete={(count, originalTitle) =>
+          showToast(`Split "${originalTitle}" into ${count} bills.`)
+        }
+      />
+
+      <DeleteChargeModal
+        open={chargesToDelete.length > 0}
+        onClose={() => setChargesToDelete([])}
+        chargesToDelete={chargesToDelete}
+        payments={payments}
+        canDeleteProtected={isOwnerOrAdmin}
+        onDeleted={(ids) =>
+          showToast(ids.length === 1 ? 'Bill erased.' : `Erased ${ids.length} bills.`)
+        }
+      />
+
+      <StatementModal
+        open={statementState.open}
+        onClose={() => setStatementState((prev) => ({ ...prev, open: false }))}
+        title={statementState.title}
+        charges={statementState.charges}
+        properties={properties}
+      />
+
+      <ManualPaymentModal
+        open={!!manualPayCharge}
+        onClose={() => setManualPayCharge(null)}
+        currentUser={profile}
+        charge={manualPayCharge}
+        onRecorded={(_payment, updatedCharge) =>
+          showToast(`${updatedCharge.unitLabel} bill declared paid.`)
         }
       />
 
@@ -830,7 +1104,7 @@ export default function App() {
         charges={charges}
         targetCharge={reminderTargetCharge}
         onSent={(count) =>
-          showToast(`Sent reminder to ${count} ${count === 1 ? 'tenant' : 'tenants'}.`)
+          showToast(`Sent notice to ${count} ${count === 1 ? 'tenant' : 'tenants'}.`)
         }
       />
 

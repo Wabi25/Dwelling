@@ -25,6 +25,7 @@ export const ReminderModal: React.FC<ReminderModalProps> = ({
   onSent,
 }) => {
   const linkedTenants = leases.filter((l) => l.status === 'active' && l.tenantUid);
+  const [noticeType, setNoticeType] = useState<'due_reminder' | 'billing_notice'>('due_reminder');
   const [recipientUid, setRecipientUid] = useState('all_unpaid');
   const [title, setTitle] = useState('');
   const [body, setBody] = useState('');
@@ -33,12 +34,14 @@ export const ReminderModal: React.FC<ReminderModalProps> = ({
 
   useEffect(() => {
     if (targetCharge) {
+      setNoticeType('due_reminder');
       setRecipientUid(targetCharge.tenantUid || 'all_unpaid');
       setTitle(`Payment reminder: ${targetCharge.title}`);
       setBody(
         `Friendly reminder that ${formatCurrency(targetCharge.amount, targetCharge.currency)} for ${targetCharge.unitLabel} is due on ${formatShortDate(targetCharge.dueDate)}. Please upload your proof of payment in the app once settled.`,
       );
     } else {
+      setNoticeType('due_reminder');
       setRecipientUid('all_unpaid');
       setTitle('Upcoming rent & charges reminder');
       setBody(
@@ -47,6 +50,33 @@ export const ReminderModal: React.FC<ReminderModalProps> = ({
     }
     setError(null);
   }, [targetCharge, open]);
+
+  const handleTypeChange = (nextType: 'due_reminder' | 'billing_notice') => {
+    setNoticeType(nextType);
+    if (nextType === 'billing_notice') {
+      if (targetCharge) {
+        setTitle(`Billing notice: ${targetCharge.title}`);
+        setBody(
+          `Billing notice for ${targetCharge.unitLabel}: ${formatCurrency(targetCharge.amount, targetCharge.currency)} due on ${formatShortDate(targetCharge.dueDate)}.${targetCharge.notes ? ` Remarks: ${targetCharge.notes}` : ' Please settle on or before the due date.'}`,
+        );
+      } else {
+        setTitle('Official billing notice');
+        setBody(
+          'Your latest rent and utility billing statement is now ready in Dwelling. Please review your balance and due date.',
+        );
+      }
+    } else if (targetCharge) {
+      setTitle(`Payment reminder: ${targetCharge.title}`);
+      setBody(
+        `Friendly reminder that ${formatCurrency(targetCharge.amount, targetCharge.currency)} for ${targetCharge.unitLabel} is due on ${formatShortDate(targetCharge.dueDate)}. Please upload your proof of payment in the app once settled.`,
+      );
+    } else {
+      setTitle('Upcoming rent & charges reminder');
+      setBody(
+        'Please check your Dwelling app for upcoming or overdue rent and utility charges, and upload your proof of payment once transferred.',
+      );
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -88,7 +118,7 @@ export const ReminderModal: React.FC<ReminderModalProps> = ({
           recipientUid: uid,
           senderUid: currentUser.uid,
           senderName: currentUser.fullName,
-          type: 'due_reminder',
+          type: noticeType,
           title: cleanTitle,
           body: cleanBody,
           relatedId: targetCharge?.id || '',
@@ -114,10 +144,31 @@ export const ReminderModal: React.FC<ReminderModalProps> = ({
     <BottomSheet
       open={open}
       onClose={onClose}
-      title="Send Payment Reminder"
-      subtitle="Deliver an in-app alert directly to tenant accounts."
+      title={noticeType === 'billing_notice' ? 'Send Billing Notice' : 'Send Payment Reminder'}
+      subtitle="Deliver a push and in-app alert directly to tenant accounts."
     >
       <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
+        <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-xl">
+          <button
+            type="button"
+            onClick={() => handleTypeChange('due_reminder')}
+            className={`min-h-[38px] rounded-lg text-xs sm:text-sm font-medium transition-colors cursor-pointer ${
+              noticeType === 'due_reminder' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Reminder
+          </button>
+          <button
+            type="button"
+            onClick={() => handleTypeChange('billing_notice')}
+            className={`min-h-[38px] rounded-lg text-xs sm:text-sm font-medium transition-colors cursor-pointer ${
+              noticeType === 'billing_notice' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Billing Notice
+          </button>
+        </div>
+
         {error && (
           <div className="rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-sm text-red-800">{error}</div>
         )}
@@ -176,7 +227,11 @@ export const ReminderModal: React.FC<ReminderModalProps> = ({
             disabled={sending}
             className="min-h-[44px] px-5 rounded-xl bg-[#14532D] text-white text-sm font-medium hover:bg-[#166534] disabled:opacity-60 cursor-pointer"
           >
-            {sending ? 'Sending...' : 'Send Reminder'}
+            {sending
+              ? 'Sending...'
+              : noticeType === 'billing_notice'
+                ? 'Send Billing Notice'
+                : 'Send Reminder'}
           </button>
         </div>
       </form>

@@ -1,15 +1,24 @@
 import React, { useState } from 'react';
 import { doc, serverTimestamp, updateDoc } from 'firebase/firestore';
-import { KeyRound, LogOut, UserPlus } from 'lucide-react';
+import { Bell, Download, KeyRound, LogOut, RefreshCw, UserPlus } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import { SCHEMA_LIMITS, type StaffInvite, type UserProfile, type UserRole } from '../types';
 import { clampStr, formatRoleLabel, isOwnerOrAdminRole } from '../utils/format';
+import { CURRENT_APP_VERSION, type AppUpdateInfo } from '../utils/appUpdate';
+import {
+  getNotificationPermission,
+  requestNotificationPermission,
+  showLocalNotification,
+} from '../utils/notifications';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface AccountViewProps {
   currentUser: UserProfile;
   allUsers: UserProfile[];
   staffInvites: StaffInvite[];
+  updateInfo: AppUpdateInfo | null;
+  checkingUpdate: boolean;
+  onCheckForUpdates: () => Promise<AppUpdateInfo | null>;
   onInviteStaff: () => void;
   onProfileUpdated: (profile: UserProfile) => void;
   onUserRoleUpdated: (uid: string, role: UserRole) => void;
@@ -20,6 +29,9 @@ export const AccountView: React.FC<AccountViewProps> = ({
   currentUser,
   allUsers,
   staffInvites,
+  updateInfo,
+  checkingUpdate,
+  onCheckForUpdates,
   onInviteStaff,
   onProfileUpdated,
   onUserRoleUpdated,
@@ -31,6 +43,31 @@ export const AccountView: React.FC<AccountViewProps> = ({
   const [saving, setSaving] = useState(false);
   const [savedMsg, setSavedMsg] = useState('');
   const [error, setError] = useState('');
+  const [updateMsg, setUpdateMsg] = useState('');
+  const [notifPerm, setNotifPerm] = useState(getNotificationPermission());
+
+  const handleManualUpdateCheck = async () => {
+    setUpdateMsg('');
+    const result = await onCheckForUpdates();
+    if (!result) {
+      setUpdateMsg('Could not reach GitHub releases right now. Please try again later.');
+    } else if (result.hasUpdate) {
+      setUpdateMsg(`Version ${result.latestVersion} is available to download.`);
+    } else {
+      setUpdateMsg(`You are up to date (v${CURRENT_APP_VERSION}).`);
+    }
+  };
+
+  const handleToggleAlerts = async () => {
+    const res = await requestNotificationPermission();
+    setNotifPerm(res);
+    if (res === 'granted') {
+      showLocalNotification(
+        'Dwelling Push Alerts Active',
+        'You will be alerted about upcoming rent dues, billing notices, and app updates.',
+      );
+    }
+  };
 
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -143,6 +180,56 @@ export const AccountView: React.FC<AccountViewProps> = ({
             </button>
           </div>
         </form>
+      </section>
+
+      {/* App updates & push notifications */}
+      <section className="bg-white border border-slate-200/80 rounded-2xl p-5 sm:p-6 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h2 className="font-display text-base font-semibold text-slate-900">App Updates & Notifications</h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Installed version <span className="font-mono font-medium text-slate-700">v{CURRENT_APP_VERSION}</span>
+              {updateInfo?.hasUpdate ? ` · Latest release v${updateInfo.latestVersion}` : ''}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {notifPerm !== 'unsupported' && notifPerm !== 'granted' && (
+              <button
+                type="button"
+                onClick={() => void handleToggleAlerts()}
+                className="min-h-[42px] inline-flex items-center gap-1.5 px-3.5 rounded-xl border border-slate-200 bg-white text-xs sm:text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                <Bell className="w-4 h-4" />
+                Enable Alerts
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={checkingUpdate}
+              onClick={() => void handleManualUpdateCheck()}
+              className="min-h-[42px] inline-flex items-center gap-1.5 px-3.5 rounded-xl border border-slate-200 bg-white text-xs sm:text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60 cursor-pointer"
+            >
+              <RefreshCw className={`w-4 h-4 ${checkingUpdate ? 'animate-spin' : ''}`} />
+              {checkingUpdate ? 'Checking...' : 'Check for Updates'}
+            </button>
+            {updateInfo?.hasUpdate && (
+              <a
+                href={updateInfo.apkDownloadUrl || updateInfo.releaseUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="min-h-[42px] inline-flex items-center gap-1.5 px-4 rounded-xl bg-[#14532D] text-white text-xs sm:text-sm font-medium hover:bg-[#166534] whitespace-nowrap"
+              >
+                <Download className="w-4 h-4" />
+                {updateInfo.apkDownloadUrl ? 'Download APK' : 'View Release'}
+              </a>
+            )}
+          </div>
+        </div>
+        {updateMsg && (
+          <p className="text-xs text-slate-600 bg-slate-50 border border-slate-200/70 rounded-xl px-3.5 py-2.5">
+            {updateMsg}
+          </p>
+        )}
       </section>
 
       {/* Owner / Admin: Staff credentials & user roles */}

@@ -14,13 +14,16 @@ export type PaymentMethod = 'bank_transfer' | 'ewallet' | 'cash' | 'check' | 'ca
 export type PaymentStatus = 'pending' | 'accepted' | 'rejected';
 export type NotificationType =
   | 'due_reminder'
+  | 'billing_notice'
   | 'payment_submitted'
   | 'payment_accepted'
   | 'payment_rejected'
   | 'charge_added'
+  | 'chat_message'
   | 'announcement';
 
 export const BOOTSTRAPPED_OWNER_EMAIL = 'ronmangalindan25@gmail.com';
+export const GITHUB_REPO = 'Wabi25/Dwelling';
 
 // Verbatim validation bounds synchronized with firebase-blueprint.json
 export const SCHEMA_LIMITS = {
@@ -42,6 +45,7 @@ export const SCHEMA_LIMITS = {
   referenceMax: 100,
   notifTitleMax: 140,
   notifBodyMax: 500,
+  chatTextMax: 1000,
   inlineProofMaxChars: 220000,
 };
 
@@ -171,4 +175,13 @@ export interface AppNotification {
   updatedAt?: Timestamp | null;
 }
 
-export type AppTab = 'home' | 'charges' | 'properties' | 'payments' | 'notifications' | 'account';
+export interface StaffMessage {
+  id: string;
+  senderUid: string;
+  senderName: string;
+  senderRole: 'manager' | 'admin' | 'owner';
+  text: string;
+  createdAt?: Timestamp | null;
+}
+
+export type AppTab = 'home' | 'charges' | 'properties' | 'payments' | 'chat' | 'notifications' | 'account';

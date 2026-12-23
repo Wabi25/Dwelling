@@ -157,7 +157,11 @@ export const ProofReviewModal: React.FC<ProofReviewModalProps> = ({
         ) : (
           <div className="rounded-xl border border-slate-200 bg-slate-50 p-5 flex items-center gap-3 text-sm text-slate-600">
             <FileText className="w-5 h-5 text-slate-400 shrink-0" />
-            <span>No image attached. Verify using the reference number below.</span>
+            <span>
+              {payment.reviewedByName && payment.status === 'accepted'
+                ? `Declared paid manually by ${payment.reviewedByName} (no proof uploaded).`
+                : 'No image attached. Verify using the reference number below.'}
+            </span>
           </div>
         )}
 
@@ -209,7 +213,11 @@ export const ProofReviewModal: React.FC<ProofReviewModalProps> = ({
 
         {payment.tenantNote && (
           <div className="rounded-xl bg-slate-50 p-3.5 text-sm text-slate-700">
-            <span className="font-medium text-slate-900">Tenant note: </span>
+            <span className="font-medium text-slate-900">
+              {!payment.proofUrl && !payment.hasInlineProof && payment.reviewedByName
+                ? 'Management remarks: '
+                : 'Note / remarks: '}
+            </span>
             {payment.tenantNote}
           </div>
         )}

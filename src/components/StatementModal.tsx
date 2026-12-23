@@ -1,0 +1,179 @@
+import React, { useMemo, useState } from 'react';
+import { Check, Copy, Printer } from 'lucide-react';
+import type { Charge, Property } from '../types';
+import {
+  formatCategoryLabel,
+  formatCurrency,
+  formatShortDate,
+  formatStatusLabel,
+  getEffectiveChargeStatus,
+  todayISO,
+} from '../utils/format';
+import { BottomSheet } from './BottomSheet';
+
+interface StatementModalProps {
+  open: boolean;
+  onClose: () => void;
+  title: string;
+  charges: Charge[];
+  properties: Property[];
+}
+
+export const StatementModal: React.FC<StatementModalProps> = ({
+  open,
+  onClose,
+  title,
+  charges,
+  properties,
+}) => {
+  const [copied, setCopied] = useState(false);
+
+  const summary = useMemo(() => {
+    const currency = charges[0]?.currency || properties[0]?.currency || 'PHP';
+    const total = charges.reduce((s, c) => s + c.amount, 0);
+    const paid = charges
+      .filter((c) => getEffectiveChargeStatus(c) === 'paid')
+      .reduce((s, c) => s + c.amount, 0);
+    const balance = Math.max(0, total - paid);
+    return { currency, total, paid, balance };
+  }, [charges, properties]);
+
+  const paymentInstructions = useMemo(() => {
+    const propIds = new Set(charges.map((c) => c.propertyId));
+    const match = properties.find((p) => propIds.has(p.id) && p.paymentInstructions);
+    return match?.paymentInstructions || '';
+  }, [charges, properties]);
+
+  const statementText = useMemo(() => {
+    const lines: string[] = [];
+    lines.push(`DWELLING — BILLING STATEMENT`);
+    lines.push(`Statement: ${title}`);
+    lines.push(`Date: ${formatShortDate(todayISO())}`);
+    lines.push(`--------------------------------`);
+    for (const c of charges) {
+      const status = formatStatusLabel(getEffectiveChargeStatus(c));
+      lines.push(
+        `• ${c.unitLabel} — ${c.title} (${formatCategoryLabel(c.category)}) | ${formatCurrency(c.amount, c.currency)} | Due ${formatShortDate(c.dueDate)} | ${status}`,
+      );
+      if (c.notes) {
+        lines.push(`  Remarks: ${c.notes}`);
+      }
+    }
+    lines.push(`--------------------------------`);
+    lines.push(`Total Billed: ${formatCurrency(summary.total, summary.currency)}`);
+    lines.push(`Total Paid:   ${formatCurrency(summary.paid, summary.currency)}`);
+    lines.push(`Balance Due:  ${formatCurrency(summary.balance, summary.currency)}`);
+    if (paymentInstructions) {
+      lines.push('');
+      lines.push(`Payment Details:`);
+      lines.push(paymentInstructions);
+    }
+    return lines.join('\n');
+  }, [title, charges, summary, paymentInstructions]);
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(statementText);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 2000);
+    } catch {
+      setCopied(false);
+    }
+  };
+
+  return (
+    <BottomSheet
+      open={open}
+      onClose={onClose}
+      title="Billing Statement"
+      subtitle={`${title} · ${charges.length} ${charges.length === 1 ? 'bill' : 'bills'}`}
+      maxWidthClass="sm:max-w-xl"
+    >
+      <div className="space-y-4">
+        <div className="grid grid-cols-3 gap-2.5 text-center">
+          <div className="rounded-xl bg-slate-50 border border-slate-200/80 p-3">
+            <p className="text-[11px] text-slate-500">Total Billed</p>
+            <p className="mt-1 font-mono text-xs sm:text-sm font-semibold text-slate-900 tabular-nums truncate">
+              {formatCurrency(summary.total, summary.currency)}
+            </p>
+          </div>
+          <div className="rounded-xl bg-[#F0FDF4] border border-emerald-200/80 p-3">
+            <p className="text-[11px] text-[#14532D]">Paid</p>
+            <p className="mt-1 font-mono text-xs sm:text-sm font-semibold text-[#14532D] tabular-nums truncate">
+              {formatCurrency(summary.paid, summary.currency)}
+            </p>
+          </div>
+          <div className="rounded-xl bg-amber-50/70 border border-amber-200/80 p-3">
+            <p className="text-[11px] text-amber-900">Balance Due</p>
+            <p className="mt-1 font-mono text-xs sm:text-sm font-semibold text-amber-900 tabular-nums truncate">
+              {formatCurrency(summary.balance, summary.currency)}
+            </p>
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-slate-200/80 divide-y divide-slate-100 max-h-64 overflow-y-auto">
+          {charges.length === 0 ? (
+            <p className="p-6 text-center text-sm text-slate-500">No bills in this statement.</p>
+          ) : (
+            charges.map((c) => {
+              const status = getEffectiveChargeStatus(c);
+              return (
+                <div key={c.id} className="px-3.5 py-2.5 flex items-start justify-between gap-3 text-xs">
+                  <div className="min-w-0">
+                    <p className="font-medium text-slate-900 truncate">
+                      {c.unitLabel} · {c.title}
+                    </p>
+                    <p className="text-slate-500 mt-0.5">
+                      {formatCategoryLabel(c.category)} · Due {formatShortDate(c.dueDate)} ·{' '}
+                      <span
+                        className={
+                          status === 'paid'
+                            ? 'text-[#166534] font-medium'
+                            : status === 'overdue' || status === 'rejected'
+                              ? 'text-[#B91C1C] font-medium'
+                              : 'text-slate-600'
+                        }
+                      >
+                        {formatStatusLabel(status)}
+                      </span>
+                    </p>
+                    {c.notes && <p className="text-slate-500 mt-0.5 italic">{c.notes}</p>}
+                  </div>
+                  <span className="font-mono font-semibold text-slate-900 tabular-nums shrink-0">
+                    {formatCurrency(c.amount, c.currency)}
+                  </span>
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        {paymentInstructions && (
+          <div className="rounded-xl bg-slate-50 border border-slate-200/80 p-3 text-xs text-slate-600 whitespace-pre-line">
+            <strong className="text-slate-800 block mb-1">Payment Instructions</strong>
+            {paymentInstructions}
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+          <button
+            type="button"
+            onClick={() => void handleCopy()}
+            className="min-h-[44px] inline-flex items-center gap-1.5 px-4 rounded-xl border border-slate-200 bg-white text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+          >
+            {copied ? <Check className="w-4 h-4 text-[#166534]" /> : <Copy className="w-4 h-4" />}
+            {copied ? 'Copied!' : 'Copy Summary'}
+          </button>
+          <button
+            type="button"
+            onClick={() => window.print()}
+            className="min-h-[44px] inline-flex items-center gap-1.5 px-4 rounded-xl bg-[#14532D] text-white text-sm font-medium hover:bg-[#166534] cursor-pointer"
+          >
+            <Printer className="w-4 h-4" />
+            Print / PDF
+          </button>
+        </div>
+      </div>
+    </BottomSheet>
+  );
+};

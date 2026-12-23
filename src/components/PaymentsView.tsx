@@ -1,7 +1,8 @@
 import React, { useMemo, useState } from 'react';
-import { ChevronRight, FileImage } from 'lucide-react';
+import { ChevronRight, Download, FileImage } from 'lucide-react';
 import type { Payment, PaymentStatus, UserProfile } from '../types';
 import { formatCurrency, formatMethodLabel, formatShortDate, isStaffRole } from '../utils/format';
+import { exportPaymentsToCsv } from '../utils/exportCsv';
 
 interface PaymentsViewProps {
   currentUser: UserProfile;
@@ -38,15 +39,27 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
 
   return (
     <div className="space-y-5">
-      <div>
-        <h1 className="font-display text-2xl sm:text-3xl font-semibold text-slate-900 tracking-tight">
-          {isStaff ? 'Payment Verification' : 'Payment Proofs'}
-        </h1>
-        <p className="mt-1 text-sm text-slate-500">
-          {isStaff
-            ? 'Review submitted receipts and accept or reject tenant payment proofs.'
-            : 'Track verification status for every receipt you have submitted.'}
-        </p>
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+        <div>
+          <h1 className="font-display text-2xl sm:text-3xl font-semibold text-slate-900 tracking-tight">
+            {isStaff ? 'Payment Verification' : 'Payment Proofs'}
+          </h1>
+          <p className="mt-1 text-sm text-slate-500">
+            {isStaff
+              ? 'Review submitted receipts and accept or reject tenant payment proofs.'
+              : 'Track verification status for every receipt you have submitted.'}
+          </p>
+        </div>
+        {isStaff && filtered.length > 0 && (
+          <button
+            type="button"
+            onClick={() => exportPaymentsToCsv(filtered)}
+            className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3.5 rounded-xl border border-slate-200 bg-white text-slate-700 text-xs sm:text-sm font-medium hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Download className="w-4 h-4" />
+            Export CSV
+          </button>
+        )}
       </div>
 
       <div className="flex items-center gap-1 p-1 bg-slate-200/70 rounded-xl w-fit max-w-full overflow-x-auto">
@@ -122,12 +135,17 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
                           ? 'Review now'
                           : 'Awaiting Review'
                         : p.status === 'accepted'
-                          ? 'Accepted'
+                          ? !p.proofUrl && !p.hasInlineProof
+                            ? 'Paid manually'
+                            : 'Accepted'
                           : 'Rejected'}
                     </span>
                   </p>
                   {p.referenceNumber && (
                     <p className="mt-0.5 text-xs font-mono text-slate-500">Ref: {p.referenceNumber}</p>
+                  )}
+                  {p.tenantNote && !p.proofUrl && !p.hasInlineProof && (
+                    <p className="mt-0.5 text-xs text-slate-500 truncate">Remarks: {p.tenantNote}</p>
                   )}
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
