@@ -275,7 +275,11 @@ export const ChargesView: React.FC<ChargesViewProps> = ({
               {charges.length > 0 && (
                 <button
                   type="button"
-                  onClick={() => exportChargesToCsv(filtered)}
+                  onClick={() => {
+                    void exportChargesToCsv(filtered).catch((err) => {
+                      console.error('CSV export failed:', err);
+                    });
+                  }}
                   className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3.5 rounded-xl border border-slate-200 bg-white text-slate-700 text-xs sm:text-sm font-medium hover:bg-slate-50 whitespace-nowrap cursor-pointer"
                   title="Export filtered bills to CSV"
                 >

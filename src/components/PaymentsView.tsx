@@ -71,7 +71,11 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
         {isStaff && filtered.length > 0 && (
           <button
             type="button"
-            onClick={() => exportPaymentsToCsv(filtered)}
+            onClick={() => {
+              void exportPaymentsToCsv(filtered).catch((err) => {
+                console.error('CSV export failed:', err);
+              });
+            }}
             className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3.5 rounded-xl border border-slate-200 bg-white text-slate-700 text-xs sm:text-sm font-medium hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Download className="w-4 h-4" />

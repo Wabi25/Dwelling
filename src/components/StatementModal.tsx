@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Check, Copy, Printer } from 'lucide-react';
+import { Check, Copy, FileDown, Share2 } from 'lucide-react';
 import type { Charge, CreditDeduction, Property } from '../types';
 import {
   formatCategoryLabel,
@@ -15,6 +15,8 @@ import {
   statusTextClass,
   todayISO,
 } from '../utils/format';
+import { isNativeFileShareAvailable } from '../utils/nativeShare';
+import { generateAndShareStatementPdf } from '../utils/statementPdf';
 import { BottomSheet } from './BottomSheet';
 
 interface StatementModalProps {
@@ -37,6 +39,9 @@ export const StatementModal: React.FC<StatementModalProps> = ({
   creditDeductions = [],
 }) => {
   const [copied, setCopied] = useState(false);
+  const [exportingPdf, setExportingPdf] = useState(false);
+  const [pdfError, setPdfError] = useState<string | null>(null);
+  const nativeShare = isNativeFileShareAvailable();
 
   const summary = useMemo(() => {
     const currency = charges[0]?.currency || creditDeductions[0]?.currency || properties[0]?.currency || 'PHP';
@@ -110,6 +115,25 @@ export const StatementModal: React.FC<StatementModalProps> = ({
       window.setTimeout(() => setCopied(false), 2000);
     } catch {
       setCopied(false);
+    }
+  };
+
+  const handleExportPdf = async () => {
+    setPdfError(null);
+    setExportingPdf(true);
+    try {
+      await generateAndShareStatementPdf({
+        title,
+        charges,
+        creditDeductions,
+        advanceCredit,
+        paymentInstructions,
+        currency: summary.currency,
+      });
+    } catch (err) {
+      setPdfError(err instanceof Error ? err.message : 'Could not generate PDF statement.');
+    } finally {
+      setExportingPdf(false);
     }
   };
 
@@ -238,6 +262,12 @@ export const StatementModal: React.FC<StatementModalProps> = ({
           </div>
         )}
 
+        {pdfError && (
+          <div className="rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-xs text-red-800">
+            {pdfError}
+          </div>
+        )}
+
         <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
           <button
             type="button"
@@ -249,11 +279,12 @@ export const StatementModal: React.FC<StatementModalProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => window.print()}
-            className="min-h-[44px] inline-flex items-center gap-1.5 px-4 rounded-xl bg-[#14532D] text-white text-sm font-medium hover:bg-[#166534] cursor-pointer"
+            disabled={exportingPdf}
+            onClick={() => void handleExportPdf()}
+            className="min-h-[44px] inline-flex items-center gap-1.5 px-4 rounded-xl bg-[#14532D] text-white text-sm font-medium hover:bg-[#166534] disabled:opacity-60 cursor-pointer"
           >
-            <Printer className="w-4 h-4" />
-            Print / PDF
+            {nativeShare ? <Share2 className="w-4 h-4" /> : <FileDown className="w-4 h-4" />}
+            {exportingPdf ? 'Creating PDF...' : nativeShare ? 'Share PDF' : 'Download PDF'}
           </button>
         </div>
       </div>

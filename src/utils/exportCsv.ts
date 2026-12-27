@@ -1,3 +1,4 @@
+import { Encoding } from '@capacitor/filesystem';
 import type { Charge, Payment } from '../types';
 import {
   formatCategoryLabel,
@@ -7,6 +8,7 @@ import {
   getChargeBalance,
   getEffectiveChargeStatus,
 } from './format';
+import { sanitizeFilename, shareOrDownloadFile, type ShareOrDownloadResult } from './nativeShare';
 
 function escapeCsvCell(value: string | number | null | undefined): string {
   const str = String(value ?? '');
@@ -16,21 +18,27 @@ function escapeCsvCell(value: string | number | null | undefined): string {
   return str;
 }
 
-function downloadCsv(filename: string, rows: Array<Array<string | number | null | undefined>>): void {
-  const csv = rows.map((row) => row.map(escapeCsvCell).join(',')).join('\r\n');
-  const blob = new Blob([`\uFEFF${csv}`], { type: 'text/csv;charset=utf-8;' });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  link.style.display = 'none';
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+async function downloadCsv(
+  filename: string,
+  rows: Array<Array<string | number | null | undefined>>,
+  title: string,
+): Promise<ShareOrDownloadResult> {
+  const csv = `\uFEFF${rows.map((row) => row.map(escapeCsvCell).join(',')).join('\r\n')}`;
+  const safeName = sanitizeFilename(filename, '.csv');
+  return shareOrDownloadFile({
+    filename: safeName,
+    data: csv,
+    mimeType: 'text/csv;charset=utf-8;',
+    encoding: Encoding.UTF8,
+    title,
+    dialogTitle: `Share ${title}`,
+  });
 }
 
-export function exportChargesToCsv(charges: Charge[], filename = 'dwelling-bills.csv'): void {
+export async function exportChargesToCsv(
+  charges: Charge[],
+  filename = 'dwelling-bills.csv',
+): Promise<ShareOrDownloadResult> {
   const header = [
     'Property',
     'Unit',
@@ -65,10 +73,13 @@ export function exportChargesToCsv(charges: Charge[], filename = 'dwelling-bills
       c.notes,
     ];
   });
-  downloadCsv(filename, [header, ...rows]);
+  return downloadCsv(filename, [header, ...rows], 'Dwelling Bills CSV');
 }
 
-export function exportPaymentsToCsv(payments: Payment[], filename = 'dwelling-payments.csv'): void {
+export async function exportPaymentsToCsv(
+  payments: Payment[],
+  filename = 'dwelling-payments.csv',
+): Promise<ShareOrDownloadResult> {
   const header = [
     'Property',
     'Unit',
@@ -112,5 +123,5 @@ export function exportPaymentsToCsv(payments: Payment[], filename = 'dwelling-pa
       p.tenantNote || p.rejectionReason,
     ];
   });
-  downloadCsv(filename, [header, ...rows]);
+  return downloadCsv(filename, [header, ...rows], 'Dwelling Payments CSV');
 }

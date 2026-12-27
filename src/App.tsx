@@ -70,7 +70,13 @@ import {
   roundMoney,
   todayISO,
 } from './utils/format';
-import { showLocalNotification, syncNotificationPermission } from './utils/notifications';
+import {
+  cancelAllScheduledNotifications,
+  cancelDueRemindersForCharges,
+  showLocalNotification,
+  syncNotificationPermission,
+  syncScheduledDueReminders,
+} from './utils/notifications';
 import {
   checkForGitHubUpdate,
   dismissVersionBanner,
@@ -1444,6 +1450,20 @@ export default function App() {
     }
   }, [isStaff, profile, utilitySchedules, properties, leases, charges, showToast]);
 
+  // Keep advance native local due-date notifications synced with open tenant bills
+  // (reschedules updated remaining balances on partial payment/credit, cancels paid/deleted bills)
+  useEffect(() => {
+    if (!uid) return;
+    if (isStaff || !notifPrefs.dailyDueReminder) {
+      void syncScheduledDueReminders([], { enabled: false });
+      return;
+    }
+    const merged = new Map<string, Charge>();
+    for (const c of upcomingChargesPreview) merged.set(c.id, c);
+    for (const c of charges) merged.set(c.id, c);
+    void syncScheduledDueReminders(Array.from(merged.values()), { enabled: true });
+  }, [isStaff, uid, upcomingChargesPreview, charges, notifPrefs.dailyDueReminder]);
+
   // Tenant helper: fire a local/native push alert once per day for bills due within 3 days or overdue
   useEffect(() => {
     const candidateCharges = upcomingChargesPreview.length > 0 ? upcomingChargesPreview : charges;
@@ -1628,6 +1648,9 @@ export default function App() {
       if (res.applied <= 0) {
         showToast('No available advance credit to apply.');
       } else {
+        if (res.updatedStatus === 'paid') {
+          void cancelDueRemindersForCharges([charge.id]);
+        }
         bumpTotals();
         showToast(
           `Applied ${formatCurrency(res.applied, charge.currency)} credit to ${charge.title}.`,
@@ -1671,6 +1694,7 @@ export default function App() {
   };
 
   const handleSignOut = async () => {
+    await cancelAllScheduledNotifications();
     await signOut(auth);
     setActiveTab('home');
   };
@@ -2293,6 +2317,7 @@ export default function App() {
         payments={payments}
         canDeleteProtected={isOwnerOrAdmin}
         onDeleted={(ids) => {
+          void cancelDueRemindersForCharges(ids);
           setChargesExtra((prev) => prev.filter((c) => !ids.includes(c.id)));
           bumpTotals();
           showToast(ids.length === 1 ? 'Bill erased.' : `Erased ${ids.length} bills.`);
@@ -2315,6 +2340,9 @@ export default function App() {
         currentUser={profile}
         charge={manualPayCharge}
         onRecorded={(payment, updatedCharge, autoCreditApplied = 0) => {
+          if (updatedCharge.status === 'paid' || getChargeBalance(updatedCharge) <= 0) {
+            void cancelDueRemindersForCharges([updatedCharge.id]);
+          }
           bumpTotals();
           const credit = payment.creditAmount || 0;
           const appliedNote =

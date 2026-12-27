@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   createUserWithEmailAndPassword,
   sendEmailVerification,
@@ -14,6 +14,7 @@ import { Eye, EyeOff, KeyRound, Mail, RefreshCw, ShieldCheck } from 'lucide-reac
 import { auth, db, googleProvider } from '../firebase';
 import { BOOTSTRAPPED_OWNER_EMAIL, SCHEMA_LIMITS, type UserProfile, type UserRole } from '../types';
 import { clampStr, normalizeEmail } from '../utils/format';
+import { cancelAllScheduledNotifications } from '../utils/notifications';
 import { isNativeApp } from '../utils/platform';
 import { PWAInstallButton } from './PWAInstallButton';
 
@@ -42,12 +43,22 @@ export const AuthView: React.FC<AuthViewProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
   const [emailProviderNotEnabled, setEmailProviderNotEnabled] = useState(false);
+  const [resetSentTo, setResetSentTo] = useState<string | null>(null);
+  const [resendCooldown, setResendCooldown] = useState(0);
+
+  useEffect(() => {
+    if (resendCooldown <= 0) return;
+    const timer = window.setInterval(() => {
+      setResendCooldown((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [resendCooldown]);
 
   const mapAuthError = (err: unknown): string => {
     const code = (err as { code?: string })?.code || '';
     if (code === 'auth/operation-not-allowed') {
       setEmailProviderNotEnabled(true);
-      return 'Email/Password sign-in is not enabled yet in your Firebase project. Enable it in Firebase Console -> Authentication -> Sign-in method -> Email/Password, or use Google Sign-In below.';
+      return 'Email/Password sign-in is not enabled yet in your Firebase project. Enable it in Firebase Console -> Authentication -> Sign-in method -> Email/Password.';
     }
     if (code === 'auth/email-already-in-use') return 'An account already exists for this email. Try signing in instead.';
     if (code === 'auth/invalid-credential' || code === 'auth/wrong-password' || code === 'auth/user-not-found') {
@@ -55,7 +66,19 @@ export const AuthView: React.FC<AuthViewProps> = ({
     }
     if (code === 'auth/weak-password') return 'Password must be at least 6 characters long.';
     if (code === 'auth/invalid-email') return 'Please enter a valid email address.';
-    if (code === 'auth/too-many-requests') return 'Too many attempts. Please wait a moment and try again.';
+    if (code === 'auth/user-disabled') return 'This account has been disabled. Contact the property owner or admin.';
+    if (code === 'auth/too-many-requests') return 'Too many attempts. Please wait a minute before requesting another email.';
+    if (code === 'auth/network-request-failed') return 'Network error. Check your internet connection and try again.';
+    if (code === 'auth/invalid-action-code' || code === 'auth/expired-action-code') {
+      return 'That email link is expired or was already used. Request a fresh link and open only the newest email.';
+    }
+    if (
+      code === 'auth/missing-continue-uri' ||
+      code === 'auth/invalid-continue-uri' ||
+      code === 'auth/unauthorized-continue-uri'
+    ) {
+      return 'The email link redirect domain is not authorized in Firebase Console -> Authentication -> Settings -> Authorized domains.';
+    }
     if (code === 'auth/unauthorized-domain') {
       return 'Google Sign-In cannot run from this app domain. Please sign in with your registered email and password instead (or tap Forgot password? to set a password for your email).';
     }
@@ -65,6 +88,29 @@ export const AuthView: React.FC<AuthViewProps> = ({
   };
 
   const nativeApp = isNativeApp();
+
+  const handleSendPasswordReset = async (targetEmail: string) => {
+    const cleanEmail = normalizeEmail(targetEmail);
+    if (!cleanEmail) {
+      setError('Please enter your email address.');
+      return;
+    }
+    setError(null);
+    setInfo(null);
+    setBusy(true);
+    try {
+      await sendPasswordResetEmail(auth, cleanEmail);
+      setResetSentTo(cleanEmail);
+      setResendCooldown(30);
+      setInfo(
+        `Password reset link sent to ${cleanEmail}. Check your inbox and spam folder, and open only the newest email (older links expire and show "The requested action is invalid").`,
+      );
+    } catch (err) {
+      setError(mapAuthError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -78,14 +124,13 @@ export const AuthView: React.FC<AuthViewProps> = ({
       return;
     }
 
+    if (mode === 'reset') {
+      await handleSendPasswordReset(cleanEmail);
+      return;
+    }
+
     setBusy(true);
     try {
-      if (mode === 'reset') {
-        await sendPasswordResetEmail(auth, cleanEmail);
-        setInfo('Password reset link sent. Check your inbox (and spam folder).');
-        setBusy(false);
-        return;
-      }
 
       if (mode === 'login') {
         await signInWithEmailAndPassword(auth, cleanEmail, password);
@@ -155,13 +200,16 @@ export const AuthView: React.FC<AuthViewProps> = ({
   };
 
   const handleResendVerification = async () => {
-    if (!pendingVerificationUser) return;
+    if (!pendingVerificationUser || resendCooldown > 0) return;
     setError(null);
     setInfo(null);
     setBusy(true);
     try {
       await sendEmailVerification(pendingVerificationUser);
-      setInfo('Verification email sent again. Check your inbox and spam folder.');
+      setResendCooldown(30);
+      setInfo(
+        'A fresh verification link was sent. Check your inbox and spam folder, and open only the newest email.',
+      );
     } catch (err) {
       setError(mapAuthError(err));
     } finally {
@@ -224,20 +272,29 @@ export const AuthView: React.FC<AuthViewProps> = ({
             </button>
             <button
               type="button"
-              disabled={busy}
+              disabled={busy || resendCooldown > 0}
               onClick={() => void handleResendVerification()}
               className="w-full min-h-[44px] rounded-xl border border-slate-200 bg-white text-slate-700 text-sm font-medium hover:bg-slate-50 disabled:opacity-60 transition-colors cursor-pointer"
             >
-              Resend verification link
+              {resendCooldown > 0
+                ? `Resend verification link (${resendCooldown}s)`
+                : 'Resend verification link'}
             </button>
             <button
               type="button"
-              onClick={() => void signOut(auth)}
+              onClick={() => {
+                void cancelAllScheduledNotifications().finally(() => {
+                  void signOut(auth);
+                });
+              }}
               className="w-full min-h-[44px] rounded-xl text-slate-500 text-sm font-medium hover:text-slate-800 hover:bg-slate-50 transition-colors cursor-pointer"
             >
               Sign out & use another email
             </button>
           </div>
+          <p className="mt-4 text-xs text-slate-500 leading-relaxed">
+            Did the link say <strong className="text-slate-700">&ldquo;The requested action is invalid&rdquo;</strong>? That happens if a link expired or was already used — request a fresh link above and open only the newest email.
+          </p>
         </div>
       </div>
     );
@@ -475,13 +532,27 @@ export const AuthView: React.FC<AuthViewProps> = ({
             </button>
 
             {mode === 'reset' && (
-              <button
-                type="button"
-                onClick={() => { setMode('login'); setError(null); setInfo(null); }}
-                className="w-full min-h-[44px] rounded-xl text-sm font-medium text-slate-600 hover:bg-slate-100 cursor-pointer"
-              >
-                Back to Sign In
-              </button>
+              <div className="space-y-2">
+                {resetSentTo && (
+                  <button
+                    type="button"
+                    disabled={busy || resendCooldown > 0}
+                    onClick={() => void handleSendPasswordReset(resetSentTo)}
+                    className="w-full min-h-[44px] rounded-xl border border-slate-200 bg-white text-slate-700 text-sm font-medium hover:bg-slate-50 disabled:opacity-60 cursor-pointer"
+                  >
+                    {resendCooldown > 0
+                      ? `Resend reset link (${resendCooldown}s)`
+                      : 'Resend reset link'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => { setMode('login'); setError(null); setInfo(null); setResetSentTo(null); }}
+                  className="w-full min-h-[44px] rounded-xl text-sm font-medium text-slate-600 hover:bg-slate-100 cursor-pointer"
+                >
+                  Back to Sign In
+                </button>
+              </div>
             )}
           </form>
 
