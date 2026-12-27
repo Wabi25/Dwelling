@@ -12,6 +12,7 @@ import {
   type UtilitySchedule,
 } from '../types';
 import {
+  buildCreditDeductionIdForNewCharge,
   buildUtilityChargeId,
   clampStr,
   formatCurrency,
@@ -19,7 +20,9 @@ import {
   getDaysUntilDue,
   getNextDueDateForDay,
   roundMoney,
+  todayISO,
 } from '../utils/format';
+import { computeCreditApplication } from '../utils/credit';
 import { BottomSheet } from './BottomSheet';
 
 interface AutoElectricModalProps {
@@ -67,7 +70,7 @@ export async function runEqualUtilitySplit(params: {
   notes: string;
   currentUser: UserProfile;
   scheduleId?: string;
-}): Promise<{ createdCount: number; skippedDuplicates: number }> {
+}): Promise<{ createdCount: number; skippedDuplicates: number; totalCreditApplied: number }> {
   const {
     property,
     leases,
@@ -88,16 +91,18 @@ export async function runEqualUtilitySplit(params: {
   const status: 'unpaid' | 'overdue' = days !== null && days < 0 ? 'overdue' : 'unpaid';
 
   const targets = getMonthlyTargets(leases, property.id, splitBasis);
-  if (targets.length === 0) return { createdCount: 0, skippedDuplicates: 0 };
+  if (targets.length === 0) return { createdCount: 0, skippedDuplicates: 0, totalCreditApplied: 0 };
 
   const base = Math.floor((totalAmount * 100) / targets.length) / 100;
   const totalBaseCents = Math.round(base * 100) * targets.length;
   const remainderCents = Math.round(totalAmount * 100) - totalBaseCents;
 
-  // Check fixed IDs (lease + category + month) inside a transaction against the database
+  // Check fixed IDs (lease + category + month) and apply lease advance credit inside a transaction
+  const appliedDate = todayISO();
   let createdCount = 0;
   let skippedDuplicates = 0;
-  const CHUNK_SIZE = 150;
+  let totalCreditApplied = 0;
+  const CHUNK_SIZE = 100;
 
   for (let start = 0; start < targets.length; start += CHUNK_SIZE) {
     const chunk = targets.slice(start, start + CHUNK_SIZE);
@@ -115,13 +120,30 @@ export async function runEqualUtilitySplit(params: {
         };
       });
 
-      // All reads MUST happen before any writes in a Firestore transaction
-      const chargeSnaps = await Promise.all(candidateRefs.map((item) => tx.get(item.ref)));
+      const uniqueLeaseIds = Array.from(new Set(chunk.map((l) => l.id)));
+      const leaseRefs = uniqueLeaseIds.map((lid) => doc(db, 'leases', lid));
       const schedRef = isLastChunk && scheduleId ? doc(db, 'utilitySchedules', scheduleId) : null;
-      const schedSnap = schedRef ? await tx.get(schedRef) : null;
+
+      // All reads MUST happen before any writes in a Firestore transaction
+      const [chargeSnaps, leaseSnaps, schedSnap] = await Promise.all([
+        Promise.all(candidateRefs.map((item) => tx.get(item.ref))),
+        Promise.all(leaseRefs.map((ref) => tx.get(ref))),
+        schedRef ? tx.get(schedRef) : Promise.resolve(null),
+      ]);
+
+      const remainingCredit = new Map<string, number>();
+      const initialCredit = new Map<string, number>();
+      for (let i = 0; i < uniqueLeaseIds.length; i += 1) {
+        const liveCredit = leaseSnaps[i].exists()
+          ? Math.max(0, roundMoney(Number((leaseSnaps[i].data() as Lease).creditBalance || 0)))
+          : 0;
+        remainingCredit.set(uniqueLeaseIds[i], liveCredit);
+        initialCredit.set(uniqueLeaseIds[i], liveCredit);
+      }
 
       let chunkCreated = 0;
       let chunkSkipped = 0;
+      let chunkCreditApplied = 0;
 
       for (let i = 0; i < candidateRefs.length; i += 1) {
         if (chargeSnaps[i].exists()) {
@@ -130,10 +152,18 @@ export async function runEqualUtilitySplit(params: {
         }
         const { lease, idx, chargeId, ref } = candidateRefs[i];
         const shareAmt = roundMoney(base + (idx < remainderCents ? 0.01 : 0));
+        const avail = remainingCredit.get(lease.id) || 0;
+        const calc = computeCreditApplication(avail, shareAmt, 0, status);
+        if (calc.applied > 0) {
+          remainingCredit.set(lease.id, calc.nextCredit);
+          chunkCreditApplied = roundMoney(chunkCreditApplied + calc.applied);
+        }
+
         const autoNote = clampStr(
           `Auto equal split (${targets.length} ${splitBasis === 'unit' ? 'units' : 'tenants'}) of ${formatCurrency(totalAmount, property.currency)}${notes.trim() ? ` · ${notes.trim()}` : ''}`,
           SCHEMA_LIMITS.notesMax,
         );
+        const curr = lease.currency || property.currency;
 
         tx.set(ref, {
           id: chargeId,
@@ -147,20 +177,47 @@ export async function runEqualUtilitySplit(params: {
           title: clampStr(title, SCHEMA_LIMITS.titleMax),
           category,
           amount: shareAmt,
-          amountPaid: 0,
-          balance: shareAmt,
-          currency: lease.currency || property.currency,
+          amountPaid: calc.nextAmountPaid,
+          balance: calc.nextBalance,
+          creditApplied: calc.applied,
+          currency: curr,
           dueDate,
           notes: autoNote,
-          status,
+          status: calc.nextStatus,
           latestPaymentId: '',
           createdByUid: currentUser.uid,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
 
+        if (calc.applied > 0) {
+          const dedId = buildCreditDeductionIdForNewCharge(chargeId);
+          tx.set(doc(db, 'creditDeductions', dedId), {
+            id: dedId,
+            propertyId: property.id,
+            leaseId: lease.id,
+            chargeId,
+            chargeTitle: clampStr(title, SCHEMA_LIMITS.titleMax),
+            unitLabel: lease.unitLabel,
+            tenantUid: lease.tenantUid || '',
+            tenantName: lease.tenantName,
+            tenantEmail: lease.tenantEmail,
+            amount: calc.applied,
+            currency: curr,
+            source: 'auto_utility_bill',
+            appliedDate,
+            appliedByUid: currentUser.uid,
+            appliedByName: currentUser.fullName,
+            createdAt: serverTimestamp(),
+          });
+        }
+
         if (lease.tenantUid) {
           const notifId = generateSafeId('ntf');
+          const creditNote =
+            calc.applied > 0
+              ? ` Advance credit applied: -${formatCurrency(calc.applied, curr)}. Balance due: ${formatCurrency(calc.nextBalance, curr)}.`
+              : '';
           tx.set(doc(db, 'notifications', notifId), {
             id: notifId,
             recipientUid: lease.tenantUid,
@@ -169,7 +226,7 @@ export async function runEqualUtilitySplit(params: {
             type: 'billing_notice',
             title: clampStr(`New bill: ${title}`, SCHEMA_LIMITS.notifTitleMax),
             body: clampStr(
-              `Your equal share for ${lease.unitLabel} is ${formatCurrency(shareAmt, lease.currency || property.currency)}, due ${dueDate}.`,
+              `Your equal share for ${lease.unitLabel} is ${formatCurrency(shareAmt, curr)}, due ${dueDate}.${creditNote}`,
               SCHEMA_LIMITS.notifBodyMax,
             ),
             relatedId: chargeId,
@@ -181,6 +238,18 @@ export async function runEqualUtilitySplit(params: {
         chunkCreated += 1;
       }
 
+      for (let i = 0; i < uniqueLeaseIds.length; i += 1) {
+        const lid = uniqueLeaseIds[i];
+        const nextCred = remainingCredit.get(lid) || 0;
+        const prevCred = initialCredit.get(lid) || 0;
+        if (leaseSnaps[i].exists() && nextCred < prevCred) {
+          tx.update(leaseRefs[i], {
+            creditBalance: nextCred,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+
       if (schedRef && schedSnap?.exists()) {
         tx.update(schedRef, {
           lastAppliedMonth: monthKey,
@@ -189,14 +258,15 @@ export async function runEqualUtilitySplit(params: {
         });
       }
 
-      return { chunkCreated, chunkSkipped };
+      return { chunkCreated, chunkSkipped, chunkCreditApplied };
     });
 
     createdCount += chunkResult.chunkCreated;
     skippedDuplicates += chunkResult.chunkSkipped;
+    totalCreditApplied = roundMoney(totalCreditApplied + chunkResult.chunkCreditApplied);
   }
 
-  return { createdCount, skippedDuplicates };
+  return { createdCount, skippedDuplicates, totalCreditApplied };
 }
 
 export const AutoElectricModal: React.FC<AutoElectricModalProps> = ({

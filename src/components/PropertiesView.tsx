@@ -15,6 +15,7 @@ interface PropertiesViewProps {
   onEditLease: (lease: Lease) => void;
   onAddChargeForLease: (leaseId: string) => void;
   onApplyElectricForProperty?: (propertyId: string) => void;
+  onApplyLeaseCredit?: (lease: Lease) => void;
 }
 
 export const PropertiesView: React.FC<PropertiesViewProps> = ({
@@ -29,6 +30,7 @@ export const PropertiesView: React.FC<PropertiesViewProps> = ({
   onEditLease,
   onAddChargeForLease,
   onApplyElectricForProperty,
+  onApplyLeaseCredit,
 }) => {
   return (
     <div className="space-y-6">
@@ -225,6 +227,16 @@ export const PropertiesView: React.FC<PropertiesViewProps> = ({
                           <span className="font-mono text-sm font-semibold text-slate-900 tabular-nums mr-1">
                             {formatCurrency(lease.monthlyRent, lease.currency)}/mo
                           </span>
+                          {typeof lease.creditBalance === 'number' && lease.creditBalance > 0 && onApplyLeaseCredit && (
+                            <button
+                              type="button"
+                              onClick={() => onApplyLeaseCredit(lease)}
+                              className="min-h-[38px] px-3 rounded-xl border border-emerald-200 bg-[#F0FDF4] text-xs font-medium text-[#14532D] hover:bg-emerald-100/70 cursor-pointer whitespace-nowrap"
+                              title="Apply advance credit to this lease's oldest unpaid bills"
+                            >
+                              Apply Credit
+                            </button>
+                          )}
                           {lease.status !== 'ended' && (
                             <button
                               type="button"

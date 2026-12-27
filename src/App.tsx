@@ -40,6 +40,7 @@ import type {
   ChargeCategory,
   ChargeFilterKey,
   ChargeStatus,
+  CreditDeduction,
   Lease,
   Payment,
   PaymentFilterKey,
@@ -51,6 +52,7 @@ import type {
   UserRole,
   UtilitySchedule,
 } from './types';
+import { applyAvailableCreditToLeaseBills, applyCreditToUnpaidCharge } from './utils/credit';
 import {
   LEGACY_PROPERTY_IMAGE_MAP,
   formatCurrency,
@@ -201,6 +203,7 @@ export default function App() {
   const [staffInvites, setStaffInvites] = useState<StaffInvite[]>([]);
   const [staffMessages, setStaffMessages] = useState<StaffMessage[]>([]);
   const [utilitySchedules, setUtilitySchedules] = useState<UtilitySchedule[]>([]);
+  const [creditDeductions, setCreditDeductions] = useState<CreditDeduction[]>([]);
   const [unreadChatCount, setUnreadChatCount] = useState(0);
 
   const bumpTotals = useCallback(() => {
@@ -386,6 +389,7 @@ export default function App() {
       setStaffInvites([]);
       setStaffMessages([]);
       setUtilitySchedules([]);
+      setCreditDeductions([]);
       setUnreadChatCount(0);
       seenNotifIds.current.clear();
       firstNotifSnapshot.current = true;
@@ -630,6 +634,15 @@ export default function App() {
               limit(6),
             );
 
+        const creditDedQ = isOwnerOrAdmin
+          ? query(collection(db, 'creditDeductions'), orderBy('appliedDate', 'desc'), limit(100))
+          : query(
+              collection(db, 'creditDeductions'),
+              where('propertyId', 'in', assignedIds),
+              orderBy('appliedDate', 'desc'),
+              limit(100),
+            );
+
         unsubs.push(
           onSnapshot(
             leasesQ,
@@ -657,10 +670,18 @@ export default function App() {
             (error) => handleFirestoreError(error, OperationType.LIST, 'payments'),
           ),
         );
+        unsubs.push(
+          onSnapshot(
+            creditDedQ,
+            (snap) => setCreditDeductions(snap.docs.map((d) => d.data() as CreditDeduction)),
+            (error) => handleFirestoreError(error, OperationType.LIST, 'creditDeductions'),
+          ),
+        );
       } else {
         setLeases([]);
         setUtilitySchedules([]);
         setPendingPaymentsPreview([]);
+        setCreditDeductions([]);
       }
 
       // Users list: strictly owner/admin (managers load co-staff via individual getDoc below)
@@ -757,6 +778,18 @@ export default function App() {
             bumpTotals();
           },
           (error) => handleFirestoreError(error, OperationType.LIST, 'payments'),
+        ),
+      );
+      unsubs.push(
+        onSnapshot(
+          query(
+            collection(db, 'creditDeductions'),
+            where('tenantEmail', '==', email),
+            orderBy('appliedDate', 'desc'),
+            limit(100),
+          ),
+          (snap) => setCreditDeductions(snap.docs.map((d) => d.data() as CreditDeduction)),
+          (error) => handleFirestoreError(error, OperationType.LIST, 'creditDeductions'),
         ),
       );
     }
@@ -1396,7 +1429,13 @@ export default function App() {
       })
         .then((res) => {
           if (res.createdCount > 0) {
-            showToast(`Auto-applied ${sched.category} split to ${res.createdCount} ${sched.splitBasis}(s) in ${prop.name}.`);
+            const creditNote =
+              res.totalCreditApplied > 0
+                ? ` (${formatCurrency(res.totalCreditApplied, prop.currency)} credit applied)`
+                : '';
+            showToast(
+              `Auto-applied ${sched.category} split to ${res.createdCount} ${sched.splitBasis}(s) in ${prop.name}.${creditNote}`,
+            );
           }
         })
         .catch((err) => {
@@ -1459,7 +1498,11 @@ export default function App() {
         showToast(res.skippedDuplicates > 0 ? 'Already billed for this month.' : 'No active tenants found.');
       } else {
         bumpTotals();
-        showToast(`Applied equal ${sched.category} bill to ${res.createdCount} ${sched.splitBasis}(s).`);
+        const creditNote =
+          res.totalCreditApplied > 0
+            ? ` (${formatCurrency(res.totalCreditApplied, prop.currency)} credit applied)`
+            : '';
+        showToast(`Applied equal ${sched.category} bill to ${res.createdCount} ${sched.splitBasis}(s).${creditNote}`);
       }
     } catch (err) {
       if (err instanceof Error && err.message.includes('Missing or insufficient permissions')) {
@@ -1556,6 +1599,70 @@ export default function App() {
       showToast('All notifications marked read.');
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, 'notifications');
+    }
+  };
+
+  const statementCreditDeductions = useMemo(() => {
+    if (!statementState.open) return [];
+    const chargeIds = new Set(statementState.charges.map((c) => c.id));
+    const leaseIds = new Set(statementState.charges.map((c) => c.leaseId));
+    return creditDeductions.filter((d) => {
+      if (chargeIds.has(d.chargeId)) return true;
+      if (chargePropertyFilter !== 'all' && d.propertyId !== chargePropertyFilter) return false;
+      if (chargeFilter === 'all' && chargeCategoryFilter === 'all') {
+        return !isStaff || chargePropertyFilter === 'all' || d.propertyId === chargePropertyFilter;
+      }
+      return leaseIds.has(d.leaseId);
+    });
+  }, [statementState.open, statementState.charges, creditDeductions, chargePropertyFilter, chargeFilter, chargeCategoryFilter, isStaff]);
+
+  const handleApplyCreditToCharge = async (charge: Charge) => {
+    if (!profile) return;
+    try {
+      const res = await applyCreditToUnpaidCharge({
+        chargeId: charge.id,
+        leaseId: charge.leaseId,
+        currentUser: profile,
+        source: 'manual_apply',
+      });
+      if (res.applied <= 0) {
+        showToast('No available advance credit to apply.');
+      } else {
+        bumpTotals();
+        showToast(
+          `Applied ${formatCurrency(res.applied, charge.currency)} credit to ${charge.title}.`,
+        );
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('Missing or insufficient permissions')) {
+        handleFirestoreError(err, OperationType.UPDATE, `charges/${charge.id}`);
+      }
+      showToast('Could not apply advance credit.');
+    }
+  };
+
+  const handleApplyCreditToLease = async (lease: Lease) => {
+    if (!profile) return;
+    try {
+      const res = await applyAvailableCreditToLeaseBills({
+        propertyId: lease.propertyId,
+        leaseId: lease.id,
+        currentUser: profile,
+        source: 'manual_apply',
+      });
+      if (res.totalApplied <= 0) {
+        showToast(`No unpaid bills found for ${lease.unitLabel}.`);
+      } else {
+        bumpTotals();
+        showToast(
+          `Applied ${formatCurrency(res.totalApplied, lease.currency)} credit across ${res.billsUpdated} ${res.billsUpdated === 1 ? 'bill' : 'bills'}.`,
+        );
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('Missing or insufficient permissions')) {
+        handleFirestoreError(err, OperationType.UPDATE, `leases/${lease.id}`);
+      }
+      showToast('Could not apply advance credit.');
     }
   };
 
@@ -1893,6 +2000,7 @@ export default function App() {
                 setDefaultChargePropertyId(propId);
                 setChargeModalOpen(true);
               }}
+              onApplyLeaseCredit={(lease) => void handleApplyCreditToLease(lease)}
             />
           )}
 
@@ -1901,6 +2009,7 @@ export default function App() {
               currentUser={profile}
               charges={charges}
               properties={properties}
+              leases={leases}
               filter={chargeFilter}
               categoryFilter={chargeCategoryFilter}
               propertyFilter={chargePropertyFilter}
@@ -1934,6 +2043,7 @@ export default function App() {
                 setReminderModalOpen(true);
               }}
               onMarkPaidManually={(charge) => handleMarkPaidManually(charge)}
+              onApplyCredit={(charge) => void handleApplyCreditToCharge(charge)}
               onEditRemarks={(charge) => setRemarksCharge(charge)}
               onSplitCharge={(charge) => setSplittingCharge(charge)}
               onDeleteCharges={(targets) => setChargesToDelete(targets)}
@@ -2116,17 +2226,21 @@ export default function App() {
         defaultLeaseId={defaultChargeLeaseId}
         defaultScope={defaultChargeScope}
         defaultPropertyId={defaultChargePropertyId}
-        onCreated={(created, skippedDuplicates = 0) => {
+        onCreated={(created, skippedDuplicates = 0, totalCreditApplied = 0) => {
           bumpTotals();
           if (created.length === 0 && skippedDuplicates > 0) {
             showToast(`Skipped ${skippedDuplicates} duplicate bill(s) already issued for this month.`);
             return;
           }
           const skipNote = skippedDuplicates > 0 ? ` (${skippedDuplicates} duplicate(s) skipped)` : '';
+          const creditNote =
+            totalCreditApplied > 0
+              ? ` · ${formatCurrency(totalCreditApplied, created[0]?.currency || 'PHP')} credit applied`
+              : '';
           showToast(
             created.length === 1
-              ? `Bill added.${skipNote}`
-              : `Created ${created.length} bills.${skipNote}`,
+              ? `Bill added.${creditNote}${skipNote}`
+              : `Created ${created.length} bills.${creditNote}${skipNote}`,
           );
         }}
       />
@@ -2162,9 +2276,13 @@ export default function App() {
         currentUser={profile}
         charge={splittingCharge}
         leases={leases}
-        onSplitComplete={(count, originalTitle) => {
+        onSplitComplete={(count, originalTitle, totalCreditApplied = 0) => {
           bumpTotals();
-          showToast(`Split "${originalTitle}" into ${count} bills.`);
+          const creditNote =
+            totalCreditApplied > 0
+              ? ` (${formatCurrency(totalCreditApplied, splittingCharge?.currency || 'PHP')} credit applied)`
+              : '';
+          showToast(`Split "${originalTitle}" into ${count} bills.${creditNote}`);
         }}
       />
 
@@ -2188,6 +2306,7 @@ export default function App() {
         charges={statementState.charges}
         properties={properties}
         advanceCredit={statementAdvanceCredit}
+        creditDeductions={statementCreditDeductions}
       />
 
       <ManualPaymentModal
@@ -2195,12 +2314,16 @@ export default function App() {
         onClose={() => setManualPayCharge(null)}
         currentUser={profile}
         charge={manualPayCharge}
-        onRecorded={(payment, updatedCharge) => {
+        onRecorded={(payment, updatedCharge, autoCreditApplied = 0) => {
           bumpTotals();
           const credit = payment.creditAmount || 0;
+          const appliedNote =
+            autoCreditApplied > 0
+              ? ` · ${formatCurrency(autoCreditApplied, payment.currency)} applied to unpaid bills`
+              : '';
           if (credit > 0) {
             showToast(
-              `${updatedCharge.unitLabel} bill paid (+${formatCurrency(credit, payment.currency)} advance credit).`,
+              `${updatedCharge.unitLabel} bill paid (+${formatCurrency(credit, payment.currency)} advance credit${appliedNote}).`,
             );
           } else if (updatedCharge.status === 'paid') {
             showToast(`${updatedCharge.unitLabel} bill declared paid.`);
@@ -2229,13 +2352,17 @@ export default function App() {
         onClose={() => setReviewPayment(null)}
         currentUser={profile}
         payment={reviewPayment}
-        onUpdated={(p) => {
+        onUpdated={(p, autoCreditApplied = 0) => {
           bumpTotals();
           if (p.status === 'accepted') {
             const credit = p.creditAmount || 0;
+            const appliedNote =
+              autoCreditApplied > 0
+                ? ` · ${formatCurrency(autoCreditApplied, p.currency)} applied to unpaid bills`
+                : '';
             showToast(
               credit > 0
-                ? `Payment accepted (+${formatCurrency(credit, p.currency)} advance credit).`
+                ? `Payment accepted (+${formatCurrency(credit, p.currency)} advance credit${appliedNote}).`
                 : 'Payment accepted.',
             );
           } else {

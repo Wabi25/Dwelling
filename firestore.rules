@@ -57,6 +57,10 @@ service cloud.firestore {
       return /databases/$(database)/documents/payments/$(paymentId);
     }
 
+    function creditDeductionDocPath(deductionId) {
+      return /databases/$(database)/documents/creditDeductions/$(deductionId);
+    }
+
     function hasActiveUserDoc() {
       return exists(userDocPath(request.auth.uid)) &&
         get(userDocPath(request.auth.uid)).data.status == 'active';
@@ -232,7 +236,7 @@ service cloud.firestore {
 
     function isValidCharge(data) {
       return data.keys().hasAll(['id', 'propertyId', 'propertyName', 'leaseId', 'unitLabel', 'tenantUid', 'tenantName', 'tenantEmail', 'title', 'category', 'amount', 'currency', 'dueDate', 'notes', 'status', 'latestPaymentId', 'createdByUid', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['id', 'propertyId', 'propertyName', 'leaseId', 'unitLabel', 'tenantUid', 'tenantName', 'tenantEmail', 'title', 'category', 'amount', 'amountPaid', 'balance', 'currency', 'dueDate', 'notes', 'status', 'latestPaymentId', 'createdByUid', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'propertyId', 'propertyName', 'leaseId', 'unitLabel', 'tenantUid', 'tenantName', 'tenantEmail', 'title', 'category', 'amount', 'amountPaid', 'balance', 'creditApplied', 'currency', 'dueDate', 'notes', 'status', 'latestPaymentId', 'createdByUid', 'createdAt', 'updatedAt']) &&
         isValidId(data.id) &&
         isValidId(data.propertyId) &&
         data.propertyName is string && data.propertyName.size() >= 1 && data.propertyName.size() <= 120 &&
@@ -246,6 +250,8 @@ service cloud.firestore {
         data.amount is number && data.amount > 0 && data.amount <= 100000000 &&
         (!('amountPaid' in data) || (data.amountPaid is number && data.amountPaid >= 0 && data.amountPaid <= data.amount)) &&
         (!('balance' in data) || (data.balance is number && data.balance >= 0 && data.balance <= data.amount)) &&
+        (!('creditApplied' in data) || (data.creditApplied is number && data.creditApplied >= 0 && data.creditApplied <= data.amount)) &&
+        (!('creditApplied' in data) || !('amountPaid' in data) || data.creditApplied <= data.amountPaid + 0.02) &&
         (!('amountPaid' in data) || !('balance' in data) || (data.amountPaid + data.balance >= data.amount - 0.02 && data.amountPaid + data.balance <= data.amount + 0.02)) &&
         (data.status != 'paid' || !('balance' in data) || data.balance == 0) &&
         (data.status != 'partially_paid' || !('amountPaid' in data) || !('balance' in data) || (data.amountPaid > 0 && data.balance > 0)) &&
@@ -349,6 +355,27 @@ service cloud.firestore {
         isValidId(data.updatedByUid) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
+    }
+
+    function isValidCreditDeduction(data) {
+      return data.keys().hasAll(['id', 'propertyId', 'leaseId', 'chargeId', 'chargeTitle', 'unitLabel', 'tenantUid', 'tenantName', 'tenantEmail', 'amount', 'currency', 'source', 'appliedDate', 'appliedByUid', 'appliedByName', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'propertyId', 'leaseId', 'chargeId', 'chargeTitle', 'unitLabel', 'tenantUid', 'tenantName', 'tenantEmail', 'amount', 'currency', 'source', 'appliedDate', 'appliedByUid', 'appliedByName', 'createdAt']) &&
+        isValidId(data.id) &&
+        isValidId(data.propertyId) &&
+        isValidId(data.leaseId) &&
+        isValidId(data.chargeId) &&
+        data.chargeTitle is string && data.chargeTitle.size() >= 1 && data.chargeTitle.size() <= 120 &&
+        data.unitLabel is string && data.unitLabel.size() >= 1 && data.unitLabel.size() <= 40 &&
+        data.tenantUid is string && data.tenantUid.size() <= 128 &&
+        data.tenantName is string && data.tenantName.size() >= 1 && data.tenantName.size() <= 100 &&
+        data.tenantEmail is string && data.tenantEmail.size() >= 3 && data.tenantEmail.size() <= 160 &&
+        data.amount is number && data.amount > 0 && data.amount <= 100000000 &&
+        isValidCurrency(data.currency) &&
+        data.source in ['auto_new_bill', 'auto_split_bill', 'auto_utility_bill', 'manual_apply'] &&
+        isValidDateString(data.appliedDate) &&
+        isValidId(data.appliedByUid) &&
+        data.appliedByName is string && data.appliedByName.size() >= 1 && data.appliedByName.size() <= 100 &&
+        data.createdAt is timestamp;
     }
 
     // ---------- Relational Helpers ----------
@@ -666,9 +693,28 @@ service cloud.firestore {
         exists(leaseDocPath(incoming().leaseId)) &&
         get(leaseDocPath(incoming().leaseId)).data.propertyId == incoming().propertyId &&
         isStaffForProperty(incoming().propertyId) &&
-        incoming().status in ['unpaid', 'overdue'] &&
         incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
+        incoming().updatedAt == request.time &&
+        (
+          (incoming().status in ['unpaid', 'overdue'] &&
+            (!('amountPaid' in incoming()) || incoming().amountPaid == 0) &&
+            (!('creditApplied' in incoming()) || incoming().creditApplied == 0)) ||
+          ('creditApplied' in incoming() &&
+            incoming().creditApplied > 0 &&
+            'amountPaid' in incoming() &&
+            incoming().amountPaid == incoming().creditApplied &&
+            'balance' in incoming() &&
+            ((incoming().balance == 0 && incoming().status == 'paid') ||
+              (incoming().balance > 0 && incoming().status == 'partially_paid')) &&
+            existsAfter(creditDeductionDocPath('cr_' + chargeId)) &&
+            getAfter(creditDeductionDocPath('cr_' + chargeId)).data.chargeId == chargeId &&
+            getAfter(creditDeductionDocPath('cr_' + chargeId)).data.leaseId == incoming().leaseId &&
+            getAfter(creditDeductionDocPath('cr_' + chargeId)).data.amount == incoming().creditApplied &&
+            'creditBalance' in get(leaseDocPath(incoming().leaseId)).data &&
+            get(leaseDocPath(incoming().leaseId)).data.creditBalance >= incoming().creditApplied &&
+            getAfter(leaseDocPath(incoming().leaseId)).data.creditBalance >= 0 &&
+            getAfter(leaseDocPath(incoming().leaseId)).data.creditBalance <= get(leaseDocPath(incoming().leaseId)).data.creditBalance - incoming().creditApplied + 0.02)
+        );
 
       allow update: if isValidId(chargeId) &&
         isVerified() &&
@@ -680,9 +726,18 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         (
-          // Action: Owner/Admin or assigned manager updates charge, partial amounts, or payment status
+          // Action: Owner/Admin or assigned manager updates charge, partial amounts, advance credit, or payment status
           (isStaffForProperty(existing().propertyId) &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'amount', 'amountPaid', 'balance', 'dueDate', 'notes', 'status', 'latestPaymentId', 'tenantUid', 'tenantName', 'tenantEmail', 'updatedAt'])) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'amount', 'amountPaid', 'balance', 'creditApplied', 'dueDate', 'notes', 'status', 'latestPaymentId', 'tenantUid', 'tenantName', 'tenantEmail', 'updatedAt']) &&
+            (
+              !('creditApplied' in incoming()) ||
+              incoming().creditApplied <= (('creditApplied' in existing()) ? existing().creditApplied : 0) ||
+              (
+                'creditBalance' in get(leaseDocPath(existing().leaseId)).data &&
+                getAfter(leaseDocPath(existing().leaseId)).data.creditBalance >= 0 &&
+                getAfter(leaseDocPath(existing().leaseId)).data.creditBalance <= get(leaseDocPath(existing().leaseId)).data.creditBalance - (incoming().creditApplied - (('creditApplied' in existing()) ? existing().creditApplied : 0)) + 0.02
+              )
+            )) ||
           // Action: Tenant marks charge as pending_verification atomically with a valid payment doc
           (existing().tenantUid == request.auth.uid &&
             existing().status in ['unpaid', 'partially_paid', 'rejected', 'overdue'] &&
@@ -880,6 +935,42 @@ service cloud.firestore {
         incoming().updatedAt == request.time;
 
       allow delete: if isValidId(scheduleId) && isOwnerOrAdmin();
+    }
+
+    match /creditDeductions/{deductionId} {
+      allow get: if isValidId(deductionId) && isVerified() && (
+        isStaffForProperty(existing().propertyId) ||
+        existing().tenantUid == request.auth.uid ||
+        existing().tenantEmail == request.auth.token.email
+      );
+      allow list: if isVerified() && (
+        isOwnerOrAdmin() ||
+        (isManager() && existing().propertyId in myAssignedPropertyIds()) ||
+        existing().tenantUid == request.auth.uid ||
+        existing().tenantEmail == request.auth.token.email
+      );
+
+      allow create: if isValidId(deductionId) &&
+        isValidCreditDeduction(incoming()) &&
+        incoming().id == deductionId &&
+        incoming().appliedByUid == request.auth.uid &&
+        exists(propertyDocPath(incoming().propertyId)) &&
+        isStaffForProperty(incoming().propertyId) &&
+        exists(leaseDocPath(incoming().leaseId)) &&
+        get(leaseDocPath(incoming().leaseId)).data.propertyId == incoming().propertyId &&
+        get(leaseDocPath(incoming().leaseId)).data.currency == incoming().currency &&
+        'creditBalance' in get(leaseDocPath(incoming().leaseId)).data &&
+        get(leaseDocPath(incoming().leaseId)).data.creditBalance >= incoming().amount &&
+        getAfter(leaseDocPath(incoming().leaseId)).data.creditBalance >= 0 &&
+        getAfter(leaseDocPath(incoming().leaseId)).data.creditBalance <= get(leaseDocPath(incoming().leaseId)).data.creditBalance - incoming().amount + 0.02 &&
+        existsAfter(chargeDocPath(incoming().chargeId)) &&
+        getAfter(chargeDocPath(incoming().chargeId)).data.leaseId == incoming().leaseId &&
+        getAfter(chargeDocPath(incoming().chargeId)).data.propertyId == incoming().propertyId &&
+        getAfter(chargeDocPath(incoming().chargeId)).data.currency == incoming().currency &&
+        incoming().createdAt == request.time;
+
+      allow update: if false;
+      allow delete: if isValidId(deductionId) && isOwnerOrAdmin();
     }
   }
 }

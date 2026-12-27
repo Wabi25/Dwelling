@@ -1,13 +1,15 @@
 import React, { useMemo, useState } from 'react';
 import { Check, Copy, Printer } from 'lucide-react';
-import type { Charge, Property } from '../types';
+import type { Charge, CreditDeduction, Property } from '../types';
 import {
   formatCategoryLabel,
+  formatCreditSourceLabel,
   formatCurrency,
   formatShortDate,
   formatStatusLabel,
   getChargeAmountPaid,
   getChargeBalance,
+  getChargeCreditApplied,
   getEffectiveChargeStatus,
   roundMoney,
   statusTextClass,
@@ -22,6 +24,7 @@ interface StatementModalProps {
   charges: Charge[];
   properties: Property[];
   advanceCredit?: number;
+  creditDeductions?: CreditDeduction[];
 }
 
 export const StatementModal: React.FC<StatementModalProps> = ({
@@ -31,16 +34,18 @@ export const StatementModal: React.FC<StatementModalProps> = ({
   charges,
   properties,
   advanceCredit = 0,
+  creditDeductions = [],
 }) => {
   const [copied, setCopied] = useState(false);
 
   const summary = useMemo(() => {
-    const currency = charges[0]?.currency || properties[0]?.currency || 'PHP';
+    const currency = charges[0]?.currency || creditDeductions[0]?.currency || properties[0]?.currency || 'PHP';
     const total = roundMoney(charges.reduce((s, c) => s + c.amount, 0));
     const paid = roundMoney(charges.reduce((s, c) => s + getChargeAmountPaid(c), 0));
     const balance = roundMoney(charges.reduce((s, c) => s + getChargeBalance(c), 0));
-    return { currency, total, paid, balance };
-  }, [charges, properties]);
+    const totalCreditDeducted = roundMoney(creditDeductions.reduce((s, d) => s + d.amount, 0));
+    return { currency, total, paid, balance, totalCreditDeducted };
+  }, [charges, creditDeductions, properties]);
 
   const paymentInstructions = useMemo(() => {
     const propIds = new Set(charges.map((c) => c.propertyId));
@@ -58,23 +63,37 @@ export const StatementModal: React.FC<StatementModalProps> = ({
       const status = formatStatusLabel(getEffectiveChargeStatus(c));
       const paid = getChargeAmountPaid(c);
       const balance = getChargeBalance(c);
+      const cred = getChargeCreditApplied(c);
       const detail =
         paid > 0 && balance > 0
           ? ` | Paid ${formatCurrency(paid, c.currency)} | Balance ${formatCurrency(balance, c.currency)}`
           : '';
+      const creditNote = cred > 0 ? ` | Credit Applied -${formatCurrency(cred, c.currency)}` : '';
       lines.push(
-        `• ${c.unitLabel} — ${c.title} (${formatCategoryLabel(c.category)}) | ${formatCurrency(c.amount, c.currency)}${detail} | Due ${formatShortDate(c.dueDate)} | ${status}`,
+        `• ${c.unitLabel} — ${c.title} (${formatCategoryLabel(c.category)}) | ${formatCurrency(c.amount, c.currency)}${detail}${creditNote} | Due ${formatShortDate(c.dueDate)} | ${status}`,
       );
       if (c.notes) {
         lines.push(`  Remarks: ${c.notes}`);
       }
     }
+    if (creditDeductions.length > 0) {
+      lines.push(`--------------------------------`);
+      lines.push(`CREDIT DEDUCTIONS`);
+      for (const d of creditDeductions) {
+        lines.push(
+          `• ${formatShortDate(d.appliedDate)} | ${d.unitLabel} — ${d.chargeTitle} (${formatCreditSourceLabel(d.source)}) | -${formatCurrency(d.amount, d.currency)}`,
+        );
+      }
+    }
     lines.push(`--------------------------------`);
-    lines.push(`Total Billed:   ${formatCurrency(summary.total, summary.currency)}`);
-    lines.push(`Total Paid:     ${formatCurrency(summary.paid, summary.currency)}`);
-    lines.push(`Balance Due:    ${formatCurrency(summary.balance, summary.currency)}`);
+    lines.push(`Total Billed:         ${formatCurrency(summary.total, summary.currency)}`);
+    lines.push(`Total Paid:           ${formatCurrency(summary.paid, summary.currency)}`);
+    if (summary.totalCreditDeducted > 0) {
+      lines.push(`Total Credit Deducted: -${formatCurrency(summary.totalCreditDeducted, summary.currency)}`);
+    }
+    lines.push(`Balance Due:          ${formatCurrency(summary.balance, summary.currency)}`);
     if (advanceCredit > 0) {
-      lines.push(`Advance Credit: ${formatCurrency(advanceCredit, summary.currency)}`);
+      lines.push(`Remaining Credit:     ${formatCurrency(advanceCredit, summary.currency)}`);
     }
     if (paymentInstructions) {
       lines.push('');
@@ -82,7 +101,7 @@ export const StatementModal: React.FC<StatementModalProps> = ({
       lines.push(paymentInstructions);
     }
     return lines.join('\n');
-  }, [title, charges, summary, paymentInstructions, advanceCredit]);
+  }, [title, charges, creditDeductions, summary, paymentInstructions, advanceCredit]);
 
   const handleCopy = async () => {
     try {
@@ -124,12 +143,24 @@ export const StatementModal: React.FC<StatementModalProps> = ({
           </div>
         </div>
 
-        {advanceCredit > 0 && (
-          <div className="rounded-xl bg-[#F0FDF4] border border-emerald-200/80 px-3.5 py-2.5 flex items-center justify-between text-xs">
-            <span className="font-medium text-[#14532D]">Advance credit balance</span>
-            <span className="font-mono font-semibold text-[#14532D] tabular-nums">
-              {formatCurrency(advanceCredit, summary.currency)}
-            </span>
+        {(advanceCredit > 0 || summary.totalCreditDeducted > 0) && (
+          <div className="rounded-xl bg-[#F0FDF4] border border-emerald-200/80 px-3.5 py-2.5 space-y-1 text-xs">
+            {summary.totalCreditDeducted > 0 && (
+              <div className="flex items-center justify-between">
+                <span className="font-medium text-[#14532D]">Total credit deducted</span>
+                <span className="font-mono font-semibold text-[#14532D] tabular-nums">
+                  -{formatCurrency(summary.totalCreditDeducted, summary.currency)}
+                </span>
+              </div>
+            )}
+            {advanceCredit > 0 && (
+              <div className="flex items-center justify-between">
+                <span className="font-medium text-[#14532D]">Remaining advance credit</span>
+                <span className="font-mono font-semibold text-[#14532D] tabular-nums">
+                  {formatCurrency(advanceCredit, summary.currency)}
+                </span>
+              </div>
+            )}
           </div>
         )}
 
@@ -141,6 +172,7 @@ export const StatementModal: React.FC<StatementModalProps> = ({
               const status = getEffectiveChargeStatus(c);
               const paid = getChargeAmountPaid(c);
               const balance = getChargeBalance(c);
+              const cred = getChargeCreditApplied(c);
               return (
                 <div key={c.id} className="px-3.5 py-2.5 flex items-start justify-between gap-3 text-xs">
                   <div className="min-w-0">
@@ -158,6 +190,11 @@ export const StatementModal: React.FC<StatementModalProps> = ({
                         Paid {formatCurrency(paid, c.currency)} · Balance {formatCurrency(balance, c.currency)}
                       </p>
                     )}
+                    {cred > 0 && (
+                      <p className="text-[#166534] mt-0.5 font-mono tabular-nums">
+                        Credit applied: -{formatCurrency(cred, c.currency)}
+                      </p>
+                    )}
                     {c.notes && <p className="text-slate-500 mt-0.5 italic">{c.notes}</p>}
                   </div>
                   <span className="font-mono font-semibold text-slate-900 tabular-nums shrink-0">
@@ -168,6 +205,31 @@ export const StatementModal: React.FC<StatementModalProps> = ({
             })
           )}
         </div>
+
+        {creditDeductions.length > 0 && (
+          <div className="space-y-1.5">
+            <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+              Credit Deductions ({creditDeductions.length})
+            </h3>
+            <div className="rounded-xl border border-emerald-200/80 bg-[#F0FDF4]/50 divide-y divide-emerald-100 max-h-44 overflow-y-auto">
+              {creditDeductions.map((d) => (
+                <div key={d.id} className="px-3.5 py-2 flex items-start justify-between gap-3 text-xs">
+                  <div className="min-w-0">
+                    <p className="font-medium text-slate-900 truncate">
+                      {d.unitLabel} · {d.chargeTitle}
+                    </p>
+                    <p className="text-slate-500 mt-0.5">
+                      {formatShortDate(d.appliedDate)} · {formatCreditSourceLabel(d.source)}
+                    </p>
+                  </div>
+                  <span className="font-mono font-semibold text-[#166534] tabular-nums shrink-0">
+                    -{formatCurrency(d.amount, d.currency)}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
 
         {paymentInstructions && (
           <div className="rounded-xl bg-slate-50 border border-slate-200/80 p-3 text-xs text-slate-600 whitespace-pre-line">

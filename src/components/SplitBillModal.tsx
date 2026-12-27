@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { doc, serverTimestamp, writeBatch } from 'firebase/firestore';
+import { doc, runTransaction, serverTimestamp } from 'firebase/firestore';
 import { Plus, Split, Trash2, Users } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import {
@@ -11,13 +11,17 @@ import {
 } from '../types';
 import {
   CHARGE_CATEGORIES,
+  buildCreditDeductionIdForNewCharge,
   clampStr,
   formatCurrency,
   formatShortDate,
   generateSafeId,
   getChargeAmountPaid,
   getDaysUntilDue,
+  isOpenChargeStatus,
+  todayISO,
 } from '../utils/format';
+import { computeCreditApplication } from '../utils/credit';
 import { BottomSheet } from './BottomSheet';
 
 interface SplitBillModalProps {
@@ -26,7 +30,7 @@ interface SplitBillModalProps {
   currentUser: UserProfile;
   charge: Charge | null;
   leases: Lease[];
-  onSplitComplete: (createdCount: number, originalTitle: string) => void;
+  onSplitComplete: (createdCount: number, originalTitle: string, totalCreditApplied?: number) => void;
 }
 
 interface SplitItemDraft {
@@ -188,8 +192,7 @@ export const SplitBillModal: React.FC<SplitBillModalProps> = ({
 
     setSaving(true);
     try {
-      const batch = writeBatch(db);
-      let createdCount = 0;
+      const appliedDate = todayISO();
 
       if (mode === 'items') {
         const validItems = items.filter((it) => Number(it.amount) > 0 && it.title.trim());
@@ -206,65 +209,126 @@ export const SplitBillModal: React.FC<SplitBillModalProps> = ({
           return;
         }
 
-        // Delete original bill and create itemized bills atomically
-        batch.delete(doc(db, 'charges', charge.id));
+        const outcome = await runTransaction(db, async (tx) => {
+          const origRef = doc(db, 'charges', charge.id);
+          const leaseRef = doc(db, 'leases', charge.leaseId);
+          const [origSnap, leaseSnap] = await Promise.all([tx.get(origRef), tx.get(leaseRef)]);
 
-        for (const it of validItems) {
-          const id = generateSafeId('chg');
-          const due = it.dueDate || charge.dueDate;
-          const days = getDaysUntilDue(due);
-          const status: 'unpaid' | 'overdue' = days !== null && days < 0 ? 'overdue' : 'unpaid';
-          const amt = roundMoney(Number(it.amount));
-          const cleanTitle = clampStr(it.title, SCHEMA_LIMITS.titleMax);
+          if (!origSnap.exists()) {
+            throw new Error('The original bill no longer exists.');
+          }
+          const liveOrig = origSnap.data() as Charge;
+          if (!isOpenChargeStatus(liveOrig.status) || getChargeAmountPaid(liveOrig) > 0) {
+            throw new Error('This bill can no longer be split because a payment was already recorded or it is under review.');
+          }
 
-          batch.set(doc(db, 'charges', id), {
-            id,
-            propertyId: charge.propertyId,
-            propertyName: charge.propertyName,
-            leaseId: charge.leaseId,
-            unitLabel: charge.unitLabel,
-            tenantUid: charge.tenantUid,
-            tenantName: charge.tenantName,
-            tenantEmail: charge.tenantEmail,
-            title: cleanTitle,
-            category: it.category,
-            amount: amt,
-            amountPaid: 0,
-            balance: amt,
-            currency: charge.currency,
-            dueDate: due,
-            notes: clampStr(it.notes || `Split from ${charge.title}`, SCHEMA_LIMITS.notesMax),
-            status,
-            latestPaymentId: '',
-            createdByUid: currentUser.uid,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-          createdCount += 1;
-        }
+          const initialCredit = leaseSnap.exists()
+            ? Math.max(0, roundMoney(Number((leaseSnap.data() as Lease).creditBalance || 0)))
+            : 0;
+          let runningCredit = initialCredit;
+          let totalCreditApplied = 0;
 
-        if (notifyTenants && charge.tenantUid) {
-          const notifId = generateSafeId('ntf');
-          const breakdown = validItems
-            .map((it) => `${it.title.trim()}: ${formatCurrency(roundMoney(Number(it.amount)), charge.currency)}`)
-            .join(', ');
-          batch.set(doc(db, 'notifications', notifId), {
-            id: notifId,
-            recipientUid: charge.tenantUid,
-            senderUid: currentUser.uid,
-            senderName: currentUser.fullName,
-            type: 'billing_notice',
-            title: `Bill itemized: ${charge.title}`,
-            body: clampStr(
-              `Your bill for ${charge.unitLabel} was split into ${validItems.length} items — ${breakdown}.`,
-              SCHEMA_LIMITS.notifBodyMax,
-            ),
-            relatedId: '',
-            read: false,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-        }
+          tx.delete(origRef);
+
+          const breakdownParts: string[] = [];
+          for (const it of validItems) {
+            const id = generateSafeId('chg');
+            const due = it.dueDate || charge.dueDate;
+            const days = getDaysUntilDue(due);
+            const baseStatus: 'unpaid' | 'overdue' = days !== null && days < 0 ? 'overdue' : 'unpaid';
+            const amt = roundMoney(Number(it.amount));
+            const cleanTitle = clampStr(it.title, SCHEMA_LIMITS.titleMax);
+
+            const calc = computeCreditApplication(runningCredit, amt, 0, baseStatus);
+            if (calc.applied > 0) {
+              runningCredit = calc.nextCredit;
+              totalCreditApplied = roundMoney(totalCreditApplied + calc.applied);
+            }
+
+            tx.set(doc(db, 'charges', id), {
+              id,
+              propertyId: charge.propertyId,
+              propertyName: charge.propertyName,
+              leaseId: charge.leaseId,
+              unitLabel: charge.unitLabel,
+              tenantUid: charge.tenantUid,
+              tenantName: charge.tenantName,
+              tenantEmail: charge.tenantEmail,
+              title: cleanTitle,
+              category: it.category,
+              amount: amt,
+              amountPaid: calc.nextAmountPaid,
+              balance: calc.nextBalance,
+              creditApplied: calc.applied,
+              currency: charge.currency,
+              dueDate: due,
+              notes: clampStr(it.notes || `Split from ${charge.title}`, SCHEMA_LIMITS.notesMax),
+              status: calc.nextStatus,
+              latestPaymentId: '',
+              createdByUid: currentUser.uid,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+
+            if (calc.applied > 0) {
+              const dedId = buildCreditDeductionIdForNewCharge(id);
+              tx.set(doc(db, 'creditDeductions', dedId), {
+                id: dedId,
+                propertyId: charge.propertyId,
+                leaseId: charge.leaseId,
+                chargeId: id,
+                chargeTitle: cleanTitle,
+                unitLabel: charge.unitLabel,
+                tenantUid: charge.tenantUid || '',
+                tenantName: charge.tenantName,
+                tenantEmail: charge.tenantEmail,
+                amount: calc.applied,
+                currency: charge.currency,
+                source: 'auto_split_bill',
+                appliedDate,
+                appliedByUid: currentUser.uid,
+                appliedByName: currentUser.fullName,
+                createdAt: serverTimestamp(),
+              });
+            }
+
+            breakdownParts.push(
+              `${it.title.trim()}: ${formatCurrency(amt, charge.currency)}${calc.applied > 0 ? ` (-${formatCurrency(calc.applied, charge.currency)} credit)` : ''}`,
+            );
+          }
+
+          if (leaseSnap.exists() && runningCredit < initialCredit) {
+            tx.update(leaseRef, {
+              creditBalance: runningCredit,
+              updatedAt: serverTimestamp(),
+            });
+          }
+
+          if (notifyTenants && charge.tenantUid) {
+            const notifId = generateSafeId('ntf');
+            tx.set(doc(db, 'notifications', notifId), {
+              id: notifId,
+              recipientUid: charge.tenantUid,
+              senderUid: currentUser.uid,
+              senderName: currentUser.fullName,
+              type: 'billing_notice',
+              title: `Bill itemized: ${charge.title}`,
+              body: clampStr(
+                `Your bill for ${charge.unitLabel} was split into ${validItems.length} items — ${breakdownParts.join(', ')}.`,
+                SCHEMA_LIMITS.notifBodyMax,
+              ),
+              relatedId: '',
+              read: false,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+
+          return { createdCount: validItems.length, totalCreditApplied };
+        });
+
+        onSplitComplete(outcome.createdCount, charge.title, outcome.totalCreditApplied);
+        onClose();
       } else {
         if (selectedLeaseIds.length < 2) {
           setError('Select at least 2 units or tenants to split this bill across.');
@@ -272,73 +336,158 @@ export const SplitBillModal: React.FC<SplitBillModalProps> = ({
           return;
         }
 
-        batch.delete(doc(db, 'charges', charge.id));
         const totalShares = selectedLeaseIds.length;
+        const shareEntries = equalShares
+          .map((share, idx) => ({
+            share,
+            idx,
+            targetLease: leases.find((l) => l.id === share.leaseId) || null,
+          }))
+          .filter((entry): entry is { share: (typeof equalShares)[number]; idx: number; targetLease: Lease } => entry.targetLease !== null);
 
-        for (let i = 0; i < equalShares.length; i += 1) {
-          const share = equalShares[i];
-          const targetLease = leases.find((l) => l.id === share.leaseId);
-          if (!targetLease) continue;
-          const id = generateSafeId('chg');
-          const days = getDaysUntilDue(charge.dueDate);
-          const status: 'unpaid' | 'overdue' = days !== null && days < 0 ? 'overdue' : 'unpaid';
-          const shareTitle = clampStr(
-            `${charge.title} (Split ${i + 1}/${totalShares})`,
-            SCHEMA_LIMITS.titleMax,
-          );
-          batch.set(doc(db, 'charges', id), {
-            id,
-            propertyId: targetLease.propertyId,
-            propertyName: targetLease.propertyName,
-            leaseId: targetLease.id,
-            unitLabel: targetLease.unitLabel,
-            tenantUid: targetLease.tenantUid,
-            tenantName: targetLease.tenantName,
-            tenantEmail: targetLease.tenantEmail,
-            title: shareTitle,
-            category: charge.category,
-            amount: share.amount,
-            amountPaid: 0,
-            balance: share.amount,
-            currency: targetLease.currency || charge.currency,
-            dueDate: charge.dueDate,
-            notes: clampStr(
-              `Equal split (${totalShares} ways) of ${formatCurrency(charge.amount, charge.currency)}${charge.notes ? ` · ${charge.notes}` : ''}`,
-              SCHEMA_LIMITS.notesMax,
-            ),
-            status,
-            latestPaymentId: '',
-            createdByUid: currentUser.uid,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-          createdCount += 1;
+        const outcome = await runTransaction(db, async (tx) => {
+          const origRef = doc(db, 'charges', charge.id);
+          const uniqueLeaseIds = Array.from(new Set(shareEntries.map((e) => e.targetLease.id)));
+          const leaseRefs = uniqueLeaseIds.map((lid) => doc(db, 'leases', lid));
 
-          if (notifyTenants && targetLease.tenantUid) {
-            const notifId = generateSafeId('ntf');
-            batch.set(doc(db, 'notifications', notifId), {
-              id: notifId,
-              recipientUid: targetLease.tenantUid,
-              senderUid: currentUser.uid,
-              senderName: currentUser.fullName,
-              type: 'billing_notice',
-              title: `Shared bill: ${charge.title}`,
-              body: clampStr(
-                `Your share for ${targetLease.unitLabel} is ${formatCurrency(share.amount, targetLease.currency || charge.currency)} (split ${totalShares} ways), due ${formatShortDate(charge.dueDate)}.`,
-                SCHEMA_LIMITS.notifBodyMax,
+          const [origSnap, leaseSnaps] = await Promise.all([
+            tx.get(origRef),
+            Promise.all(leaseRefs.map((ref) => tx.get(ref))),
+          ]);
+
+          if (!origSnap.exists()) {
+            throw new Error('The original bill no longer exists.');
+          }
+          const liveOrig = origSnap.data() as Charge;
+          if (!isOpenChargeStatus(liveOrig.status) || getChargeAmountPaid(liveOrig) > 0) {
+            throw new Error('This bill can no longer be split because a payment was already recorded or it is under review.');
+          }
+
+          const remainingCredit = new Map<string, number>();
+          const initialCredit = new Map<string, number>();
+          for (let i = 0; i < uniqueLeaseIds.length; i += 1) {
+            const liveCredit = leaseSnaps[i].exists()
+              ? Math.max(0, roundMoney(Number((leaseSnaps[i].data() as Lease).creditBalance || 0)))
+              : 0;
+            remainingCredit.set(uniqueLeaseIds[i], liveCredit);
+            initialCredit.set(uniqueLeaseIds[i], liveCredit);
+          }
+
+          tx.delete(origRef);
+          let createdCount = 0;
+          let totalCreditApplied = 0;
+
+          for (const { share, idx, targetLease } of shareEntries) {
+            const id = generateSafeId('chg');
+            const days = getDaysUntilDue(charge.dueDate);
+            const baseStatus: 'unpaid' | 'overdue' = days !== null && days < 0 ? 'overdue' : 'unpaid';
+            const curr = targetLease.currency || charge.currency;
+            const shareTitle = clampStr(
+              `${charge.title} (Split ${idx + 1}/${totalShares})`,
+              SCHEMA_LIMITS.titleMax,
+            );
+            const avail = remainingCredit.get(targetLease.id) || 0;
+            const calc = computeCreditApplication(avail, share.amount, 0, baseStatus);
+            if (calc.applied > 0) {
+              remainingCredit.set(targetLease.id, calc.nextCredit);
+              totalCreditApplied = roundMoney(totalCreditApplied + calc.applied);
+            }
+
+            tx.set(doc(db, 'charges', id), {
+              id,
+              propertyId: targetLease.propertyId,
+              propertyName: targetLease.propertyName,
+              leaseId: targetLease.id,
+              unitLabel: targetLease.unitLabel,
+              tenantUid: targetLease.tenantUid,
+              tenantName: targetLease.tenantName,
+              tenantEmail: targetLease.tenantEmail,
+              title: shareTitle,
+              category: charge.category,
+              amount: share.amount,
+              amountPaid: calc.nextAmountPaid,
+              balance: calc.nextBalance,
+              creditApplied: calc.applied,
+              currency: curr,
+              dueDate: charge.dueDate,
+              notes: clampStr(
+                `Equal split (${totalShares} ways) of ${formatCurrency(charge.amount, charge.currency)}${charge.notes ? ` · ${charge.notes}` : ''}`,
+                SCHEMA_LIMITS.notesMax,
               ),
-              relatedId: id,
-              read: false,
+              status: calc.nextStatus,
+              latestPaymentId: '',
+              createdByUid: currentUser.uid,
               createdAt: serverTimestamp(),
               updatedAt: serverTimestamp(),
             });
-          }
-        }
-      }
 
-      await batch.commit();
-      onSplitComplete(createdCount, charge.title);
-      onClose();
+            if (calc.applied > 0) {
+              const dedId = buildCreditDeductionIdForNewCharge(id);
+              tx.set(doc(db, 'creditDeductions', dedId), {
+                id: dedId,
+                propertyId: targetLease.propertyId,
+                leaseId: targetLease.id,
+                chargeId: id,
+                chargeTitle: shareTitle,
+                unitLabel: targetLease.unitLabel,
+                tenantUid: targetLease.tenantUid || '',
+                tenantName: targetLease.tenantName,
+                tenantEmail: targetLease.tenantEmail,
+                amount: calc.applied,
+                currency: curr,
+                source: 'auto_split_bill',
+                appliedDate,
+                appliedByUid: currentUser.uid,
+                appliedByName: currentUser.fullName,
+                createdAt: serverTimestamp(),
+              });
+            }
+
+            createdCount += 1;
+
+            if (notifyTenants && targetLease.tenantUid) {
+              const notifId = generateSafeId('ntf');
+              const creditNote =
+                calc.applied > 0
+                  ? ` Advance credit applied: -${formatCurrency(calc.applied, curr)}. Balance due: ${formatCurrency(calc.nextBalance, curr)}.`
+                  : '';
+              tx.set(doc(db, 'notifications', notifId), {
+                id: notifId,
+                recipientUid: targetLease.tenantUid,
+                senderUid: currentUser.uid,
+                senderName: currentUser.fullName,
+                type: 'billing_notice',
+                title: `Shared bill: ${charge.title}`,
+                body: clampStr(
+                  `Your share for ${targetLease.unitLabel} is ${formatCurrency(share.amount, curr)} (split ${totalShares} ways), due ${formatShortDate(charge.dueDate)}.${creditNote}`,
+                  SCHEMA_LIMITS.notifBodyMax,
+                ),
+                relatedId: id,
+                read: false,
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              });
+            }
+          }
+
+          for (let i = 0; i < uniqueLeaseIds.length; i += 1) {
+            const lid = uniqueLeaseIds[i];
+            const nextCred = remainingCredit.get(lid) || 0;
+            const prevCred = initialCredit.get(lid) || 0;
+            if (leaseSnaps[i].exists() && nextCred < prevCred) {
+              tx.update(leaseRefs[i], {
+                creditBalance: nextCred,
+                updatedAt: serverTimestamp(),
+              });
+            }
+          }
+
+          return { createdCount, totalCreditApplied };
+        });
+
+        onSplitComplete(outcome.createdCount, charge.title, outcome.totalCreditApplied);
+        onClose();
+      }
     } catch (err) {
       if (err instanceof Error && err.message.includes('Missing or insufficient permissions')) {
         handleFirestoreError(err, OperationType.UPDATE, `charges/${charge.id}`);

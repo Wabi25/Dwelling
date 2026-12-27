@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { format } from 'date-fns';
-import { doc, runTransaction, serverTimestamp, writeBatch } from 'firebase/firestore';
+import { doc, runTransaction, serverTimestamp } from 'firebase/firestore';
 import { Calculator, Zap } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import {
@@ -13,6 +13,7 @@ import {
 } from '../types';
 import {
   CHARGE_CATEGORIES,
+  buildCreditDeductionIdForNewCharge,
   buildUtilityChargeId,
   clampStr,
   formatCurrency,
@@ -20,7 +21,9 @@ import {
   getDaysUntilDue,
   getNextDueDateForDay,
   roundMoney,
+  todayISO,
 } from '../utils/format';
+import { computeCreditApplication } from '../utils/credit';
 import { BottomSheet } from './BottomSheet';
 
 export type ChargeModalScope = 'single' | 'batch_rent' | 'batch_utility';
@@ -35,7 +38,7 @@ interface ChargeModalProps {
   defaultLeaseId?: string;
   defaultScope?: ChargeModalScope;
   defaultPropertyId?: string;
-  onCreated: (charges: Charge[], skippedDuplicates?: number) => void;
+  onCreated: (charges: Charge[], skippedDuplicates?: number, totalCreditApplied?: number) => void;
 }
 
 interface MeterDraft {
@@ -342,66 +345,144 @@ export const ChargeModal: React.FC<ChargeModalProps> = ({
     try {
       const created: Charge[] = [];
       let skippedDuplicates = 0;
+      let totalCreditApplied = 0;
 
       if (scope === 'batch_rent') {
-        const batch = writeBatch(db);
-        for (const lease of rentCandidates) {
-          const id = generateSafeId('chg');
-          const leaseDueDate = getNextDueDateForDay(lease.dueDayOfMonth, monthOffset);
-          const days = getDaysUntilDue(leaseDueDate);
-          const status: 'unpaid' | 'overdue' = days !== null && days < 0 ? 'overdue' : 'unpaid';
-          const amt = roundMoney(lease.monthlyRent);
-          const chargeData: Charge = {
-            id,
-            propertyId: lease.propertyId,
-            propertyName: lease.propertyName,
-            leaseId: lease.id,
-            unitLabel: lease.unitLabel,
-            tenantUid: lease.tenantUid,
-            tenantName: lease.tenantName,
-            tenantEmail: lease.tenantEmail,
-            title: clampStr(`${targetMonthLabel} Rent`, SCHEMA_LIMITS.titleMax),
-            category: 'rent',
-            amount: amt,
-            amountPaid: 0,
-            balance: amt,
-            currency: lease.currency,
-            dueDate: leaseDueDate,
-            notes: clampStr(notes, SCHEMA_LIMITS.notesMax),
-            status,
-            latestPaymentId: '',
-            createdByUid: currentUser.uid,
-          };
-          batch.set(doc(db, 'charges', id), {
-            ...chargeData,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-          created.push(chargeData);
-
-          if (notifyTenants && lease.tenantUid) {
-            const notifId = generateSafeId('ntf');
-            batch.set(doc(db, 'notifications', notifId), {
-              id: notifId,
-              recipientUid: lease.tenantUid,
-              senderUid: currentUser.uid,
-              senderName: currentUser.fullName,
-              type: 'charge_added',
-              title: `New bill: ${chargeData.title}`,
-              body: `${formatCurrency(chargeData.amount, chargeData.currency)} for ${lease.unitLabel} is due on ${leaseDueDate}.`,
-              relatedId: id,
-              read: false,
-              createdAt: serverTimestamp(),
-              updatedAt: serverTimestamp(),
-            });
-          }
-        }
-        if (created.length === 0) {
+        if (rentCandidates.length === 0) {
           setError('No bills to create with the current filters and settings.');
           setSaving(false);
           return;
         }
-        await batch.commit();
+        const appliedDate = todayISO();
+        const CHUNK_SIZE = 100;
+        for (let start = 0; start < rentCandidates.length; start += CHUNK_SIZE) {
+          const chunk = rentCandidates.slice(start, start + CHUNK_SIZE);
+          const chunkResult = await runTransaction(db, async (tx) => {
+            const uniqueLeaseIds = Array.from(new Set(chunk.map((l) => l.id)));
+            const leaseRefs = uniqueLeaseIds.map((lid) => doc(db, 'leases', lid));
+            const leaseSnaps = await Promise.all(leaseRefs.map((ref) => tx.get(ref)));
+
+            const remainingCredit = new Map<string, number>();
+            const initialCredit = new Map<string, number>();
+            for (let i = 0; i < uniqueLeaseIds.length; i += 1) {
+              const liveCredit = leaseSnaps[i].exists()
+                ? Math.max(0, roundMoney(Number((leaseSnaps[i].data() as Lease).creditBalance || 0)))
+                : 0;
+              remainingCredit.set(uniqueLeaseIds[i], liveCredit);
+              initialCredit.set(uniqueLeaseIds[i], liveCredit);
+            }
+
+            const chunkCreated: Charge[] = [];
+            let chunkCreditApplied = 0;
+
+            for (const lease of chunk) {
+              const id = generateSafeId('chg');
+              const leaseDueDate = getNextDueDateForDay(lease.dueDayOfMonth, monthOffset);
+              const days = getDaysUntilDue(leaseDueDate);
+              const baseStatus: 'unpaid' | 'overdue' = days !== null && days < 0 ? 'overdue' : 'unpaid';
+              const amt = roundMoney(lease.monthlyRent);
+              const avail = remainingCredit.get(lease.id) || 0;
+              const calc = computeCreditApplication(avail, amt, 0, baseStatus);
+              if (calc.applied > 0) {
+                remainingCredit.set(lease.id, calc.nextCredit);
+                chunkCreditApplied = roundMoney(chunkCreditApplied + calc.applied);
+              }
+
+              const chargeData: Charge = {
+                id,
+                propertyId: lease.propertyId,
+                propertyName: lease.propertyName,
+                leaseId: lease.id,
+                unitLabel: lease.unitLabel,
+                tenantUid: lease.tenantUid,
+                tenantName: lease.tenantName,
+                tenantEmail: lease.tenantEmail,
+                title: clampStr(`${targetMonthLabel} Rent`, SCHEMA_LIMITS.titleMax),
+                category: 'rent',
+                amount: amt,
+                amountPaid: calc.nextAmountPaid,
+                balance: calc.nextBalance,
+                creditApplied: calc.applied,
+                currency: lease.currency,
+                dueDate: leaseDueDate,
+                notes: clampStr(notes, SCHEMA_LIMITS.notesMax),
+                status: calc.nextStatus,
+                latestPaymentId: '',
+                createdByUid: currentUser.uid,
+              };
+              tx.set(doc(db, 'charges', id), {
+                ...chargeData,
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              });
+
+              if (calc.applied > 0) {
+                const dedId = buildCreditDeductionIdForNewCharge(id);
+                tx.set(doc(db, 'creditDeductions', dedId), {
+                  id: dedId,
+                  propertyId: lease.propertyId,
+                  leaseId: lease.id,
+                  chargeId: id,
+                  chargeTitle: chargeData.title,
+                  unitLabel: lease.unitLabel,
+                  tenantUid: lease.tenantUid || '',
+                  tenantName: lease.tenantName,
+                  tenantEmail: lease.tenantEmail,
+                  amount: calc.applied,
+                  currency: lease.currency,
+                  source: 'auto_new_bill',
+                  appliedDate,
+                  appliedByUid: currentUser.uid,
+                  appliedByName: currentUser.fullName,
+                  createdAt: serverTimestamp(),
+                });
+              }
+
+              chunkCreated.push(chargeData);
+
+              if (notifyTenants && lease.tenantUid) {
+                const notifId = generateSafeId('ntf');
+                const creditNote =
+                  calc.applied > 0
+                    ? ` Advance credit applied: -${formatCurrency(calc.applied, chargeData.currency)}. Balance due: ${formatCurrency(calc.nextBalance, chargeData.currency)}.`
+                    : '';
+                tx.set(doc(db, 'notifications', notifId), {
+                  id: notifId,
+                  recipientUid: lease.tenantUid,
+                  senderUid: currentUser.uid,
+                  senderName: currentUser.fullName,
+                  type: 'charge_added',
+                  title: `New bill: ${chargeData.title}`,
+                  body: clampStr(
+                    `${formatCurrency(chargeData.amount, chargeData.currency)} for ${lease.unitLabel} is due on ${leaseDueDate}.${creditNote}`,
+                    SCHEMA_LIMITS.notifBodyMax,
+                  ),
+                  relatedId: id,
+                  read: false,
+                  createdAt: serverTimestamp(),
+                  updatedAt: serverTimestamp(),
+                });
+              }
+            }
+
+            for (let i = 0; i < uniqueLeaseIds.length; i += 1) {
+              const lid = uniqueLeaseIds[i];
+              const nextCred = remainingCredit.get(lid) || 0;
+              const prevCred = initialCredit.get(lid) || 0;
+              if (leaseSnaps[i].exists() && nextCred < prevCred) {
+                tx.update(leaseRefs[i], {
+                  creditBalance: nextCred,
+                  updatedAt: serverTimestamp(),
+                });
+              }
+            }
+
+            return { chunkCreated, chunkCreditApplied };
+          });
+
+          created.push(...chunkResult.chunkCreated);
+          totalCreditApplied = roundMoney(totalCreditApplied + chunkResult.chunkCreditApplied);
+        }
       } else if (scope === 'batch_utility') {
         const cleanTitle = clampStr(utilityTitle, SCHEMA_LIMITS.titleMax);
         if (!cleanTitle || !utilityDueDate) {
@@ -416,11 +497,12 @@ export const ChargeModal: React.FC<ChargeModalProps> = ({
         }
 
         const days = getDaysUntilDue(utilityDueDate);
-        const status: 'unpaid' | 'overdue' = days !== null && days < 0 ? 'overdue' : 'unpaid';
+        const baseStatus: 'unpaid' | 'overdue' = days !== null && days < 0 ? 'overdue' : 'unpaid';
         const monthKey = utilityDueDate.slice(0, 7);
+        const appliedDate = todayISO();
         const useFixedUtilityId = utilityCategory === 'electricity' || utilityCategory === 'water';
 
-        const CHUNK_SIZE = 150;
+        const CHUNK_SIZE = 100;
         for (let start = 0; start < plannedUtilityRows.length; start += CHUNK_SIZE) {
           const chunk = plannedUtilityRows.slice(start, start + CHUNK_SIZE);
           const chunkResult = await runTransaction(db, async (tx) => {
@@ -431,13 +513,30 @@ export const ChargeModal: React.FC<ChargeModalProps> = ({
               return { row, id, ref: doc(db, 'charges', id) };
             });
 
-            // Read all candidate charge docs from Firestore before writing
-            const snaps = useFixedUtilityId
-              ? await Promise.all(entries.map((entry) => tx.get(entry.ref)))
-              : [];
+            const uniqueLeaseIds = Array.from(new Set(chunk.map((r) => r.lease.id)));
+            const leaseRefs = uniqueLeaseIds.map((lid) => doc(db, 'leases', lid));
+
+            // Read all candidate charge docs and target lease docs before writing
+            const [snaps, leaseSnaps] = await Promise.all([
+              useFixedUtilityId
+                ? Promise.all(entries.map((entry) => tx.get(entry.ref)))
+                : Promise.resolve([]),
+              Promise.all(leaseRefs.map((ref) => tx.get(ref))),
+            ]);
+
+            const remainingCredit = new Map<string, number>();
+            const initialCredit = new Map<string, number>();
+            for (let i = 0; i < uniqueLeaseIds.length; i += 1) {
+              const liveCredit = leaseSnaps[i].exists()
+                ? Math.max(0, roundMoney(Number((leaseSnaps[i].data() as Lease).creditBalance || 0)))
+                : 0;
+              remainingCredit.set(uniqueLeaseIds[i], liveCredit);
+              initialCredit.set(uniqueLeaseIds[i], liveCredit);
+            }
 
             const chunkCreated: Charge[] = [];
             let chunkSkipped = 0;
+            let chunkCreditApplied = 0;
 
             for (let i = 0; i < entries.length; i += 1) {
               if (useFixedUtilityId && snaps[i].exists()) {
@@ -447,6 +546,13 @@ export const ChargeModal: React.FC<ChargeModalProps> = ({
               const { row, id, ref } = entries[i];
               const { lease, amount: rowAmt, autoNote } = row;
               const amt = roundMoney(rowAmt);
+              const avail = remainingCredit.get(lease.id) || 0;
+              const calc = computeCreditApplication(avail, amt, 0, baseStatus);
+              if (calc.applied > 0) {
+                remainingCredit.set(lease.id, calc.nextCredit);
+                chunkCreditApplied = roundMoney(chunkCreditApplied + calc.applied);
+              }
+
               const combinedNote = clampStr(
                 notes.trim() ? `${autoNote} · ${notes.trim()}` : autoNote,
                 SCHEMA_LIMITS.notesMax,
@@ -463,12 +569,13 @@ export const ChargeModal: React.FC<ChargeModalProps> = ({
                 title: cleanTitle,
                 category: utilityCategory,
                 amount: amt,
-                amountPaid: 0,
-                balance: amt,
+                amountPaid: calc.nextAmountPaid,
+                balance: calc.nextBalance,
+                creditApplied: calc.applied,
                 currency: lease.currency,
                 dueDate: utilityDueDate,
                 notes: combinedNote,
-                status,
+                status: calc.nextStatus,
                 latestPaymentId: '',
                 createdByUid: currentUser.uid,
               };
@@ -477,10 +584,37 @@ export const ChargeModal: React.FC<ChargeModalProps> = ({
                 createdAt: serverTimestamp(),
                 updatedAt: serverTimestamp(),
               });
+
+              if (calc.applied > 0) {
+                const dedId = buildCreditDeductionIdForNewCharge(id);
+                tx.set(doc(db, 'creditDeductions', dedId), {
+                  id: dedId,
+                  propertyId: lease.propertyId,
+                  leaseId: lease.id,
+                  chargeId: id,
+                  chargeTitle: cleanTitle,
+                  unitLabel: lease.unitLabel,
+                  tenantUid: lease.tenantUid || '',
+                  tenantName: lease.tenantName,
+                  tenantEmail: lease.tenantEmail,
+                  amount: calc.applied,
+                  currency: lease.currency,
+                  source: 'auto_utility_bill',
+                  appliedDate,
+                  appliedByUid: currentUser.uid,
+                  appliedByName: currentUser.fullName,
+                  createdAt: serverTimestamp(),
+                });
+              }
+
               chunkCreated.push(chargeData);
 
               if (notifyTenants && lease.tenantUid) {
                 const notifId = generateSafeId('ntf');
+                const creditNote =
+                  calc.applied > 0
+                    ? ` Advance credit applied: -${formatCurrency(calc.applied, lease.currency)}. Balance due: ${formatCurrency(calc.nextBalance, lease.currency)}.`
+                    : '';
                 tx.set(doc(db, 'notifications', notifId), {
                   id: notifId,
                   recipientUid: lease.tenantUid,
@@ -489,7 +623,7 @@ export const ChargeModal: React.FC<ChargeModalProps> = ({
                   type: 'billing_notice',
                   title: `New bill: ${cleanTitle}`,
                   body: clampStr(
-                    `${formatCurrency(amt, lease.currency)} for ${lease.unitLabel} is due on ${utilityDueDate}. ${combinedNote}`,
+                    `${formatCurrency(amt, lease.currency)} for ${lease.unitLabel} is due on ${utilityDueDate}.${creditNote} ${combinedNote}`,
                     SCHEMA_LIMITS.notifBodyMax,
                   ),
                   relatedId: id,
@@ -500,11 +634,24 @@ export const ChargeModal: React.FC<ChargeModalProps> = ({
               }
             }
 
-            return { chunkCreated, chunkSkipped };
+            for (let i = 0; i < uniqueLeaseIds.length; i += 1) {
+              const lid = uniqueLeaseIds[i];
+              const nextCred = remainingCredit.get(lid) || 0;
+              const prevCred = initialCredit.get(lid) || 0;
+              if (leaseSnaps[i].exists() && nextCred < prevCred) {
+                tx.update(leaseRefs[i], {
+                  creditBalance: nextCred,
+                  updatedAt: serverTimestamp(),
+                });
+              }
+            }
+
+            return { chunkCreated, chunkSkipped, chunkCreditApplied };
           });
 
           created.push(...chunkResult.chunkCreated);
           skippedDuplicates += chunkResult.chunkSkipped;
+          totalCreditApplied = roundMoney(totalCreditApplied + chunkResult.chunkCreditApplied);
         }
 
         if (created.length === 0) {
@@ -538,93 +685,119 @@ export const ChargeModal: React.FC<ChargeModalProps> = ({
 
         const isMonthlyUtility = category === 'electricity' || category === 'water';
         const monthKey = dueDate.slice(0, 7);
+        const appliedDate = todayISO();
         const id = isMonthlyUtility
           ? buildUtilityChargeId(lease.id, category, monthKey)
           : generateSafeId('chg');
         const days = getDaysUntilDue(dueDate);
-        const status: 'unpaid' | 'overdue' = days !== null && days < 0 ? 'overdue' : 'unpaid';
-        const chargeData: Charge = {
-          id,
-          propertyId: lease.propertyId,
-          propertyName: lease.propertyName,
-          leaseId: lease.id,
-          unitLabel: lease.unitLabel,
-          tenantUid: lease.tenantUid,
-          tenantName: lease.tenantName,
-          tenantEmail: lease.tenantEmail,
-          title: cleanTitle,
-          category,
-          amount: amt,
-          amountPaid: 0,
-          balance: amt,
-          currency: lease.currency,
-          dueDate,
-          notes: clampStr(notes, SCHEMA_LIMITS.notesMax),
-          status,
-          latestPaymentId: '',
-          createdByUid: currentUser.uid,
-        };
+        const baseStatus: 'unpaid' | 'overdue' = days !== null && days < 0 ? 'overdue' : 'unpaid';
 
-        if (isMonthlyUtility) {
-          await runTransaction(db, async (tx) => {
-            const ref = doc(db, 'charges', id);
-            const snap = await tx.get(ref);
-            if (snap.exists()) {
-              throw new Error(
-                `A ${category} bill already exists for ${lease.unitLabel} in ${monthKey}. Edit or delete it before adding another.`,
-              );
-            }
-            tx.set(ref, {
-              ...chargeData,
-              createdAt: serverTimestamp(),
-              updatedAt: serverTimestamp(),
-            });
-            if (notifyTenants && lease.tenantUid) {
-              const notifId = generateSafeId('ntf');
-              tx.set(doc(db, 'notifications', notifId), {
-                id: notifId,
-                recipientUid: lease.tenantUid,
-                senderUid: currentUser.uid,
-                senderName: currentUser.fullName,
-                type: 'charge_added',
-                title: `New charge: ${chargeData.title}`,
-                body: `${formatCurrency(chargeData.amount, chargeData.currency)} for ${lease.unitLabel} is due on ${dueDate}.`,
-                relatedId: id,
-                read: false,
-                createdAt: serverTimestamp(),
-                updatedAt: serverTimestamp(),
-              });
-            }
-          });
-        } else {
-          const batch = writeBatch(db);
-          batch.set(doc(db, 'charges', id), {
+        const singleResult = await runTransaction(db, async (tx) => {
+          const chargeRef = doc(db, 'charges', id);
+          const leaseRef = doc(db, 'leases', lease.id);
+          const [chargeSnap, leaseSnap] = await Promise.all([
+            isMonthlyUtility ? tx.get(chargeRef) : Promise.resolve(null),
+            tx.get(leaseRef),
+          ]);
+
+          if (isMonthlyUtility && chargeSnap?.exists()) {
+            throw new Error(
+              `A ${category} bill already exists for ${lease.unitLabel} in ${monthKey}. Edit or delete it before adding another.`,
+            );
+          }
+
+          const liveCredit = leaseSnap.exists()
+            ? Math.max(0, roundMoney(Number((leaseSnap.data() as Lease).creditBalance || 0)))
+            : 0;
+          const calc = computeCreditApplication(liveCredit, amt, 0, baseStatus);
+
+          const chargeData: Charge = {
+            id,
+            propertyId: lease.propertyId,
+            propertyName: lease.propertyName,
+            leaseId: lease.id,
+            unitLabel: lease.unitLabel,
+            tenantUid: lease.tenantUid,
+            tenantName: lease.tenantName,
+            tenantEmail: lease.tenantEmail,
+            title: cleanTitle,
+            category,
+            amount: amt,
+            amountPaid: calc.nextAmountPaid,
+            balance: calc.nextBalance,
+            creditApplied: calc.applied,
+            currency: lease.currency,
+            dueDate,
+            notes: clampStr(notes, SCHEMA_LIMITS.notesMax),
+            status: calc.nextStatus,
+            latestPaymentId: '',
+            createdByUid: currentUser.uid,
+          };
+
+          tx.set(chargeRef, {
             ...chargeData,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
+
+          if (calc.applied > 0 && leaseSnap.exists()) {
+            tx.update(leaseRef, {
+              creditBalance: calc.nextCredit,
+              updatedAt: serverTimestamp(),
+            });
+            const dedId = buildCreditDeductionIdForNewCharge(id);
+            tx.set(doc(db, 'creditDeductions', dedId), {
+              id: dedId,
+              propertyId: lease.propertyId,
+              leaseId: lease.id,
+              chargeId: id,
+              chargeTitle: cleanTitle,
+              unitLabel: lease.unitLabel,
+              tenantUid: lease.tenantUid || '',
+              tenantName: lease.tenantName,
+              tenantEmail: lease.tenantEmail,
+              amount: calc.applied,
+              currency: lease.currency,
+              source: isMonthlyUtility ? 'auto_utility_bill' : 'auto_new_bill',
+              appliedDate,
+              appliedByUid: currentUser.uid,
+              appliedByName: currentUser.fullName,
+              createdAt: serverTimestamp(),
+            });
+          }
+
           if (notifyTenants && lease.tenantUid) {
             const notifId = generateSafeId('ntf');
-            batch.set(doc(db, 'notifications', notifId), {
+            const creditNote =
+              calc.applied > 0
+                ? ` Advance credit applied: -${formatCurrency(calc.applied, lease.currency)}. Balance due: ${formatCurrency(calc.nextBalance, lease.currency)}.`
+                : '';
+            tx.set(doc(db, 'notifications', notifId), {
               id: notifId,
               recipientUid: lease.tenantUid,
               senderUid: currentUser.uid,
               senderName: currentUser.fullName,
               type: 'charge_added',
               title: `New charge: ${chargeData.title}`,
-              body: `${formatCurrency(chargeData.amount, chargeData.currency)} for ${lease.unitLabel} is due on ${dueDate}.`,
+              body: clampStr(
+                `${formatCurrency(chargeData.amount, chargeData.currency)} for ${lease.unitLabel} is due on ${dueDate}.${creditNote}`,
+                SCHEMA_LIMITS.notifBodyMax,
+              ),
               relatedId: id,
               read: false,
               createdAt: serverTimestamp(),
               updatedAt: serverTimestamp(),
             });
           }
-          await batch.commit();
-        }
-        created.push(chargeData);
+
+          return { chargeData, applied: calc.applied };
+        });
+
+        created.push(singleResult.chargeData);
+        totalCreditApplied = roundMoney(totalCreditApplied + singleResult.applied);
       }
 
-      onCreated(created, skippedDuplicates);
+      onCreated(created, skippedDuplicates, totalCreditApplied);
       onClose();
     } catch (err) {
       if (err instanceof Error && err.message.includes('Missing or insufficient permissions')) {
@@ -1014,6 +1187,18 @@ export const ChargeModal: React.FC<ChargeModalProps> = ({
                   </option>
                 ))}
               </select>
+              {(() => {
+                const selected = activeLeases.find((l) => l.id === leaseId);
+                const availCredit = selected?.creditBalance || 0;
+                if (availCredit <= 0 || !selected) return null;
+                return (
+                  <p className="mt-1.5 text-xs text-[#166534]">
+                    Available advance credit:{' '}
+                    <strong className="font-mono">{formatCurrency(availCredit, selected.currency)}</strong>{' '}
+                    — will be applied automatically when saved.
+                  </p>
+                );
+              })()}
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

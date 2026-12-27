@@ -102,6 +102,7 @@
         "amount": { "type": "number" },
         "amountPaid": { "type": "number", "description": "Optional cumulative amount paid against this charge (default 0 for unpaid, amount for legacy paid)" },
         "balance": { "type": "number", "description": "Optional remaining balance due on this charge (0 when paid)" },
+        "creditApplied": { "type": "number", "description": "Optional advance credit deducted against this charge (default 0)" },
         "currency": { "type": "string", "minLength": 3, "maxLength": 3, "pattern": "^[A-Z]{3}$" },
         "dueDate": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
         "notes": { "type": "string", "maxLength": 400 },
@@ -229,6 +230,30 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["propertyId", "tenantUid", "leaseId", "createdAt", "updatedAt"]
+    },
+    "CreditDeduction": {
+      "title": "CreditDeduction",
+      "description": "Immutable ledger entry recording each advance credit deduction applied to a charge from a lease creditBalance.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "propertyId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "leaseId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "chargeId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "chargeTitle": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "unitLabel": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "tenantUid": { "type": "string", "maxLength": 128 },
+        "tenantName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "tenantEmail": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "amount": { "type": "number" },
+        "currency": { "type": "string", "minLength": 3, "maxLength": 3, "pattern": "^[A-Z]{3}$" },
+        "source": { "type": "string", "enum": ["auto_new_bill", "auto_split_bill", "auto_utility_bill", "manual_apply"] },
+        "appliedDate": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "appliedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "appliedByName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "propertyId", "leaseId", "chargeId", "chargeTitle", "unitLabel", "tenantUid", "tenantName", "tenantEmail", "amount", "currency", "source", "appliedDate", "appliedByUid", "appliedByName", "createdAt"]
     }
   },
   "firestore": {
@@ -275,6 +300,10 @@
     "/utilitySchedules/{scheduleId}": {
       "schema": { "$ref": "#/entities/UtilitySchedule" },
       "description": "Shared monthly auto-split electricity/water billing schedules managed by staff."
+    },
+    "/creditDeductions/{deductionId}": {
+      "schema": { "$ref": "#/entities/CreditDeduction" },
+      "description": "Immutable ledger of advance credit deductions applied to charges for display in statements."
     }
   }
 }

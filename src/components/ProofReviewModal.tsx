@@ -13,6 +13,7 @@ import {
   isStaffRole,
   roundMoney,
 } from '../utils/format';
+import { applyAvailableCreditToLeaseBills } from '../utils/credit';
 import { BottomSheet } from './BottomSheet';
 
 interface ProofReviewModalProps {
@@ -20,7 +21,7 @@ interface ProofReviewModalProps {
   onClose: () => void;
   currentUser: UserProfile;
   payment: Payment | null;
-  onUpdated: (payment: Payment) => void;
+  onUpdated: (payment: Payment, autoCreditApplied?: number) => void;
 }
 
 export const ProofReviewModal: React.FC<ProofReviewModalProps> = ({
@@ -180,15 +181,33 @@ export const ProofReviewModal: React.FC<ProofReviewModalProps> = ({
         return { appliedAmount, creditAmount };
       });
 
-      onUpdated({
-        ...payment,
-        status: decision,
-        reviewedByUid: currentUser.uid,
-        reviewedByName: currentUser.fullName,
-        rejectionReason: decision === 'rejected' ? cleanReason : '',
-        appliedAmount: outcome.appliedAmount,
-        creditAmount: outcome.creditAmount,
-      });
+      let autoCreditApplied = 0;
+      if (decision === 'accepted' && outcome.creditAmount > 0) {
+        try {
+          const appliedRes = await applyAvailableCreditToLeaseBills({
+            propertyId: payment.propertyId,
+            leaseId: payment.leaseId,
+            currentUser,
+            source: 'manual_apply',
+          });
+          autoCreditApplied = appliedRes.totalApplied;
+        } catch (creditErr) {
+          console.warn('Could not auto-apply advance credit to existing unpaid bills:', creditErr);
+        }
+      }
+
+      onUpdated(
+        {
+          ...payment,
+          status: decision,
+          reviewedByUid: currentUser.uid,
+          reviewedByName: currentUser.fullName,
+          rejectionReason: decision === 'rejected' ? cleanReason : '',
+          appliedAmount: outcome.appliedAmount,
+          creditAmount: outcome.creditAmount,
+        },
+        autoCreditApplied,
+      );
       onClose();
     } catch (err) {
       if (err instanceof Error && err.message.includes('Missing or insufficient permissions')) {

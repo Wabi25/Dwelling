@@ -150,6 +150,7 @@ export interface Charge {
   amount: number;
   amountPaid?: number;
   balance?: number;
+  creditApplied?: number;
   currency: string;
   dueDate: string;
   notes: string;
@@ -228,6 +229,31 @@ export interface StaffMessage {
   senderName: string;
   senderRole: 'manager' | 'admin' | 'owner';
   text: string;
+  createdAt?: Timestamp | null;
+}
+
+export type CreditDeductionSource =
+  | 'auto_new_bill'
+  | 'auto_split_bill'
+  | 'auto_utility_bill'
+  | 'manual_apply';
+
+export interface CreditDeduction {
+  id: string;
+  propertyId: string;
+  leaseId: string;
+  chargeId: string;
+  chargeTitle: string;
+  unitLabel: string;
+  tenantUid: string;
+  tenantName: string;
+  tenantEmail: string;
+  amount: number;
+  currency: string;
+  source: CreditDeductionSource;
+  appliedDate: string;
+  appliedByUid: string;
+  appliedByName: string;
   createdAt?: Timestamp | null;
 }
 

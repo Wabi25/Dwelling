@@ -1,5 +1,12 @@
 import { differenceInCalendarDays, format, isValid, parseISO } from 'date-fns';
-import type { Charge, ChargeCategory, ChargeStatus, PaymentMethod, UserRole } from '../types';
+import type {
+  Charge,
+  ChargeCategory,
+  ChargeStatus,
+  CreditDeductionSource,
+  PaymentMethod,
+  UserRole,
+} from '../types';
 
 export const CURRENCIES = [
   { code: 'PHP', label: 'PHP (₱)' },
@@ -104,6 +111,32 @@ export function getChargeBalance(charge: Charge): number {
 
 export function isOpenChargeStatus(status: ChargeStatus): boolean {
   return status === 'unpaid' || status === 'partially_paid' || status === 'overdue' || status === 'rejected';
+}
+
+export function getChargeCreditApplied(charge: Charge): number {
+  if (typeof charge.creditApplied === 'number' && Number.isFinite(charge.creditApplied)) {
+    return Math.min(getChargeAmountPaid(charge), Math.max(0, roundMoney(charge.creditApplied)));
+  }
+  return 0;
+}
+
+export function buildCreditDeductionIdForNewCharge(chargeId: string): string {
+  return `cr_${chargeId}`.slice(0, 128);
+}
+
+export function formatCreditSourceLabel(source: CreditDeductionSource): string {
+  switch (source) {
+    case 'auto_new_bill':
+      return 'Applied on new bill';
+    case 'auto_split_bill':
+      return 'Applied on split bill';
+    case 'auto_utility_bill':
+      return 'Applied on utility bill';
+    case 'manual_apply':
+      return 'Applied to unpaid bill';
+    default:
+      return 'Advance credit';
+  }
 }
 
 export function buildUtilityChargeId(

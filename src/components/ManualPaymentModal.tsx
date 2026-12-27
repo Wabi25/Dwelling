@@ -21,6 +21,7 @@ import {
   roundMoney,
   todayISO,
 } from '../utils/format';
+import { applyAvailableCreditToLeaseBills } from '../utils/credit';
 import { BottomSheet } from './BottomSheet';
 
 interface ManualPaymentModalProps {
@@ -28,7 +29,7 @@ interface ManualPaymentModalProps {
   onClose: () => void;
   currentUser: UserProfile;
   charge: Charge | null;
-  onRecorded: (payment: Payment, charge: Charge) => void;
+  onRecorded: (payment: Payment, charge: Charge, autoCreditApplied?: number) => void;
 }
 
 export const ManualPaymentModal: React.FC<ManualPaymentModalProps> = ({
@@ -209,7 +210,22 @@ export const ManualPaymentModal: React.FC<ManualPaymentModalProps> = ({
         };
       });
 
-      onRecorded(result.paymentData, result.updatedCharge);
+      let autoCreditApplied = 0;
+      if ((result.paymentData.creditAmount || 0) > 0) {
+        try {
+          const appliedRes = await applyAvailableCreditToLeaseBills({
+            propertyId: result.updatedCharge.propertyId,
+            leaseId: result.updatedCharge.leaseId,
+            currentUser,
+            source: 'manual_apply',
+          });
+          autoCreditApplied = appliedRes.totalApplied;
+        } catch (creditErr) {
+          console.warn('Could not auto-apply advance credit to existing unpaid bills:', creditErr);
+        }
+      }
+
+      onRecorded(result.paymentData, result.updatedCharge, autoCreditApplied);
       onClose();
     } catch (err) {
       if (err instanceof Error && err.message.includes('Missing or insufficient permissions')) {

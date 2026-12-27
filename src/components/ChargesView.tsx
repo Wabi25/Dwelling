@@ -19,6 +19,7 @@ import type {
   ChargeCategory,
   ChargeFilterKey,
   ChargeStatus,
+  Lease,
   PortfolioTotals,
   Property,
   UserProfile,
@@ -32,6 +33,7 @@ import {
   formatStatusLabel,
   getChargeAmountPaid,
   getChargeBalance,
+  getChargeCreditApplied,
   getEffectiveChargeStatus,
   isOpenChargeStatus,
   isOwnerOrAdminRole,
@@ -44,6 +46,7 @@ interface ChargesViewProps {
   currentUser: UserProfile;
   charges: Charge[];
   properties: Property[];
+  leases?: Lease[];
   filter?: ChargeFilterKey;
   categoryFilter?: 'all' | ChargeCategory;
   propertyFilter?: string;
@@ -62,6 +65,7 @@ interface ChargesViewProps {
   onUploadProof: (charge: Charge) => void;
   onSendReminder: (charge: Charge) => void;
   onMarkPaidManually: (charge: Charge) => void;
+  onApplyCredit?: (charge: Charge) => void;
   onEditRemarks: (charge: Charge) => void;
   onSplitCharge: (charge: Charge) => void;
   onDeleteCharges: (charges: Charge[]) => void;
@@ -71,6 +75,7 @@ export const ChargesView: React.FC<ChargesViewProps> = ({
   currentUser,
   charges,
   properties,
+  leases = [],
   filter: controlledFilter,
   categoryFilter: controlledCategoryFilter,
   propertyFilter: controlledPropertyFilter,
@@ -89,6 +94,7 @@ export const ChargesView: React.FC<ChargesViewProps> = ({
   onUploadProof,
   onSendReminder,
   onMarkPaidManually,
+  onApplyCredit,
   onEditRemarks,
   onSplitCharge,
   onDeleteCharges,
@@ -101,6 +107,14 @@ export const ChargesView: React.FC<ChargesViewProps> = ({
   const [search, setSearch] = useState('');
   const [selectMode, setSelectMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+
+  const creditByLeaseId = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const l of leases) {
+      map.set(l.id, typeof l.creditBalance === 'number' && l.creditBalance > 0 ? l.creditBalance : 0);
+    }
+    return map;
+  }, [leases]);
 
   const filter = controlledFilter ?? localFilter;
   const categoryFilter = controlledCategoryFilter ?? localCategoryFilter;
@@ -455,8 +469,11 @@ export const ChargesView: React.FC<ChargesViewProps> = ({
             {filtered.map((charge) => {
               const paid = getChargeAmountPaid(charge);
               const balance = getChargeBalance(charge);
+              const creditApplied = getChargeCreditApplied(charge);
+              const availLeaseCredit = creditByLeaseId.get(charge.leaseId) || 0;
               const canPay = !isStaff && isOpenChargeStatus(charge.effStatus);
               const isOpenStaff = isStaff && isOpenChargeStatus(charge.effStatus);
+              const canApplyCredit = isOpenStaff && !!onApplyCredit && availLeaseCredit > 0 && balance > 0;
               const canSplit = isOpenStaff && paid === 0 && charge.effStatus !== 'partially_paid';
               const allowDelete = canDeleteCharge(charge);
               const isSelected = selectedIds.has(charge.id);
@@ -507,6 +524,11 @@ export const ChargesView: React.FC<ChargesViewProps> = ({
                         <p className="mt-1 text-[11px] font-mono text-[#0369A1] tabular-nums">
                           Paid {formatCurrency(paid, charge.currency)} · Balance {formatCurrency(balance, charge.currency)} of{' '}
                           {formatCurrency(charge.amount, charge.currency)}
+                        </p>
+                      )}
+                      {creditApplied > 0 && (
+                        <p className="mt-1 text-[11px] font-mono text-[#166534] tabular-nums">
+                          Credit applied: -{formatCurrency(creditApplied, charge.currency)}
                         </p>
                       )}
                       {charge.notes && (
@@ -587,6 +609,16 @@ export const ChargesView: React.FC<ChargesViewProps> = ({
                             aria-label="Delete bill"
                           >
                             <Trash2 className="w-4 h-4" />
+                          </button>
+                        )}
+                        {canApplyCredit && onApplyCredit && (
+                          <button
+                            type="button"
+                            onClick={() => onApplyCredit(charge)}
+                            className="min-h-[38px] inline-flex items-center gap-1 px-3 rounded-xl border border-emerald-200 bg-[#F0FDF4] text-xs font-medium text-[#14532D] hover:bg-emerald-100/70 cursor-pointer whitespace-nowrap"
+                            title={`Apply up to ${formatCurrency(Math.min(availLeaseCredit, balance), charge.currency)} advance credit`}
+                          >
+                            Apply Credit
                           </button>
                         )}
                         {(isOpenStaff || charge.effStatus === 'pending_verification') && (

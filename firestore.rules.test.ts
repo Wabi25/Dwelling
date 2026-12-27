@@ -971,10 +971,11 @@ describe('Dwelling Phase 2 Security Rules', () => {
       assert.equal(firstCreated, true);
 
       // Second transactional creation skips cleanly instead of duplicating
+      const ownerUtilRef = doc(ownerDb, 'charges', utilId);
       const secondCreated = await assertSucceeds(runTransaction(ownerDb, async (tx) => {
-        const snap = await tx.get(utilRef);
+        const snap = await tx.get(ownerUtilRef);
         if (snap.exists()) return false;
-        tx.set(utilRef, {
+        tx.set(ownerUtilRef, {
           ...makeCharge({
             id: utilId,
             category: 'electricity',
@@ -1019,6 +1020,407 @@ describe('Dwelling Phase 2 Security Rules', () => {
         updatedAt: serverTimestamp(),
       }));
       await assertSucceeds(deleteDoc(doc(ownerDb, 'charges', 'chg_a')));
+    });
+  });
+
+  describe('9. Advance credit application & ledger', () => {
+    function makeCreditDeduction(overrides: Record<string, unknown> = {}) {
+      return {
+        id: 'cr_chg_cred_1',
+        propertyId: 'prop_a',
+        leaseId: 'lease_a',
+        chargeId: 'chg_cred_1',
+        chargeTitle: 'January 2027 Rent',
+        unitLabel: 'Unit 101',
+        tenantUid: 'tenant_a',
+        tenantName: 'Tenant A',
+        tenantEmail: 'tenanta@example.com',
+        amount: 2000,
+        currency: 'PHP',
+        source: 'auto_new_bill',
+        appliedDate: '2026-12-27',
+        appliedByUid: 'mgr_a',
+        appliedByName: 'Manager A',
+        createdAt: serverTimestamp(),
+        ...overrides,
+      };
+    }
+
+    it('applies advance credit to new manual bills (partial and full coverage) in a transaction', async () => {
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        await updateDoc(doc(ctx.firestore(), 'leases', 'lease_a'), { creditBalance: 2000 });
+      });
+
+      const mgrDb = testEnv.authenticatedContext('mgr_a', { email: 'mgra@example.com', email_verified: true }).firestore();
+
+      // Partial coverage: 3,000 bill - 2,000 credit = 1,000 balance (partially_paid), lease credit -> 0
+      await assertSucceeds(runTransaction(mgrDb, async (tx) => {
+        const leaseRef = doc(mgrDb, 'leases', 'lease_a');
+        const leaseSnap = await tx.get(leaseRef);
+        const currentCredit = Number(leaseSnap.data()?.creditBalance ?? 0);
+        assert.equal(currentCredit, 2000);
+        tx.set(doc(mgrDb, 'charges', 'chg_cred_partial'), {
+          ...makeCharge({
+            id: 'chg_cred_partial',
+            title: 'January 2027 Rent',
+            amount: 3000,
+            creditApplied: 2000,
+            amountPaid: 2000,
+            balance: 1000,
+            status: 'partially_paid',
+            createdByUid: 'mgr_a',
+          }),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        tx.set(doc(mgrDb, 'creditDeductions', 'cr_chg_cred_partial'), makeCreditDeduction({
+          id: 'cr_chg_cred_partial',
+          chargeId: 'chg_cred_partial',
+          amount: 2000,
+          source: 'auto_new_bill',
+        }));
+        tx.update(leaseRef, { creditBalance: 0, updatedAt: serverTimestamp() });
+      }));
+
+      // Reset credit to 2,000 and test full coverage: 1,200 bill - 1,200 credit = 0 balance (paid), lease credit -> 800
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        await updateDoc(doc(ctx.firestore(), 'leases', 'lease_a'), { creditBalance: 2000 });
+      });
+
+      await assertSucceeds(runTransaction(mgrDb, async (tx) => {
+        const leaseRef = doc(mgrDb, 'leases', 'lease_a');
+        const leaseSnap = await tx.get(leaseRef);
+        const currentCredit = Number(leaseSnap.data()?.creditBalance ?? 0);
+        assert.equal(currentCredit, 2000);
+        tx.set(doc(mgrDb, 'charges', 'chg_cred_full'), {
+          ...makeCharge({
+            id: 'chg_cred_full',
+            title: 'Water Fee',
+            category: 'water',
+            amount: 1200,
+            creditApplied: 1200,
+            amountPaid: 1200,
+            balance: 0,
+            status: 'paid',
+            createdByUid: 'mgr_a',
+          }),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        tx.set(doc(mgrDb, 'creditDeductions', 'cr_chg_cred_full'), makeCreditDeduction({
+          id: 'cr_chg_cred_full',
+          chargeId: 'chg_cred_full',
+          chargeTitle: 'Water Fee',
+          amount: 1200,
+          source: 'auto_new_bill',
+        }));
+        tx.update(leaseRef, { creditBalance: 800, updatedAt: serverTimestamp() });
+      }));
+
+      const leaseAfter = await assertSucceeds(getDoc(doc(mgrDb, 'leases', 'lease_a')));
+      assert.equal(leaseAfter.data()?.creditBalance, 800);
+    });
+
+    it('applies advance credit once on fixed-ID utility bills and never deducts twice on retry', async () => {
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        await updateDoc(doc(ctx.firestore(), 'leases', 'lease_a'), { creditBalance: 2000 });
+      });
+
+      const mgrDb = testEnv.authenticatedContext('mgr_a', { email: 'mgra@example.com', email_verified: true }).firestore();
+      const ownerDb = testEnv.authenticatedContext('owner_uid', { email: 'ronmangalindan25@gmail.com', email_verified: true }).firestore();
+      const utilId = 'util_lease_a_water_2026-12';
+
+      const createdFirst = await assertSucceeds(runTransaction(mgrDb, async (tx) => {
+        const utilRef = doc(mgrDb, 'charges', utilId);
+        const leaseRef = doc(mgrDb, 'leases', 'lease_a');
+        const [utilSnap, leaseSnap] = await Promise.all([tx.get(utilRef), tx.get(leaseRef)]);
+        if (utilSnap.exists()) return false;
+        const credit = Number(leaseSnap.data()?.creditBalance ?? 0);
+        const applied = Math.min(credit, 1500);
+        tx.set(utilRef, {
+          ...makeCharge({
+            id: utilId,
+            category: 'water',
+            title: 'December 2026 Water',
+            amount: 1500,
+            creditApplied: applied,
+            amountPaid: applied,
+            balance: 1500 - applied,
+            status: applied >= 1500 ? 'paid' : 'partially_paid',
+            dueDate: '2026-12-15',
+            createdByUid: 'mgr_a',
+          }),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        if (applied > 0) {
+          tx.set(doc(mgrDb, 'creditDeductions', `cr_${utilId}`), makeCreditDeduction({
+            id: `cr_${utilId}`,
+            chargeId: utilId,
+            chargeTitle: 'December 2026 Water',
+            amount: applied,
+            source: 'auto_utility_bill',
+          }));
+          tx.update(leaseRef, { creditBalance: credit - applied, updatedAt: serverTimestamp() });
+        }
+        return true;
+      }));
+      assert.equal(createdFirst, true);
+
+      // Retrying with a different staff DB instance skips duplicate without deducting credit again
+      const createdSecond = await assertSucceeds(runTransaction(ownerDb, async (tx) => {
+        const ownerUtilRef = doc(ownerDb, 'charges', utilId);
+        const ownerLeaseRef = doc(ownerDb, 'leases', 'lease_a');
+        const [utilSnap] = await Promise.all([tx.get(ownerUtilRef), tx.get(ownerLeaseRef)]);
+        if (utilSnap.exists()) return false;
+        return true;
+      }));
+      assert.equal(createdSecond, false);
+
+      const leaseSnap = await assertSucceeds(getDoc(doc(mgrDb, 'leases', 'lease_a')));
+      assert.equal(leaseSnap.data()?.creditBalance, 500);
+    });
+
+    it('consumes running credit across split bills in one transaction and never drops below zero', async () => {
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        await updateDoc(doc(ctx.firestore(), 'leases', 'lease_a'), { creditBalance: 2500 });
+      });
+
+      const mgrDb = testEnv.authenticatedContext('mgr_a', { email: 'mgra@example.com', email_verified: true }).firestore();
+
+      await assertSucceeds(runTransaction(mgrDb, async (tx) => {
+        const origRef = doc(mgrDb, 'charges', 'chg_a');
+        const leaseRef = doc(mgrDb, 'leases', 'lease_a');
+        const [origSnap, leaseSnap] = await Promise.all([tx.get(origRef), tx.get(leaseRef)]);
+        assert.equal(origSnap.exists(), true);
+        let runningCredit = Number(leaseSnap.data()?.creditBalance ?? 0);
+
+        tx.delete(origRef);
+
+        const items = [
+          { id: 'chg_split_1', title: 'Split Rent', amount: 1500 },
+          { id: 'chg_split_2', title: 'Split Power', amount: 2000 },
+          { id: 'chg_split_3', title: 'Split Water', amount: 500 },
+        ];
+        for (const item of items) {
+          const applied = Math.min(runningCredit, item.amount);
+          runningCredit -= applied;
+          const balance = item.amount - applied;
+          tx.set(doc(mgrDb, 'charges', item.id), {
+            ...makeCharge({
+              id: item.id,
+              title: item.title,
+              amount: item.amount,
+              creditApplied: applied,
+              amountPaid: applied,
+              balance,
+              status: balance === 0 ? 'paid' : applied > 0 ? 'partially_paid' : 'unpaid',
+              createdByUid: 'mgr_a',
+            }),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          if (applied > 0) {
+            tx.set(doc(mgrDb, 'creditDeductions', `cr_${item.id}`), makeCreditDeduction({
+              id: `cr_${item.id}`,
+              chargeId: item.id,
+              chargeTitle: item.title,
+              amount: applied,
+              source: 'auto_split_bill',
+            }));
+          }
+        }
+        tx.update(leaseRef, { creditBalance: runningCredit, updatedAt: serverTimestamp() });
+      }));
+
+      const [leaseSnap, split1, split2, split3] = await Promise.all([
+        assertSucceeds(getDoc(doc(mgrDb, 'leases', 'lease_a'))),
+        assertSucceeds(getDoc(doc(mgrDb, 'charges', 'chg_split_1'))),
+        assertSucceeds(getDoc(doc(mgrDb, 'charges', 'chg_split_2'))),
+        assertSucceeds(getDoc(doc(mgrDb, 'charges', 'chg_split_3'))),
+      ]);
+      assert.equal(leaseSnap.data()?.creditBalance, 0);
+      assert.equal(split1.data()?.status, 'paid');
+      assert.equal(split2.data()?.status, 'partially_paid');
+      assert.equal(split2.data()?.creditApplied, 1000);
+      assert.equal(split2.data()?.balance, 1000);
+      assert.equal(split3.data()?.status, 'unpaid');
+      assert.equal(split3.data()?.creditApplied, 0);
+    });
+
+    it('applies credit to an existing unpaid bill once and skips when creditBalance is zero', async () => {
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        await updateDoc(doc(ctx.firestore(), 'leases', 'lease_a'), { creditBalance: 1200 });
+      });
+
+      const mgrDb = testEnv.authenticatedContext('mgr_a', { email: 'mgra@example.com', email_verified: true }).firestore();
+
+      const applyOnce = async (deductionId: string) =>
+        runTransaction(mgrDb, async (tx) => {
+          const leaseRef = doc(mgrDb, 'leases', 'lease_a');
+          const chargeRef = doc(mgrDb, 'charges', 'chg_a');
+          const [leaseSnap, chargeSnap] = await Promise.all([tx.get(leaseRef), tx.get(chargeRef)]);
+          const credit = Number(leaseSnap.data()?.creditBalance ?? 0);
+          const data = chargeSnap.data()!;
+          const amount = Number(data.amount ?? 0);
+          const paid = Number(data.amountPaid ?? 0);
+          const prevCreditApplied = Number(data.creditApplied ?? 0);
+          const balance = Math.max(0, amount - paid);
+          const applied = Math.min(credit, balance);
+          if (applied <= 0) return 0;
+
+          const nextPaid = paid + applied;
+          const nextBalance = amount - nextPaid;
+          tx.update(chargeRef, {
+            amountPaid: nextPaid,
+            balance: nextBalance,
+            creditApplied: prevCreditApplied + applied,
+            status: nextBalance === 0 ? 'paid' : 'partially_paid',
+            updatedAt: serverTimestamp(),
+          });
+          tx.set(doc(mgrDb, 'creditDeductions', deductionId), makeCreditDeduction({
+            id: deductionId,
+            chargeId: 'chg_a',
+            chargeTitle: 'December 2026 Rent',
+            amount: applied,
+            source: 'manual_apply',
+          }));
+          tx.update(leaseRef, { creditBalance: credit - applied, updatedAt: serverTimestamp() });
+          return applied;
+        });
+
+      const firstApplied = await assertSucceeds(applyOnce('cred_manual_1'));
+      const secondApplied = await assertSucceeds(applyOnce('cred_manual_2'));
+      assert.equal(firstApplied, 1200);
+      assert.equal(secondApplied, 0);
+
+      const leaseSnap = await assertSucceeds(getDoc(doc(mgrDb, 'leases', 'lease_a')));
+      assert.equal(leaseSnap.data()?.creditBalance, 0);
+    });
+
+    it('blocks forged credit bills, under-decremented credit, negative balance, ledger edits, and cross-scope access', async () => {
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        await updateDoc(doc(ctx.firestore(), 'leases', 'lease_a'), { creditBalance: 2000 });
+        await updateDoc(doc(ctx.firestore(), 'leases', 'lease_b'), { creditBalance: 2000 });
+        await setDoc(doc(ctx.firestore(), 'creditDeductions', 'cred_existing_a'), {
+          id: 'cred_existing_a',
+          propertyId: 'prop_a',
+          leaseId: 'lease_a',
+          chargeId: 'chg_a',
+          chargeTitle: 'December 2026 Rent',
+          unitLabel: 'Unit 101',
+          tenantUid: 'tenant_a',
+          tenantName: 'Tenant A',
+          tenantEmail: 'tenanta@example.com',
+          amount: 500,
+          currency: 'PHP',
+          source: 'manual_apply',
+          appliedDate: '2026-12-27',
+          appliedByUid: 'mgr_a',
+          appliedByName: 'Manager A',
+          createdAt: Timestamp.now(),
+        });
+        await setDoc(doc(ctx.firestore(), 'creditDeductions', 'cred_existing_b'), {
+          id: 'cred_existing_b',
+          propertyId: 'prop_b',
+          leaseId: 'lease_b',
+          chargeId: 'chg_b',
+          chargeTitle: 'December 2026 Rent',
+          unitLabel: 'Unit 101',
+          tenantUid: 'tenant_b',
+          tenantName: 'Tenant B',
+          tenantEmail: 'tenantb@example.com',
+          amount: 500,
+          currency: 'PHP',
+          source: 'manual_apply',
+          appliedDate: '2026-12-27',
+          appliedByUid: 'mgr_b',
+          appliedByName: 'Manager B',
+          createdAt: Timestamp.now(),
+        });
+      });
+
+      const mgrDb = testEnv.authenticatedContext('mgr_a', { email: 'mgra@example.com', email_verified: true }).firestore();
+      const tenantADb = testEnv.authenticatedContext('tenant_a', { email: 'tenanta@example.com', email_verified: true }).firestore();
+      const tenantBDb = testEnv.authenticatedContext('tenant_b', { email: 'tenantb@example.com', email_verified: true }).firestore();
+
+      // Denied: creating a paid charge with creditApplied and NO creditDeduction / lease decrement
+      await assertFails(setDoc(doc(mgrDb, 'charges', 'chg_forged_paid'), {
+        ...makeCharge({
+          id: 'chg_forged_paid',
+          amount: 1000,
+          creditApplied: 1000,
+          amountPaid: 1000,
+          balance: 0,
+          status: 'paid',
+          createdByUid: 'mgr_a',
+        }),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }));
+
+      // Denied: under-decrementing lease.creditBalance relative to creditApplied (2000 -> 1500 when applying 1000)
+      const underBatch = writeBatch(mgrDb);
+      underBatch.set(doc(mgrDb, 'charges', 'chg_under_dec'), {
+        ...makeCharge({
+          id: 'chg_under_dec',
+          amount: 1000,
+          creditApplied: 1000,
+          amountPaid: 1000,
+          balance: 0,
+          status: 'paid',
+          createdByUid: 'mgr_a',
+        }),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      underBatch.set(doc(mgrDb, 'creditDeductions', 'cr_chg_under_dec'), makeCreditDeduction({
+        id: 'cr_chg_under_dec',
+        chargeId: 'chg_under_dec',
+        amount: 1000,
+      }));
+      underBatch.update(doc(mgrDb, 'leases', 'lease_a'), {
+        creditBalance: 1500,
+        updatedAt: serverTimestamp(),
+      });
+      await assertFails(underBatch.commit());
+
+      // Denied: negative creditBalance
+      await assertFails(updateDoc(doc(mgrDb, 'leases', 'lease_a'), {
+        creditBalance: -1,
+        updatedAt: serverTimestamp(),
+      }));
+
+      // Denied: updating immutable creditDeductions ledger
+      await assertFails(updateDoc(doc(mgrDb, 'creditDeductions', 'cred_existing_a'), {
+        amount: 100,
+      }));
+
+      // Denied: manager reading or creating creditDeductions for unassigned property prop_b
+      await assertFails(getDoc(doc(mgrDb, 'creditDeductions', 'cred_existing_b')));
+      await assertFails(getDocs(collection(mgrDb, 'creditDeductions')));
+      const crossBatch = writeBatch(mgrDb);
+      crossBatch.set(doc(mgrDb, 'creditDeductions', 'cred_cross_b'), makeCreditDeduction({
+        id: 'cred_cross_b',
+        propertyId: 'prop_b',
+        leaseId: 'lease_b',
+        chargeId: 'chg_b',
+        tenantUid: 'tenant_b',
+        tenantName: 'Tenant B',
+        tenantEmail: 'tenantb@example.com',
+        amount: 500,
+      }));
+      crossBatch.update(doc(mgrDb, 'leases', 'lease_b'), {
+        creditBalance: 1500,
+        updatedAt: serverTimestamp(),
+      });
+      await assertFails(crossBatch.commit());
+
+      // Allowed: tenant_a reads own creditDeductions; denied reading tenant_b's
+      await assertSucceeds(getDoc(doc(tenantADb, 'creditDeductions', 'cred_existing_a')));
+      await assertSucceeds(getDocs(query(collection(tenantADb, 'creditDeductions'), where('tenantEmail', '==', 'tenanta@example.com'))));
+      await assertFails(getDoc(doc(tenantADb, 'creditDeductions', 'cred_existing_b')));
+      await assertFails(getDoc(doc(tenantBDb, 'creditDeductions', 'cred_existing_a')));
     });
   });
 });
