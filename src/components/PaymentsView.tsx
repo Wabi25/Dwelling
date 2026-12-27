@@ -171,6 +171,11 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
                         : ''}
                     </p>
                   )}
+                  {p.status === 'accepted' && (
+                    <p className="mt-0.5 text-xs font-mono text-[#14532D]">
+                      {p.receiptNumber ? `Receipt: ${p.receiptNumber}` : 'Receipt PDF available (legacy record)'}
+                    </p>
+                  )}
                   {p.referenceNumber && (
                     <p className="mt-0.5 text-xs font-mono text-slate-500">Ref: {p.referenceNumber}</p>
                   )}

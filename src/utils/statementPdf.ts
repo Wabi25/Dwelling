@@ -27,7 +27,7 @@ interface StatementPdfInput {
  * Use ISO currency codes instead of Unicode symbols like "₱" because jsPDF's
  * built-in Helvetica font uses WinAnsi encoding and cannot render the peso sign.
  */
-function formatPdfMoney(amount: number, currency: string): string {
+export function formatPdfMoney(amount: number, currency: string): string {
   const safe = Number.isFinite(amount) ? amount : 0;
   const formatted = safe.toLocaleString('en-US', {
     minimumFractionDigits: 2,

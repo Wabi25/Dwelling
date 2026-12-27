@@ -2345,19 +2345,20 @@ export default function App() {
           }
           bumpTotals();
           const credit = payment.creditAmount || 0;
+          const rcpNote = payment.receiptNumber ? ` (${payment.receiptNumber})` : '';
           const appliedNote =
             autoCreditApplied > 0
               ? ` · ${formatCurrency(autoCreditApplied, payment.currency)} applied to unpaid bills`
               : '';
           if (credit > 0) {
             showToast(
-              `${updatedCharge.unitLabel} bill paid (+${formatCurrency(credit, payment.currency)} advance credit${appliedNote}).`,
+              `${updatedCharge.unitLabel} bill paid${rcpNote} (+${formatCurrency(credit, payment.currency)} advance credit${appliedNote}).`,
             );
           } else if (updatedCharge.status === 'paid') {
-            showToast(`${updatedCharge.unitLabel} bill declared paid.`);
+            showToast(`${updatedCharge.unitLabel} bill declared paid${rcpNote}.`);
           } else {
             showToast(
-              `Partial payment recorded. Balance: ${formatCurrency(getChargeBalance(updatedCharge), updatedCharge.currency)}.`,
+              `Partial payment recorded${rcpNote}. Balance: ${formatCurrency(getChargeBalance(updatedCharge), updatedCharge.currency)}.`,
             );
           }
         }}
@@ -2384,14 +2385,15 @@ export default function App() {
           bumpTotals();
           if (p.status === 'accepted') {
             const credit = p.creditAmount || 0;
+            const rcpNote = p.receiptNumber ? ` (${p.receiptNumber})` : '';
             const appliedNote =
               autoCreditApplied > 0
                 ? ` · ${formatCurrency(autoCreditApplied, p.currency)} applied to unpaid bills`
                 : '';
             showToast(
               credit > 0
-                ? `Payment accepted (+${formatCurrency(credit, p.currency)} advance credit${appliedNote}).`
-                : 'Payment accepted.',
+                ? `Payment accepted${rcpNote} (+${formatCurrency(credit, p.currency)} advance credit${appliedNote}).`
+                : `Payment accepted${rcpNote}.`,
             );
           } else {
             showToast('Payment proof rejected.');

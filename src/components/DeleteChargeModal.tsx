@@ -159,7 +159,7 @@ export const DeleteChargeModal: React.FC<DeleteChargeModalProps> = ({
         {linkedPayments.length > 0 && canDeleteProtected && (
           <div className="rounded-xl bg-red-50/70 border border-red-200/80 p-3.5 text-xs text-red-900">
             <strong>{linkedPayments.length}</strong> attached{' '}
-            {linkedPayments.length === 1 ? 'payment record / proof' : 'payment records / proofs'} will also be permanently deleted.
+            {linkedPayments.length === 1 ? 'payment record / proof' : 'payment records / proofs'} will also be permanently deleted. Issued payment receipts are kept permanently for audit records.
           </div>
         )}
 

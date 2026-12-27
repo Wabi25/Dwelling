@@ -22,6 +22,7 @@ import {
   todayISO,
 } from '../utils/format';
 import { applyAvailableCreditToLeaseBills } from '../utils/credit';
+import { buildReceiptCounterId, buildReceiptNumber } from '../utils/receipts';
 import { BottomSheet } from './BottomSheet';
 
 interface ManualPaymentModalProps {
@@ -89,10 +90,17 @@ export const ManualPaymentModal: React.FC<ManualPaymentModalProps> = ({
       );
 
       const result = await runTransaction(db, async (tx) => {
+        const issuedDate = todayISO();
+        const receiptYear = Number(issuedDate.slice(0, 4));
         const chgRef = doc(db, 'charges', charge.id);
         const leaseRef = doc(db, 'leases', charge.leaseId);
-        const chgSnap = await tx.get(chgRef);
-        const leaseSnap = await tx.get(leaseRef);
+        const counterRef = doc(db, 'receiptCounters', buildReceiptCounterId(charge.propertyId, receiptYear));
+
+        const [chgSnap, leaseSnap, counterSnap] = await Promise.all([
+          tx.get(chgRef),
+          tx.get(leaseRef),
+          tx.get(counterRef),
+        ]);
 
         if (!chgSnap.exists()) {
           throw new Error('This bill no longer exists.');
@@ -108,6 +116,12 @@ export const ManualPaymentModal: React.FC<ManualPaymentModalProps> = ({
         const nextBalance = Math.max(0, roundMoney(liveCharge.amount - nextAmountPaid));
         const nextStatus: Charge['status'] =
           nextBalance <= 0 ? 'paid' : nextAmountPaid > 0 ? 'partially_paid' : 'unpaid';
+
+        const prevSeq = counterSnap.exists()
+          ? Math.floor(Number(counterSnap.data()?.lastNumber ?? 0))
+          : 0;
+        const nextSeq = prevSeq + 1;
+        const receiptNumber = buildReceiptNumber(liveCharge.propertyId, receiptYear, nextSeq);
 
         const paymentData: Payment = {
           id: paymentId,
@@ -135,6 +149,7 @@ export const ManualPaymentModal: React.FC<ManualPaymentModalProps> = ({
           reviewedByUid: currentUser.uid,
           reviewedByName: currentUser.fullName,
           rejectionReason: '',
+          receiptNumber,
         };
 
         const nextChargeNotes = remarks.trim()
@@ -144,10 +159,54 @@ export const ManualPaymentModal: React.FC<ManualPaymentModalProps> = ({
             )
           : liveCharge.notes;
 
+        const counterPayload = {
+          propertyId: liveCharge.propertyId,
+          year: receiptYear,
+          lastNumber: nextSeq,
+          lastPaymentId: paymentId,
+          lastReceiptNumber: receiptNumber,
+          updatedAt: serverTimestamp(),
+        };
+        if (counterSnap.exists()) {
+          tx.update(counterRef, counterPayload);
+        } else {
+          tx.set(counterRef, counterPayload);
+        }
+
         tx.set(doc(db, 'payments', paymentId), {
           ...paymentData,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
+        });
+
+        tx.set(doc(db, 'receipts', paymentId), {
+          id: paymentId,
+          receiptNumber,
+          paymentId,
+          year: receiptYear,
+          sequenceNumber: nextSeq,
+          chargeId: liveCharge.id,
+          leaseId: liveCharge.leaseId,
+          propertyId: liveCharge.propertyId,
+          propertyName: clampStr(liveCharge.propertyName, SCHEMA_LIMITS.propertyNameMax),
+          unitLabel: clampStr(liveCharge.unitLabel, SCHEMA_LIMITS.unitLabelMax),
+          tenantUid: liveCharge.tenantUid || '',
+          tenantName: clampStr(liveCharge.tenantName, SCHEMA_LIMITS.fullNameMax),
+          billTitle: clampStr(liveCharge.title, SCHEMA_LIMITS.titleMax),
+          amount: amt,
+          appliedAmount,
+          creditAdded: creditAmount,
+          remainingBalance: nextBalance,
+          currency: liveCharge.currency,
+          method,
+          referenceNumber: cleanRef,
+          paidDate,
+          issuedDate,
+          reviewedByUid: currentUser.uid,
+          reviewedByName: clampStr(currentUser.fullName, SCHEMA_LIMITS.fullNameMax),
+          isManual: true,
+          notes: cleanRemarks,
+          createdAt: serverTimestamp(),
         });
 
         tx.update(chgRef, {
@@ -187,7 +246,7 @@ export const ManualPaymentModal: React.FC<ManualPaymentModalProps> = ({
                 ? `Payment recorded: ${liveCharge.title}`
                 : `Partial payment recorded: ${liveCharge.title}`,
             body: clampStr(
-              `${currentUser.fullName} recorded ${formatCurrency(amt, liveCharge.currency)} for ${liveCharge.unitLabel} via ${formatMethodLabel(method)}.${detail}`,
+              `${currentUser.fullName} recorded ${formatCurrency(amt, liveCharge.currency)} for ${liveCharge.unitLabel} via ${formatMethodLabel(method)}. Receipt ${receiptNumber}.${detail}`,
               SCHEMA_LIMITS.notifBodyMax,
             ),
             relatedId: liveCharge.id,

@@ -1,8 +1,15 @@
 import React, { useEffect, useState } from 'react';
 import { doc, getDoc, runTransaction, serverTimestamp } from 'firebase/firestore';
-import { CheckCircle2, FileText, XCircle } from 'lucide-react';
+import { CheckCircle2, Download, FileText, Share2, XCircle } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../firebase';
-import { SCHEMA_LIMITS, type Charge, type Lease, type Payment, type UserProfile } from '../types';
+import {
+  SCHEMA_LIMITS,
+  type Charge,
+  type Lease,
+  type Payment,
+  type PaymentReceipt,
+  type UserProfile,
+} from '../types';
 import {
   clampStr,
   formatCurrency,
@@ -10,10 +17,22 @@ import {
   formatShortDate,
   generateSafeId,
   getChargeAmountPaid,
+  getChargeBalance,
   isStaffRole,
   roundMoney,
+  todayISO,
 } from '../utils/format';
 import { applyAvailableCreditToLeaseBills } from '../utils/credit';
+import { isNativeFileShareAvailable } from '../utils/nativeShare';
+import {
+  buildReceiptCounterId,
+  buildReceiptNumber,
+  legacyPaymentToReceiptModel,
+  RECEIPT_FOOTER_TEXT,
+  receiptToPdfModel,
+  type ReceiptPdfModel,
+} from '../utils/receipts';
+import { generateAndShareReceiptPdf } from '../utils/receiptPdf';
 import { BottomSheet } from './BottomSheet';
 
 interface ProofReviewModalProps {
@@ -38,6 +57,11 @@ export const ProofReviewModal: React.FC<ProofReviewModalProps> = ({
   const [reason, setReason] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [receiptModel, setReceiptModel] = useState<ReceiptPdfModel | null>(null);
+  const [loadingReceipt, setLoadingReceipt] = useState(false);
+  const [sharingPdf, setSharingPdf] = useState(false);
+  const [shareFeedback, setShareFeedback] = useState<string | null>(null);
+  const nativeShare = isNativeFileShareAvailable();
 
   useEffect(() => {
     setRejecting(false);
@@ -45,27 +69,68 @@ export const ProofReviewModal: React.FC<ProofReviewModalProps> = ({
     setError(null);
     setImageSrc('');
     setImageLoadFailed(false);
+    setReceiptModel(null);
+    setShareFeedback(null);
 
     if (!open || !payment) return;
 
+    let cancelled = false;
+
     if (payment.proofUrl) {
       setImageSrc(payment.proofUrl);
-      return;
-    }
-
-    if (payment.hasInlineProof) {
+    } else if (payment.hasInlineProof) {
       setLoadingImage(true);
       getDoc(doc(db, 'proofAssets', payment.id))
         .then((snap) => {
-          if (snap.exists()) {
+          if (!cancelled && snap.exists()) {
             setImageSrc(String(snap.data().dataUrl || ''));
           }
         })
         .catch((err) => {
           console.error('Could not load proof asset:', err);
         })
-        .finally(() => setLoadingImage(false));
+        .finally(() => {
+          if (!cancelled) setLoadingImage(false);
+        });
     }
+
+    if (payment.status === 'accepted') {
+      setLoadingReceipt(true);
+      getDoc(doc(db, 'receipts', payment.id))
+        .then(async (snap) => {
+          if (cancelled) return;
+          if (snap.exists()) {
+            setReceiptModel(receiptToPdfModel(snap.data() as PaymentReceipt));
+            return;
+          }
+          // On-demand legacy fallback (no backfill write)
+          let currentBal: number | null = null;
+          try {
+            const chgSnap = await getDoc(doc(db, 'charges', payment.chargeId));
+            if (chgSnap.exists()) {
+              currentBal = getChargeBalance(chgSnap.data() as Charge);
+            }
+          } catch {
+            currentBal = null;
+          }
+          if (!cancelled) {
+            setReceiptModel(legacyPaymentToReceiptModel(payment, currentBal));
+          }
+        })
+        .catch((err) => {
+          console.error('Could not load receipt:', err);
+          if (!cancelled) {
+            setReceiptModel(legacyPaymentToReceiptModel(payment, null));
+          }
+        })
+        .finally(() => {
+          if (!cancelled) setLoadingReceipt(false);
+        });
+    }
+
+    return () => {
+      cancelled = true;
+    };
   }, [open, payment]);
 
   if (!payment) return null;
@@ -106,11 +171,18 @@ export const ProofReviewModal: React.FC<ProofReviewModalProps> = ({
         const currentPaid = getChargeAmountPaid(liveCharge);
         const currentBalance = Math.max(0, roundMoney(liveCharge.amount - currentPaid));
 
+        const issuedDate = todayISO();
+        const receiptYear = Number(issuedDate.slice(0, 4));
+        const counterId = buildReceiptCounterId(liveCharge.propertyId, receiptYear);
+        const counterRef = doc(db, 'receiptCounters', counterId);
+        const counterSnap = decision === 'accepted' ? await tx.get(counterRef) : null;
+
         let appliedAmount = 0;
         let creditAmount = 0;
         let nextChargeStatus: Charge['status'];
         let nextAmountPaid = currentPaid;
         let nextBalance = currentBalance;
+        let receiptNumber = '';
 
         if (decision === 'accepted') {
           appliedAmount = roundMoney(Math.min(livePayment.amount, currentBalance));
@@ -118,6 +190,57 @@ export const ProofReviewModal: React.FC<ProofReviewModalProps> = ({
           nextAmountPaid = roundMoney(currentPaid + appliedAmount);
           nextBalance = Math.max(0, roundMoney(liveCharge.amount - nextAmountPaid));
           nextChargeStatus = nextBalance <= 0 ? 'paid' : nextAmountPaid > 0 ? 'partially_paid' : 'unpaid';
+
+          const prevSeq =
+            counterSnap && counterSnap.exists()
+              ? Math.floor(Number(counterSnap.data()?.lastNumber ?? 0))
+              : 0;
+          const nextSeq = prevSeq + 1;
+          receiptNumber = buildReceiptNumber(liveCharge.propertyId, receiptYear, nextSeq);
+
+          const counterPayload = {
+            propertyId: liveCharge.propertyId,
+            year: receiptYear,
+            lastNumber: nextSeq,
+            lastPaymentId: livePayment.id,
+            lastReceiptNumber: receiptNumber,
+            updatedAt: serverTimestamp(),
+          };
+          if (counterSnap && counterSnap.exists()) {
+            tx.update(counterRef, counterPayload);
+          } else {
+            tx.set(counterRef, counterPayload);
+          }
+
+          tx.set(doc(db, 'receipts', livePayment.id), {
+            id: livePayment.id,
+            receiptNumber,
+            paymentId: livePayment.id,
+            year: receiptYear,
+            sequenceNumber: nextSeq,
+            chargeId: livePayment.chargeId,
+            leaseId: livePayment.leaseId,
+            propertyId: liveCharge.propertyId,
+            propertyName: clampStr(liveCharge.propertyName || livePayment.propertyName, SCHEMA_LIMITS.propertyNameMax),
+            unitLabel: clampStr(liveCharge.unitLabel || livePayment.unitLabel, SCHEMA_LIMITS.unitLabelMax),
+            tenantUid: livePayment.tenantUid,
+            tenantName: clampStr(livePayment.tenantName, SCHEMA_LIMITS.fullNameMax),
+            billTitle: clampStr(liveCharge.title || livePayment.chargeTitle, SCHEMA_LIMITS.titleMax),
+            amount: livePayment.amount,
+            appliedAmount,
+            creditAdded: creditAmount,
+            remainingBalance: nextBalance,
+            currency: livePayment.currency,
+            method: livePayment.method,
+            referenceNumber: clampStr(livePayment.referenceNumber || '', SCHEMA_LIMITS.referenceMax),
+            paidDate: livePayment.paidDate,
+            issuedDate,
+            reviewedByUid: currentUser.uid,
+            reviewedByName: clampStr(currentUser.fullName, SCHEMA_LIMITS.fullNameMax),
+            isManual: !livePayment.proofUrl && !livePayment.hasInlineProof,
+            notes: clampStr(livePayment.tenantNote || '', SCHEMA_LIMITS.notesMax),
+            createdAt: serverTimestamp(),
+          });
 
           if (creditAmount > 0 && leaseSnap.exists()) {
             const liveLease = leaseSnap.data() as Lease;
@@ -131,7 +254,7 @@ export const ProofReviewModal: React.FC<ProofReviewModalProps> = ({
           nextChargeStatus = currentPaid > 0 && currentBalance > 0 ? 'partially_paid' : 'rejected';
         }
 
-        tx.update(payRef, {
+        const paymentUpdate: Record<string, unknown> = {
           status: decision,
           reviewedByUid: currentUser.uid,
           reviewedByName: currentUser.fullName,
@@ -139,7 +262,11 @@ export const ProofReviewModal: React.FC<ProofReviewModalProps> = ({
           appliedAmount,
           creditAmount,
           updatedAt: serverTimestamp(),
-        });
+        };
+        if (decision === 'accepted') {
+          paymentUpdate.receiptNumber = receiptNumber;
+        }
+        tx.update(payRef, paymentUpdate);
 
         tx.update(chgRef, {
           status: nextChargeStatus,
@@ -168,7 +295,7 @@ export const ProofReviewModal: React.FC<ProofReviewModalProps> = ({
               : `Payment rejected: ${livePayment.chargeTitle}`,
           body: clampStr(
             decision === 'accepted'
-              ? `Your ${formatCurrency(livePayment.amount, livePayment.currency)} payment for ${livePayment.unitLabel} was verified by ${currentUser.fullName}.${acceptedDetail}`
+              ? `Your ${formatCurrency(livePayment.amount, livePayment.currency)} payment for ${livePayment.unitLabel} was verified by ${currentUser.fullName}. Receipt ${receiptNumber}.${acceptedDetail}`
               : `Your proof for ${livePayment.chargeTitle} was rejected by ${currentUser.fullName}. Reason: ${cleanReason}`,
             SCHEMA_LIMITS.notifBodyMax,
           ),
@@ -178,7 +305,7 @@ export const ProofReviewModal: React.FC<ProofReviewModalProps> = ({
           updatedAt: serverTimestamp(),
         });
 
-        return { appliedAmount, creditAmount };
+        return { appliedAmount, creditAmount, receiptNumber };
       });
 
       let autoCreditApplied = 0;
@@ -205,6 +332,7 @@ export const ProofReviewModal: React.FC<ProofReviewModalProps> = ({
           rejectionReason: decision === 'rejected' ? cleanReason : '',
           appliedAmount: outcome.appliedAmount,
           creditAmount: outcome.creditAmount,
+          ...(decision === 'accepted' ? { receiptNumber: outcome.receiptNumber } : {}),
         },
         autoCreditApplied,
       );
@@ -285,6 +413,19 @@ export const ProofReviewModal: React.FC<ProofReviewModalProps> = ({
 
         {/* Structured metadata rows */}
         <dl className="divide-y divide-slate-100 border border-slate-200/80 rounded-xl px-4 text-sm">
+          {payment.status === 'accepted' && (receiptModel || payment.receiptNumber) && (
+            <div className="flex items-center justify-between py-2.5 gap-4">
+              <dt className="text-slate-500">Receipt no.</dt>
+              <dd className="font-mono font-semibold text-[#14532D] text-right">
+                {receiptModel?.receiptNumber || payment.receiptNumber}
+                {receiptModel?.isLegacy && (
+                  <span className="ml-1.5 text-[11px] font-sans font-medium text-amber-700">
+                    (legacy)
+                  </span>
+                )}
+              </dd>
+            </div>
+          )}
           <div className="flex items-center justify-between py-2.5 gap-4">
             <dt className="text-slate-500">Charge</dt>
             <dd className="font-medium text-slate-900 text-right">{payment.chargeTitle}</dd>
@@ -308,6 +449,16 @@ export const ProofReviewModal: React.FC<ProofReviewModalProps> = ({
               <dt className="text-slate-500">Advance credit added</dt>
               <dd className="font-mono font-semibold text-[#166534] tabular-nums">
                 +{formatCurrency(payment.creditAmount, payment.currency)}
+              </dd>
+            </div>
+          )}
+          {payment.status === 'accepted' && receiptModel && receiptModel.remainingBalance !== null && (
+            <div className="flex items-center justify-between py-2.5 gap-4">
+              <dt className="text-slate-500">
+                {receiptModel.isLegacy ? 'Current bill balance' : 'Remaining balance'}
+              </dt>
+              <dd className="font-mono font-medium text-slate-900 tabular-nums">
+                {formatCurrency(receiptModel.remainingBalance, payment.currency)}
               </dd>
             </div>
           )}
@@ -360,6 +511,50 @@ export const ProofReviewModal: React.FC<ProofReviewModalProps> = ({
           <div className="rounded-xl bg-red-50 border border-red-200 p-3.5 text-sm text-red-800">
             <span className="font-medium">Rejection reason: </span>
             {payment.rejectionReason}
+          </div>
+        )}
+
+        {payment.status === 'accepted' && (
+          <div className="rounded-xl bg-[#F0FDF4] border border-emerald-200/80 p-3.5 space-y-2.5">
+            {receiptModel?.isLegacy && (
+              <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                Generated from older payment records. No sequential receipt number was assigned at the time of payment.
+              </p>
+            )}
+            <button
+              type="button"
+              disabled={loadingReceipt || sharingPdf || !receiptModel}
+              onClick={() => {
+                if (!receiptModel) return;
+                setError(null);
+                setShareFeedback(null);
+                setSharingPdf(true);
+                void generateAndShareReceiptPdf(receiptModel)
+                  .then((res) => {
+                    if (res === 'shared') setShareFeedback('Receipt PDF shared.');
+                    else if (res === 'downloaded') setShareFeedback('Receipt PDF downloaded.');
+                  })
+                  .catch((err) => {
+                    console.error('Could not generate receipt PDF:', err);
+                    setError(err instanceof Error ? err.message : 'Could not generate receipt PDF.');
+                  })
+                  .finally(() => setSharingPdf(false));
+              }}
+              className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl bg-[#14532D] text-white text-sm font-medium hover:bg-[#166534] disabled:opacity-60 transition-colors cursor-pointer"
+            >
+              {nativeShare ? <Share2 className="w-4 h-4" /> : <Download className="w-4 h-4" />}
+              {loadingReceipt
+                ? 'Loading receipt...'
+                : sharingPdf
+                  ? 'Preparing PDF...'
+                  : nativeShare
+                    ? 'Share Receipt PDF'
+                    : 'Download Receipt PDF'}
+            </button>
+            {shareFeedback && (
+              <p className="text-xs text-center text-[#166534] font-medium">{shareFeedback}</p>
+            )}
+            <p className="text-[11px] text-center text-emerald-900/75">{RECEIPT_FOOTER_TEXT}</p>
           </div>
         )}
 

@@ -111,6 +111,9 @@ export const DeletePropertyModal: React.FC<DeletePropertyModalProps> = ({
             {chargeCount === 1 ? 'charge' : 'charges'} · {paymentCount}{' '}
             {paymentCount === 1 ? 'payment proof' : 'payment proofs'}
           </p>
+          <p className="text-xs text-red-800/90 pt-1">
+            Issued payment receipts are kept permanently and will not be deleted.
+          </p>
         </div>
 
         <div className="flex items-center justify-end gap-2.5 pt-2">
