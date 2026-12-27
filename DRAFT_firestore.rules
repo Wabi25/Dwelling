@@ -557,7 +557,8 @@ service cloud.firestore {
           getAfter(leaseDocPath(incoming().leaseId)).data.propertyId == propertyId &&
           (
             isStaffForProperty(propertyId) ||
-            (request.auth.uid == tenantUid && (
+            (request.auth.uid == tenantUid &&
+              getAfter(leaseDocPath(incoming().leaseId)).data.status != 'ended' && (
               getAfter(leaseDocPath(incoming().leaseId)).data.tenantUid == request.auth.uid ||
               (getAfter(leaseDocPath(incoming().leaseId)).data.tenantUid == '' &&
                 getAfter(leaseDocPath(incoming().leaseId)).data.tenantEmail == request.auth.token.email)
@@ -577,6 +578,7 @@ service cloud.firestore {
           (
             isStaffForProperty(propertyId) ||
             (request.auth.uid == tenantUid &&
+              getAfter(leaseDocPath(incoming().leaseId)).data.status != 'ended' &&
               getAfter(leaseDocPath(incoming().leaseId)).data.tenantUid == request.auth.uid)
           );
 

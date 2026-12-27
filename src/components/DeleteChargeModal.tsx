@@ -1,8 +1,7 @@
 import React, { useState } from 'react';
 import { doc, writeBatch } from 'firebase/firestore';
-import { deleteObject, ref as storageRef } from 'firebase/storage';
 import { Trash2 } from 'lucide-react';
-import { db, handleFirestoreError, OperationType, storage } from '../firebase';
+import { db, handleFirestoreError, OperationType } from '../firebase';
 import type { Charge, Payment } from '../types';
 import { formatCurrency, formatShortDate } from '../utils/format';
 import { BottomSheet } from './BottomSheet';
@@ -47,23 +46,12 @@ export const DeleteChargeModal: React.FC<DeleteChargeModalProps> = ({
 
     try {
       const refsToDelete = chargesToDelete.map((c) => doc(db, 'charges', c.id));
-      const storageCleanups: Promise<void>[] = [];
 
       if (canDeleteProtected) {
         for (const p of linkedPayments) {
           refsToDelete.push(doc(db, 'payments', p.id));
           if (p.hasInlineProof) {
             refsToDelete.push(doc(db, 'proofAssets', p.id));
-          }
-          if (p.proofUrl) {
-            if (p.tenantUid && p.propertyId) {
-              storageCleanups.push(
-                deleteObject(storageRef(storage, `proofs/${p.tenantUid}/${p.propertyId}/${p.id}/receipt.jpg`)).catch(() => undefined),
-              );
-            }
-            storageCleanups.push(
-              deleteObject(storageRef(storage, `proofs/${p.id}/receipt.jpg`)).catch(() => undefined),
-            );
           }
         }
       }
@@ -76,11 +64,6 @@ export const DeleteChargeModal: React.FC<DeleteChargeModalProps> = ({
           batch.delete(ref);
         }
         await batch.commit();
-      }
-
-      // If any linked payment was somehow on a deleted charge without deleting notifications, keep things safe
-      if (storageCleanups.length > 0) {
-        void Promise.allSettled(storageCleanups);
       }
 
       onDeleted(chargesToDelete.map((c) => c.id));

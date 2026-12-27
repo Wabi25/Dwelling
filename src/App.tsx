@@ -664,7 +664,7 @@ export default function App() {
             : null;
         } catch {
           // Legacy linked leases created before Phase 2 may lack a tenantAccess marker
-          const matchingLease = leases.find((l) => l.propertyId === pid && l.tenantUid === uid);
+          const matchingLease = leases.find((l) => l.propertyId === pid && l.tenantUid === uid && l.status !== 'ended');
           if (matchingLease && !tenantAccessBackfillIds.current.has(pid)) {
             tenantAccessBackfillIds.current.add(pid);
             try {
@@ -703,7 +703,11 @@ export default function App() {
   useEffect(() => {
     if (isStaff || !uid || !email) return;
     const unlinkedLeases = leases.filter(
-      (l) => !l.tenantUid && normalizeEmail(l.tenantEmail) === email && !linkedRecordIds.current.has(`l:${l.id}`),
+      (l) =>
+        !l.tenantUid &&
+        l.status !== 'ended' &&
+        normalizeEmail(l.tenantEmail) === email &&
+        !linkedRecordIds.current.has(`l:${l.id}`),
     );
     const unlinkedCharges = charges.filter(
       (c) => !c.tenantUid && normalizeEmail(c.tenantEmail) === email && !linkedRecordIds.current.has(`c:${c.id}`),

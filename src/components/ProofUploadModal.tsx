@@ -1,8 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { doc, serverTimestamp, writeBatch } from 'firebase/firestore';
-import { getDownloadURL, ref as storageRef, uploadBytes } from 'firebase/storage';
 import { Check, Copy, ImagePlus, Trash2, Upload } from 'lucide-react';
-import { db, handleFirestoreError, OperationType, storage } from '../firebase';
+import { db, handleFirestoreError, OperationType } from '../firebase';
 import {
   SCHEMA_LIMITS,
   type Charge,
@@ -122,16 +121,8 @@ export const ProofUploadModal: React.FC<ProofUploadModalProps> = ({
         proofFileName = clampStr(selectedFile.name, 160);
         const compressed = await compressImageToDataUrl(selectedFile, 960, SCHEMA_LIMITS.inlineProofMaxChars - 10000);
         proofMimeType = 'image/jpeg';
-
-        // Try Firebase Storage first; gracefully fall back to compact proofAssets doc
-        try {
-          const sRef = storageRef(storage, `proofs/${currentUser.uid}/${charge.propertyId}/${paymentId}/receipt.jpg`);
-          await uploadBytes(sRef, compressed.blob, { contentType: 'image/jpeg' });
-          proofUrl = await getDownloadURL(sRef);
-        } catch {
-          inlineDataUrl = compressed.dataUrl;
-          hasInlineProof = true;
-        }
+        inlineDataUrl = compressed.dataUrl;
+        hasInlineProof = true;
       }
 
       const paymentDoc: Payment = {

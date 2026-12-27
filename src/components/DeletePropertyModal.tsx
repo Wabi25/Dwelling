@@ -1,8 +1,7 @@
 import React, { useState } from 'react';
 import { collection, doc, getDocs, query, where, writeBatch } from 'firebase/firestore';
-import { deleteObject, ref as storageRef } from 'firebase/storage';
 import { Trash2 } from 'lucide-react';
-import { db, handleFirestoreError, OperationType, storage } from '../firebase';
+import { db, handleFirestoreError, OperationType } from '../firebase';
 import type { Charge, Lease, Payment, Property } from '../types';
 import { BottomSheet } from './BottomSheet';
 
@@ -53,22 +52,11 @@ export const DeletePropertyModal: React.FC<DeletePropertyModalProps> = ({
         ...tenantAccessSnap.docs.map((d) => d.ref),
       ];
 
-      // Also delete any inline proofAssets and best-effort clean Storage receipts
-      const storageCleanups: Promise<void>[] = [];
+      // Also delete any inline proofAssets
       for (const pDoc of paymentsSnap.docs) {
         const data = pDoc.data() as Payment;
         if (data.hasInlineProof) {
           refsToDelete.push(doc(db, 'proofAssets', pDoc.id));
-        }
-        if (data.proofUrl) {
-          if (data.tenantUid && data.propertyId) {
-            storageCleanups.push(
-              deleteObject(storageRef(storage, `proofs/${data.tenantUid}/${data.propertyId}/${pDoc.id}/receipt.jpg`)).catch(() => undefined),
-            );
-          }
-          storageCleanups.push(
-            deleteObject(storageRef(storage, `proofs/${pDoc.id}/receipt.jpg`)).catch(() => undefined),
-          );
         }
       }
 
@@ -84,10 +72,6 @@ export const DeletePropertyModal: React.FC<DeletePropertyModalProps> = ({
           batch.delete(ref);
         }
         await batch.commit();
-      }
-
-      if (storageCleanups.length > 0) {
-        void Promise.allSettled(storageCleanups);
       }
 
       onDeleted(property);

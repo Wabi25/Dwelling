@@ -2,96 +2,11 @@ rules_version = '2';
 
 service firebase.storage {
   match /b/{bucket}/o {
-    // Global default-deny safety net
+    // Firestore runs on a named database, so Storage rules cannot look up roles
+    // or property assignments there. All new receipts are stored in Firestore
+    // proofAssets and enforced by firestore.rules. Deny all Storage access.
     match /{allPaths=**} {
       allow read, write: if false;
-    }
-
-    function isValidId(id) {
-      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
-    }
-
-    function isValidReceiptFileName(fileName) {
-      return fileName is string && fileName.size() >= 5 && fileName.size() <= 80 &&
-        fileName.matches('^[a-zA-Z0-9_\\-]+\\.(jpg|jpeg|png|webp)$');
-    }
-
-    function isSignedIn() {
-      return request.auth != null;
-    }
-
-    function isVerified() {
-      return isSignedIn() && request.auth.token.email_verified == true;
-    }
-
-    function isBootstrappedOwner() {
-      return isVerified() && request.auth.token.email == 'ronmangalindan25@gmail.com';
-    }
-
-    // NOTE: Cloud Storage rules' firestore.get() only queries the (default) Firestore database.
-    // On named databases (such as AI Studio's non-default DB), ProofUploadModal automatically
-    // falls back to Firestore proofAssets which are strictly enforced by firestore.rules.
-    function userDoc(uid) {
-      return firestore.get(/databases/(default)/documents/users/$(uid));
-    }
-
-    function hasActiveUserDoc() {
-      return firestore.exists(/databases/(default)/documents/users/$(request.auth.uid)) &&
-        userDoc(request.auth.uid).data.status == 'active';
-    }
-
-    function currentRole() {
-      return userDoc(request.auth.uid).data.role;
-    }
-
-    function isOwnerOrAdmin() {
-      return isBootstrappedOwner() || (
-        isVerified() &&
-        hasActiveUserDoc() &&
-        currentRole() in ['owner', 'admin']
-      );
-    }
-
-    function isAssignedManager(propertyId) {
-      return isVerified() &&
-        hasActiveUserDoc() &&
-        currentRole() == 'manager' &&
-        firestore.exists(/databases/(default)/documents/properties/$(propertyId)) &&
-        request.auth.uid in firestore.get(/databases/(default)/documents/properties/$(propertyId)).data.managerIds;
-    }
-
-    function isValidImageUpload() {
-      return request.resource != null &&
-        request.resource.size > 0 &&
-        request.resource.size <= 5 * 1024 * 1024 &&
-        request.resource.contentType is string &&
-        request.resource.contentType.matches('^image/(jpeg|png|webp|gif)$');
-    }
-
-    match /proofs/{tenantUid}/{propertyId}/{paymentId}/{fileName} {
-      allow read: if isValidId(tenantUid) &&
-        isValidId(propertyId) &&
-        isValidId(paymentId) &&
-        isVerified() && (
-          request.auth.uid == tenantUid ||
-          isOwnerOrAdmin() ||
-          isAssignedManager(propertyId)
-        );
-
-      allow create: if isValidId(tenantUid) &&
-        isValidId(propertyId) &&
-        isValidId(paymentId) &&
-        isValidReceiptFileName(fileName) &&
-        isVerified() &&
-        request.auth.uid == tenantUid &&
-        isValidImageUpload();
-
-      allow update: if false;
-
-      allow delete: if isValidId(tenantUid) &&
-        isValidId(propertyId) &&
-        isValidId(paymentId) &&
-        isOwnerOrAdmin();
     }
   }
 }

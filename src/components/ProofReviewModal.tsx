@@ -23,6 +23,7 @@ export const ProofReviewModal: React.FC<ProofReviewModalProps> = ({
 }) => {
   const [imageSrc, setImageSrc] = useState<string>('');
   const [loadingImage, setLoadingImage] = useState(false);
+  const [imageLoadFailed, setImageLoadFailed] = useState(false);
   const [rejecting, setRejecting] = useState(false);
   const [reason, setReason] = useState('');
   const [saving, setSaving] = useState(false);
@@ -33,6 +34,7 @@ export const ProofReviewModal: React.FC<ProofReviewModalProps> = ({
     setReason('');
     setError(null);
     setImageSrc('');
+    setImageLoadFailed(false);
 
     if (!open || !payment) return;
 
@@ -145,14 +147,38 @@ export const ProofReviewModal: React.FC<ProofReviewModalProps> = ({
           <div className="h-52 rounded-xl bg-slate-100 flex items-center justify-center text-sm text-slate-500">
             Loading receipt image...
           </div>
-        ) : imageSrc ? (
+        ) : imageSrc && !imageLoadFailed ? (
           <div className="rounded-xl border border-slate-200 bg-slate-950/5 overflow-hidden">
             <img
               src={imageSrc}
               alt={`Proof of payment for ${payment.chargeTitle}`}
               referrerPolicy="no-referrer"
+              onError={() => {
+                if (payment.hasInlineProof && !imageSrc.startsWith('data:')) {
+                  setLoadingImage(true);
+                  getDoc(doc(db, 'proofAssets', payment.id))
+                    .then((snap) => {
+                      if (snap.exists() && snap.data().dataUrl) {
+                        setImageSrc(String(snap.data().dataUrl));
+                      } else {
+                        setImageLoadFailed(true);
+                      }
+                    })
+                    .catch(() => setImageLoadFailed(true))
+                    .finally(() => setLoadingImage(false));
+                } else {
+                  setImageLoadFailed(true);
+                }
+              }}
               className="w-full max-h-[420px] object-contain"
             />
+          </div>
+        ) : imageLoadFailed ? (
+          <div className="rounded-xl border border-amber-200 bg-amber-50 p-5 flex items-center gap-3 text-sm text-amber-900">
+            <FileText className="w-5 h-5 text-amber-600 shrink-0" />
+            <span>
+              This older receipt image could not be loaded right now. Verify using the reference number below.
+            </span>
           </div>
         ) : (
           <div className="rounded-xl border border-slate-200 bg-slate-50 p-5 flex items-center gap-3 text-sm text-slate-600">

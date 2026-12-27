@@ -37,10 +37,9 @@ import {
   uploadBytes,
 } from 'firebase/storage';
 
-const PROJECT_ID = 'dwelling-rules-test';
+const PROJECT_ID = 'demo-dwelling-test';
 const TINY_JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
 const TINY_DATA_URL = 'data:image/jpeg;base64,/9j/4AAQSkZJRg==';
-const SIX_MB_JPEG = new Uint8Array(6 * 1024 * 1024);
 
 let testEnv: RulesTestEnvironment;
 
@@ -223,6 +222,12 @@ async function seedBaseData() {
       ownerId: 'owner_uid',
       managerIds: ['mgr_b'],
     }));
+    await setDoc(doc(db, 'properties', 'prop_c'), makeProperty({
+      id: 'prop_c',
+      name: 'Pine C',
+      ownerId: 'owner_uid',
+      managerIds: ['mgr_b'],
+    }));
 
     await setDoc(doc(db, 'properties', 'prop_a', 'tenantAccess', 'tenant_a'), {
       propertyId: 'prop_a',
@@ -245,6 +250,13 @@ async function seedBaseData() {
       tenantUid: 'tenant_a',
       tenantEmail: 'tenanta@example.com',
     }));
+    await setDoc(doc(db, 'leases', 'lease_ended_a'), makeLease({
+      id: 'lease_ended_a',
+      propertyId: 'prop_a',
+      tenantUid: 'tenant_a',
+      tenantEmail: 'tenanta@example.com',
+      status: 'ended',
+    }));
     await setDoc(doc(db, 'leases', 'lease_b'), makeLease({
       id: 'lease_b',
       propertyId: 'prop_b',
@@ -252,6 +264,22 @@ async function seedBaseData() {
       tenantUid: 'tenant_b',
       tenantEmail: 'tenantb@example.com',
       tenantName: 'Tenant B',
+    }));
+    await setDoc(doc(db, 'leases', 'lease_ended_c'), makeLease({
+      id: 'lease_ended_c',
+      propertyId: 'prop_c',
+      propertyName: 'Pine C',
+      tenantUid: 'tenant_a',
+      tenantEmail: 'tenanta@example.com',
+      status: 'ended',
+    }));
+    await setDoc(doc(db, 'leases', 'lease_active_c_unlinked'), makeLease({
+      id: 'lease_active_c_unlinked',
+      propertyId: 'prop_c',
+      propertyName: 'Pine C',
+      tenantUid: '',
+      tenantEmail: 'tenanta@example.com',
+      status: 'pending_link',
     }));
 
     await setDoc(doc(db, 'charges', 'chg_a'), makeCharge({
@@ -613,6 +641,37 @@ describe('Dwelling Phase 2 Security Rules', () => {
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       }));
+
+      // Cannot create or update tenantAccess from an ended lease
+      await assertFails(setDoc(doc(db, 'properties', 'prop_c', 'tenantAccess', 'tenant_a'), {
+        propertyId: 'prop_c',
+        tenantUid: 'tenant_a',
+        leaseId: 'lease_ended_c',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }));
+      await assertFails(updateDoc(doc(db, 'properties', 'prop_a', 'tenantAccess', 'tenant_a'), {
+        leaseId: 'lease_ended_a',
+        updatedAt: serverTimestamp(),
+      }));
+      await assertFails(getDoc(doc(db, 'properties', 'prop_c')));
+
+      // Linking an active/pending_link lease with tenantAccess still succeeds
+      const linkBatch = writeBatch(db);
+      linkBatch.update(doc(db, 'leases', 'lease_active_c_unlinked'), {
+        tenantUid: 'tenant_a',
+        status: 'active',
+        updatedAt: serverTimestamp(),
+      });
+      linkBatch.set(doc(db, 'properties', 'prop_c', 'tenantAccess', 'tenant_a'), {
+        propertyId: 'prop_c',
+        tenantUid: 'tenant_a',
+        leaseId: 'lease_active_c_unlinked',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      await assertSucceeds(linkBatch.commit());
+      await assertSucceeds(getDoc(doc(db, 'properties', 'prop_c')));
     });
   });
 
@@ -642,32 +701,25 @@ describe('Dwelling Phase 2 Security Rules', () => {
     });
   });
 
-  describe('6. Cloud Storage receipt rules', () => {
-    it('allows owning tenant image upload and read by tenant, owner, and assigned manager only', async () => {
+  describe('6. Cloud Storage rules (deny all)', () => {
+    it('denies all Storage reads, uploads, updates, and deletes for every role', async () => {
       const tenantA = testEnv.authenticatedContext('tenant_a', { email: 'tenanta@example.com', email_verified: true });
       const owner = testEnv.authenticatedContext('owner_uid', { email: 'ronmangalindan25@gmail.com', email_verified: true });
       const mgrA = testEnv.authenticatedContext('mgr_a', { email: 'mgra@example.com', email_verified: true });
-      const mgrB = testEnv.authenticatedContext('mgr_b', { email: 'mgrb@example.com', email_verified: true });
-      const tenantB = testEnv.authenticatedContext('tenant_b', { email: 'tenantb@example.com', email_verified: true });
+      const admin = testEnv.authenticatedContext('admin_uid', { email: 'admin@example.com', email_verified: true });
 
       const path = 'proofs/tenant_a/prop_a/pay_st_1/receipt.jpg';
-      await assertSucceeds(uploadBytes(storageRef(tenantA.storage(), path), TINY_JPEG, { contentType: 'image/jpeg' }));
-      await assertSucceeds(getBytes(storageRef(tenantA.storage(), path)));
-      await assertSucceeds(getBytes(storageRef(owner.storage(), path)));
-      await assertSucceeds(getBytes(storageRef(mgrA.storage(), path)));
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        await uploadBytes(storageRef(ctx.storage(), path), TINY_JPEG, { contentType: 'image/jpeg' });
+      });
 
-      // Unassigned manager and other tenant denied
-      await assertFails(getBytes(storageRef(mgrB.storage(), path)));
-      await assertFails(getBytes(storageRef(tenantB.storage(), path)));
-
-      // Invalid uploads denied
-      await assertFails(uploadBytes(storageRef(tenantA.storage(), 'proofs/tenant_b/prop_b/pay_x/receipt.jpg'), TINY_JPEG, { contentType: 'image/jpeg' }));
-      await assertFails(uploadBytes(storageRef(tenantA.storage(), 'proofs/tenant_a/prop_a/pay_pdf/receipt.pdf'), TINY_JPEG, { contentType: 'application/pdf' }));
-      await assertFails(uploadBytes(storageRef(tenantA.storage(), 'proofs/tenant_a/prop_a/pay_big/receipt.jpg'), SIX_MB_JPEG, { contentType: 'image/jpeg' }));
-
-      // Tenant cannot delete; owner can delete
-      await assertFails(deleteObject(storageRef(tenantA.storage(), path)));
-      await assertSucceeds(deleteObject(storageRef(owner.storage(), path)));
+      await assertFails(uploadBytes(storageRef(tenantA.storage(), 'proofs/tenant_a/prop_a/pay_new/receipt.jpg'), TINY_JPEG, { contentType: 'image/jpeg' }));
+      await assertFails(uploadBytes(storageRef(owner.storage(), 'proofs/tenant_a/prop_a/pay_owner/receipt.jpg'), TINY_JPEG, { contentType: 'image/jpeg' }));
+      await assertFails(getBytes(storageRef(tenantA.storage(), path)));
+      await assertFails(getBytes(storageRef(mgrA.storage(), path)));
+      await assertFails(getBytes(storageRef(admin.storage(), path)));
+      await assertFails(getBytes(storageRef(owner.storage(), path)));
+      await assertFails(deleteObject(storageRef(owner.storage(), path)));
     });
   });
 
