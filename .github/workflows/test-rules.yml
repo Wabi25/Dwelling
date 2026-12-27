@@ -18,7 +18,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '24'
 
       - name: Set up Java 21
         uses: actions/setup-java@v4
@@ -35,4 +35,11 @@ jobs:
           fi
 
       - name: Run Firestore & Storage rules tests
-        run: npm run test:rules
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm run test:rules 2>&1 | tee rules-test.log
+          if grep -iE "maximum of 1000 expressions|null value error" rules-test.log; then
+            echo "::error::Rules test output contained expression-limit or null-value evaluation errors."
+            exit 1
+          fi

@@ -1005,6 +1005,10 @@ describe('Dwelling Phase 2 Security Rules', () => {
         updatedAt: serverTimestamp(),
       }));
 
+      // Tenants must not probe non-existent charge documents (resource == null is staff-only)
+      const tenantADb = testEnv.authenticatedContext('tenant_a', { email: 'tenanta@example.com', email_verified: true }).firestore();
+      await assertFails(getDoc(doc(tenantADb, 'charges', 'util_lease_a_nonexistent_2026-12')));
+
       // Legacy charge missing amountPaid/balance remains readable & updatable
       await assertSucceeds(getDoc(doc(mgrDb, 'charges', 'chg_a')));
       await assertSucceeds(updateDoc(doc(mgrDb, 'charges', 'chg_a'), {
