@@ -37,6 +37,7 @@ import type {
   UtilitySchedule,
 } from './types';
 import {
+  LEGACY_PROPERTY_IMAGE_MAP,
   formatCurrency,
   formatRoleLabel,
   getDaysUntilDue,
@@ -44,6 +45,7 @@ import {
   isOwnerOrAdminRole,
   isStaffRole,
   normalizeEmail,
+  resolvePropertyImagePath,
   todayISO,
 } from './utils/format';
 import { showLocalNotification, syncNotificationPermission } from './utils/notifications';
@@ -160,6 +162,7 @@ export default function App() {
   const firstChatSnapshot = useRef(true);
   const activeTabRef = useRef<AppTab>('home');
   const linkedRecordIds = useRef<Set<string>>(new Set());
+  const migratedPropertyImageIds = useRef<Set<string>>(new Set());
   const autoAppliedScheduleIds = useRef<Set<string>>(new Set());
   const notifPrefsRef = useRef<NotificationPrefs>(notifPrefs);
 
@@ -371,7 +374,27 @@ export default function App() {
       unsubs.push(
         onSnapshot(
           query(collection(db, 'properties'), limit(50)),
-          (snap) => setProperties(snap.docs.map((d) => d.data() as Property)),
+          (snap) => {
+            const nextProperties = snap.docs.map((d) => {
+              const raw = d.data() as Property;
+              const mappedImage = LEGACY_PROPERTY_IMAGE_MAP[raw.imagePath];
+              if (mappedImage && !migratedPropertyImageIds.current.has(raw.id)) {
+                migratedPropertyImageIds.current.add(raw.id);
+                void updateDoc(doc(db, 'properties', raw.id), {
+                  imagePath: mappedImage,
+                  updatedAt: serverTimestamp(),
+                }).catch((err) => {
+                  migratedPropertyImageIds.current.delete(raw.id);
+                  console.error('Could not migrate legacy property image path:', err);
+                });
+              }
+              return {
+                ...raw,
+                imagePath: resolvePropertyImagePath(raw.imagePath),
+              };
+            });
+            setProperties(nextProperties);
+          },
           (error) => handleFirestoreError(error, OperationType.LIST, 'properties'),
         ),
       );
@@ -503,7 +526,12 @@ export default function App() {
       ids.map(async (pid) => {
         try {
           const snap = await getDoc(doc(db, 'properties', pid));
-          return snap.exists() ? (snap.data() as Property) : null;
+          return snap.exists()
+            ? {
+                ...(snap.data() as Property),
+                imagePath: resolvePropertyImagePath((snap.data() as Property).imagePath),
+              }
+            : null;
         } catch {
           return null;
         }

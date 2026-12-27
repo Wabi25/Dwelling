@@ -6,9 +6,13 @@ import { defineConfig } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
 
 export default defineConfig(() => {
+  const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, 'package.json'), 'utf8')) as {
+    version?: string;
+  };
+  const fallbackVersion = pkg.version && pkg.version !== '0.0.0' ? pkg.version : '1.1.0';
   return {
     define: {
-      __APP_VERSION__: JSON.stringify(process.env.VITE_APP_VERSION || '1.1.0'),
+      __APP_VERSION__: JSON.stringify(process.env.VITE_APP_VERSION || fallbackVersion),
     },
     plugins: [
       react(),
@@ -49,7 +53,7 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
-          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,jpg}'],
+          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,jpg,webp}'],
           maximumFileSizeToCacheInBytes: 4 * 1024 * 1024,
           runtimeCaching: [
             {

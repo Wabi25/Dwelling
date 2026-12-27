@@ -248,7 +248,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
       {/* Left architectural brand panel on desktop */}
       <div className="hidden lg:flex lg:col-span-6 xl:col-span-7 relative bg-[#0F3D21] overflow-hidden">
         <img
-          src="/src/assets/images/apartment_hero_1797812832928.jpg"
+          src="/src/assets/images/apartment_hero_1797812832928.webp"
           alt="Modern residential apartment building exterior"
           referrerPolicy="no-referrer"
           className="absolute inset-0 w-full h-full object-cover"

@@ -11,6 +11,7 @@ import {
   getEffectiveChargeStatus,
   isStaffRole,
   ordinalDay,
+  resolvePropertyImagePath,
   statusTextClass,
 } from '../utils/format';
 
@@ -166,7 +167,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
           <div className="md:col-span-5 relative rounded-2xl overflow-hidden bg-slate-900 min-h-[180px]">
             <img
-              src={properties[0]?.imagePath || '/src/assets/images/apartment_interior_1797812833961.jpg'}
+              src={resolvePropertyImagePath(
+                properties[0]?.imagePath,
+                '/src/assets/images/apartment_interior_1797812833961.webp',
+              )}
               alt={primaryLease ? primaryLease.propertyName : 'Modern apartment interior'}
               referrerPolicy="no-referrer"
               className="absolute inset-0 w-full h-full object-cover"
@@ -362,7 +366,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         <div className="bg-white border border-slate-200/80 rounded-2xl overflow-hidden lg:grid lg:grid-cols-12 items-stretch">
           <div className="lg:col-span-5 relative min-h-[200px]">
             <img
-              src="/src/assets/images/property_courtyard_1797812834389.jpg"
+              src="/src/assets/images/property_courtyard_1797812834389.webp"
               alt="Modern apartment courtyard entrance"
               referrerPolicy="no-referrer"
               className="w-full h-full object-cover"

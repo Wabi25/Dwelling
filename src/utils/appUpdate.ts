@@ -22,26 +22,45 @@ const NOTIFIED_KEY = 'dwelling_update_notified_version';
 const DISMISSED_KEY = 'dwelling_update_dismissed_version';
 const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 
-function parseVersion(v: string): number[] {
-  return v
-    .trim()
-    .replace(/^v/i, '')
-    .split(/[.+-]/)
-    .map((part) => {
-      const n = parseInt(part, 10);
-      return Number.isNaN(n) ? 0 : n;
-    });
+function parseSemver(v: string): { core: number[]; pre: string[] } {
+  const cleaned = v.trim().replace(/^v/i, '').split('+')[0];
+  const dashIdx = cleaned.indexOf('-');
+  const coreStr = dashIdx === -1 ? cleaned : cleaned.slice(0, dashIdx);
+  const preStr = dashIdx === -1 ? '' : cleaned.slice(dashIdx + 1);
+  const core = coreStr.split('.').map((part) => {
+    const n = parseInt(part, 10);
+    return Number.isNaN(n) ? 0 : n;
+  });
+  const pre = preStr ? preStr.split('.') : [];
+  return { core, pre };
 }
 
 export function isNewerVersion(latest: string, current: string): boolean {
-  const a = parseVersion(latest);
-  const b = parseVersion(current);
-  const len = Math.max(a.length, b.length, 3);
+  const a = parseSemver(latest);
+  const b = parseSemver(current);
+  const len = Math.max(a.core.length, b.core.length, 3);
   for (let i = 0; i < len; i++) {
-    const av = a[i] ?? 0;
-    const bv = b[i] ?? 0;
+    const av = a.core[i] ?? 0;
+    const bv = b.core[i] ?? 0;
     if (av > bv) return true;
     if (av < bv) return false;
+  }
+  if (a.pre.length === 0 && b.pre.length > 0) return true;
+  if (a.pre.length > 0 && b.pre.length === 0) return false;
+  const pLen = Math.max(a.pre.length, b.pre.length);
+  for (let i = 0; i < pLen; i++) {
+    const ap = a.pre[i];
+    const bp = b.pre[i];
+    if (ap === undefined) return false;
+    if (bp === undefined) return true;
+    const an = /^\d+$/.test(ap) ? parseInt(ap, 10) : null;
+    const bn = /^\d+$/.test(bp) ? parseInt(bp, 10) : null;
+    if (an !== null && bn !== null) {
+      if (an > bn) return true;
+      if (an < bn) return false;
+    } else if (ap !== bp) {
+      return ap > bp;
+    }
   }
   return false;
 }

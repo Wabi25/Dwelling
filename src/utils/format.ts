@@ -30,10 +30,27 @@ export const PAYMENT_METHODS: { value: PaymentMethod; label: string }[] = [
 ];
 
 export const PROPERTY_IMAGES = [
-  '/src/assets/images/apartment_hero_1797812832928.jpg',
-  '/src/assets/images/property_courtyard_1797812834389.jpg',
-  '/src/assets/images/apartment_interior_1797812833961.jpg',
+  '/src/assets/images/apartment_hero_1797812832928.webp',
+  '/src/assets/images/property_courtyard_1797812834389.webp',
+  '/src/assets/images/apartment_interior_1797812833961.webp',
 ];
+
+export const LEGACY_PROPERTY_IMAGE_MAP: Record<string, string> = {
+  '/src/assets/images/apartment_hero_1797812832928.jpg':
+    '/src/assets/images/apartment_hero_1797812832928.webp',
+  '/src/assets/images/property_courtyard_1797812834389.jpg':
+    '/src/assets/images/property_courtyard_1797812834389.webp',
+  '/src/assets/images/apartment_interior_1797812833961.jpg':
+    '/src/assets/images/apartment_interior_1797812833961.webp',
+};
+
+export function resolvePropertyImagePath(
+  imagePath?: string,
+  fallback: string = PROPERTY_IMAGES[0],
+): string {
+  if (!imagePath) return fallback;
+  return LEGACY_PROPERTY_IMAGE_MAP[imagePath] || imagePath;
+}
 
 export function formatCurrency(amount: number, currency = 'PHP'): string {
   try {

@@ -1,7 +1,7 @@
 import React from 'react';
 import { Building2, Edit3, Plus, Trash2, UserPlus, Zap } from 'lucide-react';
 import type { Lease, Property } from '../types';
-import { formatCurrency, ordinalDay } from '../utils/format';
+import { formatCurrency, ordinalDay, resolvePropertyImagePath } from '../utils/format';
 
 interface PropertiesViewProps {
   properties: Property[];
@@ -78,7 +78,7 @@ export const PropertiesView: React.FC<PropertiesViewProps> = ({
                 <div className="lg:grid lg:grid-cols-12 items-stretch border-b border-slate-100">
                   <div className="lg:col-span-4 aspect-[16/9] lg:aspect-auto relative bg-slate-100">
                     <img
-                      src={prop.imagePath || '/src/assets/images/apartment_hero_1797812832928.jpg'}
+                      src={resolvePropertyImagePath(prop.imagePath)}
                       alt={prop.name}
                       referrerPolicy="no-referrer"
                       className="w-full h-full object-cover"

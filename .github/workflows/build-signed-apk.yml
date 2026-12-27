@@ -36,6 +36,33 @@ jobs:
           echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
           yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
 
+      - name: Resolve version & build metadata
+        run: |
+          PKG_VER="$(node -p "require('./package.json').version")"
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            if ! [[ "${GITHUB_REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "ERROR: Release tag '${GITHUB_REF_NAME}' must use lowercase 'v' followed by semver (e.g., v1.2.0)."
+              exit 1
+            fi
+            APP_VER="${GITHUB_REF_NAME#v}"
+            if [ "${APP_VER}" != "${PKG_VER}" ]; then
+              echo "::warning::Tag version (${APP_VER}) differs from package.json version (${PKG_VER}). Using tag version for APK & app."
+            fi
+          else
+            APP_VER="${PKG_VER}-run.${{ github.run_number }}"
+          fi
+          APK_NAME="Dwelling-v${APP_VER}.apk"
+          # Monotonic versionCode: UTC seconds since 2025-01-01T00:00:00Z (stays < 2^31-1 until year 2093).
+          VERSION_CODE=$(( $(date -u +%s) - 1735689600 ))
+          if [ "${VERSION_CODE}" -le 0 ] || [ "${VERSION_CODE}" -ge 2147483647 ]; then
+            echo "ERROR: Computed versionCode ${VERSION_CODE} is out of valid Android range."
+            exit 1
+          fi
+          echo "APP_VER=${APP_VER}" >> "$GITHUB_ENV"
+          echo "APK_NAME=${APK_NAME}" >> "$GITHUB_ENV"
+          echo "VERSION_CODE=${VERSION_CODE}" >> "$GITHUB_ENV"
+          echo "Building ${APK_NAME} (versionName=${APP_VER}, versionCode=${VERSION_CODE})"
+
       - name: Install dependencies & build web app
         run: |
           if [ -f package-lock.json ]; then
@@ -43,22 +70,39 @@ jobs:
           else
             npm install --legacy-peer-deps
           fi
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            APP_VER="${GITHUB_REF_NAME#v}"
-          else
-            APP_VER="1.1.${{ github.run_number }}"
-          fi
-          echo "APP_VER=$APP_VER" >> "$GITHUB_ENV"
-          VITE_APP_VERSION="$APP_VER" npm run build
+          VITE_APP_VERSION="${APP_VER}" npm run build
 
       - name: Initialize Capacitor Android project
         run: |
-          npm install --no-save --legacy-peer-deps @capacitor/core @capacitor/cli @capacitor/android @capacitor/local-notifications
           npx cap add android
           npx cap sync android
+
+          PLUGINS_JSON="android/app/src/main/assets/capacitor.plugins.json"
+          if [ ! -f "$PLUGINS_JSON" ] || ! grep -q "LocalNotifications" "$PLUGINS_JSON"; then
+            echo "ERROR: $PLUGINS_JSON is missing @capacitor/local-notifications!"
+            cat "$PLUGINS_JSON" 2>/dev/null || true
+            exit 1
+          fi
+          echo "Verified Capacitor plugins manifest:"
+          cat "$PLUGINS_JSON"
+
           MANIFEST="android/app/src/main/AndroidManifest.xml"
-          if [ -f "$MANIFEST" ] && ! grep -q "POST_NOTIFICATIONS" "$MANIFEST"; then
+          if [ ! -f "$MANIFEST" ]; then
+            echo "ERROR: $MANIFEST not found."
+            exit 1
+          fi
+          if ! grep -q "POST_NOTIFICATIONS" "$MANIFEST"; then
             sed -i 's|<application|<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n    <application|' "$MANIFEST"
+          fi
+          if grep -q 'android:allowBackup="true"' "$MANIFEST"; then
+            sed -i 's|android:allowBackup="true"|android:allowBackup="false"|g' "$MANIFEST"
+          elif ! grep -q 'android:allowBackup=' "$MANIFEST"; then
+            sed -i 's|<application|<application\n        android:allowBackup="false"|' "$MANIFEST"
+          fi
+          if ! grep -q 'android:allowBackup="false"' "$MANIFEST"; then
+            echo "ERROR: Failed to enforce android:allowBackup=\"false\" in $MANIFEST."
+            cat "$MANIFEST"
+            exit 1
           fi
 
       - name: Configure app icon & version
@@ -77,8 +121,13 @@ jobs:
               cp public/pwa-maskable-512x512.png "$dir/ic_launcher_round.png"
             done
           fi
-          sed -i "s/versionCode [0-9]\+/versionCode ${{ github.run_number }}/" android/app/build.gradle
-          sed -i "s/versionName \"[^\"]*\"/versionName \"${APP_VER}\"/" android/app/build.gradle
+          GRADLE_FILE="android/app/build.gradle"
+          sed -i -E "s/versionCode[[:space:]]*=?[[:space:]]*[0-9]+/versionCode ${VERSION_CODE}/" "$GRADLE_FILE"
+          sed -i -E "s/versionName[[:space:]]*=?[[:space:]]*\"[^\"]*\"/versionName \"${APP_VER}\"/" "$GRADLE_FILE"
+          if ! grep -q "versionCode ${VERSION_CODE}" "$GRADLE_FILE" || ! grep -q "versionName \"${APP_VER}\"" "$GRADLE_FILE"; then
+            echo "ERROR: Failed to apply versionCode/versionName to $GRADLE_FILE."
+            exit 1
+          fi
 
       - name: Decode signing keystore & build signed APK
         env:
@@ -97,19 +146,28 @@ jobs:
           cd android
           chmod +x gradlew
           ./gradlew assembleRelease --no-daemon
-          mv app/build/outputs/apk/release/app-release.apk ../Dwelling-release.apk
-          rm -f app/release.keystore
+          cd ..
+          cp android/app/build/outputs/apk/release/app-release.apk "${APK_NAME}"
+          rm -f android/app/release.keystore
+
+          echo "Verifying assets/capacitor.plugins.json inside ${APK_NAME}:"
+          APK_PLUGINS="$(unzip -p "${APK_NAME}" assets/capacitor.plugins.json)"
+          echo "${APK_PLUGINS}"
+          if ! echo "${APK_PLUGINS}" | grep -q "LocalNotifications"; then
+            echo "ERROR: ${APK_NAME} is missing LocalNotifications in assets/capacitor.plugins.json!"
+            exit 1
+          fi
 
       - name: Upload signed APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Dwelling-release-apk
-          path: Dwelling-release.apk
+          name: Dwelling-v${{ env.APP_VER }}-apk
+          path: ${{ env.APK_NAME }}
 
       - name: Publish GitHub Release (on version tags)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: Dwelling-release.apk
+          files: ${{ env.APK_NAME }}
           name: Dwelling ${{ github.ref_name }}
-          body: Download `Dwelling-release.apk` below to install on Android.
+          body: Download `${{ env.APK_NAME }}` below to install on Android.

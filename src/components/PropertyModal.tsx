@@ -3,7 +3,14 @@ import { doc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
 import { Trash2 } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import { SCHEMA_LIMITS, type Property, type UserProfile } from '../types';
-import { CURRENCIES, PROPERTY_IMAGES, clampStr, generateSafeId, isOwnerOrAdminRole } from '../utils/format';
+import {
+  CURRENCIES,
+  PROPERTY_IMAGES,
+  clampStr,
+  generateSafeId,
+  isOwnerOrAdminRole,
+  resolvePropertyImagePath,
+} from '../utils/format';
 import { BottomSheet } from './BottomSheet';
 
 interface PropertyModalProps {
@@ -41,7 +48,7 @@ export const PropertyModal: React.FC<PropertyModalProps> = ({
       setTotalUnits(String(existing.totalUnits));
       setCurrency(existing.currency);
       setPaymentInstructions(existing.paymentInstructions);
-      setImagePath(existing.imagePath || PROPERTY_IMAGES[0]);
+      setImagePath(resolvePropertyImagePath(existing.imagePath));
     } else {
       setName('');
       setAddress('');

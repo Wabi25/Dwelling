@@ -1,23 +1,13 @@
-interface NativeLocalNotificationsPlugin {
-  checkPermissions?: () => Promise<{ display?: string }>;
-  requestPermissions?: () => Promise<{ display?: string }>;
-  schedule?: (options: {
-    notifications: Array<{
-      id: number;
-      title: string;
-      body: string;
-      schedule?: { at: Date };
-      extra?: Record<string, string>;
-    }>;
-  }) => Promise<void>;
-}
+import { Capacitor } from '@capacitor/core';
+import { LocalNotifications } from '@capacitor/local-notifications';
 
-function getNativeNotificationsPlugin(): NativeLocalNotificationsPlugin | null {
-  if (typeof window === 'undefined') return null;
-  const cap = (window as unknown as {
-    Capacitor?: { Plugins?: { LocalNotifications?: NativeLocalNotificationsPlugin } };
-  }).Capacitor;
-  return cap?.Plugins?.LocalNotifications ?? null;
+function isNativeLocalNotificationsAvailable(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return Capacitor.isNativePlatform() && Capacitor.isPluginAvailable('LocalNotifications');
+  } catch {
+    return false;
+  }
 }
 
 export function canUseBrowserNotifications(): boolean {
@@ -25,28 +15,34 @@ export function canUseBrowserNotifications(): boolean {
 }
 
 export function canUseAnyNotifications(): boolean {
-  return Boolean(getNativeNotificationsPlugin()) || canUseBrowserNotifications();
+  return isNativeLocalNotificationsAvailable() || canUseBrowserNotifications();
 }
 
 export function getNotificationPermission(): NotificationPermission | 'unsupported' {
-  if (getNativeNotificationsPlugin()) {
-    // Synchronous fallback; async check is performed when requesting
-    return typeof localStorage !== 'undefined' && localStorage.getItem('dwelling_native_notif_perm') === 'granted'
-      ? 'granted'
-      : 'default';
+  if (isNativeLocalNotificationsAvailable()) {
+    try {
+      const cached = localStorage.getItem('dwelling_native_notif_perm');
+      if (cached === 'granted' || cached === 'denied') return cached;
+      return 'default';
+    } catch {
+      return 'default';
+    }
   }
   if (!canUseBrowserNotifications()) return 'unsupported';
   return Notification.permission;
 }
 
 export async function syncNotificationPermission(): Promise<NotificationPermission | 'unsupported'> {
-  const native = getNativeNotificationsPlugin();
-  if (native?.checkPermissions) {
+  if (isNativeLocalNotificationsAvailable()) {
     try {
-      const res = await native.checkPermissions();
+      const res = await LocalNotifications.checkPermissions();
       const mapped: NotificationPermission =
         res.display === 'granted' ? 'granted' : res.display === 'denied' ? 'denied' : 'default';
-      localStorage.setItem('dwelling_native_notif_perm', mapped);
+      try {
+        localStorage.setItem('dwelling_native_notif_perm', mapped);
+      } catch {
+        // ignore storage errors
+      }
       return mapped;
     } catch {
       return 'default';
@@ -56,13 +52,16 @@ export async function syncNotificationPermission(): Promise<NotificationPermissi
 }
 
 export async function requestNotificationPermission(): Promise<NotificationPermission | 'unsupported'> {
-  const native = getNativeNotificationsPlugin();
-  if (native?.requestPermissions) {
+  if (isNativeLocalNotificationsAvailable()) {
     try {
-      const res = await native.requestPermissions();
+      const res = await LocalNotifications.requestPermissions();
       const mapped: NotificationPermission =
         res.display === 'granted' ? 'granted' : res.display === 'denied' ? 'denied' : 'default';
-      localStorage.setItem('dwelling_native_notif_perm', mapped);
+      try {
+        localStorage.setItem('dwelling_native_notif_perm', mapped);
+      } catch {
+        // ignore storage errors
+      }
       return mapped;
     } catch {
       return 'default';
@@ -86,10 +85,9 @@ function hashTagToId(tag?: string): number {
 }
 
 export function showLocalNotification(title: string, body: string, tag?: string): void {
-  const native = getNativeNotificationsPlugin();
-  if (native?.schedule) {
+  if (isNativeLocalNotificationsAvailable()) {
     try {
-      void native.schedule({
+      void LocalNotifications.schedule({
         notifications: [
           {
             id: hashTagToId(tag),

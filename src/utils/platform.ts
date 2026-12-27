@@ -1,13 +1,11 @@
+import { Capacitor } from '@capacitor/core';
+
 export function isNativeApp(): boolean {
   if (typeof window === 'undefined') return false;
-  const cap = (window as unknown as {
-    Capacitor?: { isNativePlatform?: () => boolean; getPlatform?: () => string };
-  }).Capacitor;
-  if (typeof cap?.isNativePlatform === 'function' && cap.isNativePlatform()) {
-    return true;
+  try {
+    if (Capacitor.isNativePlatform()) return true;
+    return Capacitor.getPlatform() !== 'web';
+  } catch {
+    return false;
   }
-  if (typeof cap?.getPlatform === 'function' && cap.getPlatform() !== 'web') {
-    return true;
-  }
-  return false;
 }
