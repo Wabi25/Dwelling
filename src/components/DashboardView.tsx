@@ -1,14 +1,26 @@
 import React from 'react';
 import { format } from 'date-fns';
 import { BellRing, Building2, CalendarClock, ChevronRight, Plus, Receipt, Upload, Zap } from 'lucide-react';
-import type { AppTab, Charge, Lease, Payment, Property, UserProfile, UtilitySchedule } from '../types';
+import type {
+  AppTab,
+  Charge,
+  Lease,
+  Payment,
+  PortfolioTotals,
+  Property,
+  UserProfile,
+  UtilitySchedule,
+} from '../types';
 import {
   formatCurrency,
   formatDueSummary,
   formatRoleLabel,
   formatStatusLabel,
+  getChargeAmountPaid,
+  getChargeBalance,
   getDaysUntilDue,
   getEffectiveChargeStatus,
+  isOpenChargeStatus,
   isStaffRole,
   ordinalDay,
   resolvePropertyImagePath,
@@ -21,6 +33,9 @@ interface DashboardViewProps {
   leases: Lease[];
   charges: Charge[];
   payments: Payment[];
+  upcomingChargesPreview?: Charge[];
+  pendingPaymentsPreview?: Payment[];
+  totals?: PortfolioTotals;
   utilitySchedules?: UtilitySchedule[];
   canAddProperty?: boolean;
   onNavigate: (tab: AppTab) => void;
@@ -42,6 +57,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   leases,
   charges,
   payments,
+  upcomingChargesPreview,
+  pendingPaymentsPreview,
+  totals,
   utilitySchedules = [],
   canAddProperty = true,
   onNavigate,
@@ -59,20 +77,32 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const isStaff = isStaffRole(currentUser.role);
   const defaultCurrency = properties[0]?.currency || leases[0]?.currency || 'PHP';
 
+  const sourceCharges = upcomingChargesPreview ?? charges;
   const normalizedCharges = charges.map((c) => ({ ...c, effStatus: getEffectiveChargeStatus(c) }));
-  const outstanding = normalizedCharges.filter(
-    (c) => c.effStatus === 'unpaid' || c.effStatus === 'overdue' || c.effStatus === 'rejected',
-  );
-  const overdueCharges = normalizedCharges.filter((c) => c.effStatus === 'overdue');
-  const pendingPayments = payments.filter((p) => p.status === 'pending');
-  const collectedTotal = normalizedCharges
-    .filter((c) => c.effStatus === 'paid')
-    .reduce((sum, c) => sum + c.amount, 0);
-  const outstandingTotal = outstanding.reduce((sum, c) => sum + c.amount, 0);
+  const outstandingFallback = normalizedCharges.filter((c) => isOpenChargeStatus(c.effStatus));
+  const overdueFallbackCount = normalizedCharges.filter((c) => c.effStatus === 'overdue').length;
+  const pendingPayments = pendingPaymentsPreview ?? payments.filter((p) => p.status === 'pending');
+
+  const collectedFallback = normalizedCharges.reduce((sum, c) => sum + getChargeAmountPaid(c), 0);
+  const outstandingFallbackTotal = outstandingFallback.reduce((sum, c) => sum + getChargeBalance(c), 0);
+  const totalBilledFallback = normalizedCharges.reduce((sum, c) => sum + c.amount, 0);
+  const advanceCreditFallback = leases.reduce((sum, l) => sum + (l.creditBalance || 0), 0);
+
+  const hasServerTotals = !!totals?.loaded;
+  const collectedTotal = hasServerTotals ? totals.totalCollected : collectedFallback;
+  const outstandingTotal = hasServerTotals ? totals.totalOutstanding : outstandingFallbackTotal;
+  const totalBilled = hasServerTotals ? totals.totalBilled : totalBilledFallback;
+  const totalAdvanceCredit = hasServerTotals ? totals.totalAdvanceCredit : advanceCreditFallback;
+  const openCount = hasServerTotals ? totals.openChargesCount : outstandingFallback.length;
+  const overdueCount = hasServerTotals ? totals.overdueChargesCount : overdueFallbackCount;
+  const pendingCount = hasServerTotals ? totals.pendingPaymentsCount : pendingPayments.length;
+  const partialCount = hasServerTotals
+    ? totals.partiallyPaidCount
+    : normalizedCharges.filter((c) => c.effStatus === 'partially_paid').length;
+
   const activeLeaseCount = leases.filter((l) => l.status !== 'ended').length;
   const totalUnits = properties.reduce((sum, p) => sum + (p.totalUnits || 0), 0);
   const occupancyPct = totalUnits > 0 ? Math.min(100, Math.round((activeLeaseCount / totalUnits) * 100)) : 0;
-  const totalBilled = normalizedCharges.reduce((sum, c) => sum + c.amount, 0);
   const collectionPct = totalBilled > 0 ? Math.min(100, Math.round((collectedTotal / totalBilled) * 100)) : 0;
 
   const currentMonthKey = format(new Date(), 'yyyy-MM');
@@ -88,7 +118,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     (s) => s.enabled && s.defaultTotalAmount > 0 && s.lastAppliedMonth !== currentMonthKey,
   );
 
-  const upcomingCharges = [...outstanding]
+  const upcomingCharges = sourceCharges
+    .map((c) => ({ ...c, effStatus: getEffectiveChargeStatus(c) }))
+    .filter((c) => isOpenChargeStatus(c.effStatus))
     .sort((a, b) => a.dueDate.localeCompare(b.dueDate))
     .slice(0, 6);
 
@@ -138,12 +170,20 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 {formatCurrency(outstandingTotal, nextCharge?.currency || defaultCurrency)}
               </p>
               <p className="mt-2 text-sm text-slate-600">
-                {outstanding.length === 0
+                {openCount === 0
                   ? 'You are all caught up. No unpaid rent or charges right now.'
-                  : `${outstanding.length} unpaid ${outstanding.length === 1 ? 'bill' : 'bills'}${
-                      nextCharge ? ` · Next due ${formatDueSummary(nextCharge.dueDate)}` : ''
-                    }`}
+                  : `${openCount} open ${openCount === 1 ? 'bill' : 'bills'}${
+                      partialCount > 0 ? ` (${partialCount} partially paid)` : ''
+                    }${nextCharge ? ` · Next due ${formatDueSummary(nextCharge.dueDate)}` : ''}`}
               </p>
+              {totalAdvanceCredit > 0 && (
+                <p className="mt-2 text-xs font-medium text-[#166534]">
+                  Advance credit balance:{' '}
+                  <span className="font-mono tabular-nums">
+                    {formatCurrency(totalAdvanceCredit, primaryLease?.currency || defaultCurrency)}
+                  </span>
+                </p>
+              )}
             </div>
             {primaryLease && (
               <div className="mt-6 pt-4 border-t border-slate-100 flex flex-wrap items-center gap-x-5 gap-y-2 text-sm text-slate-600">
@@ -220,35 +260,44 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
           ) : (
             <div className="divide-y divide-slate-100">
-              {upcomingCharges.map((charge) => (
-                <div
-                  key={charge.id}
-                  className="px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-                >
-                  <div className="min-w-0">
-                    <p className="font-medium text-slate-900 truncate">{charge.title}</p>
-                    <p className="mt-0.5 text-xs text-slate-500">
-                      <span>{charge.unitLabel}</span>
-                      <span aria-hidden="true"> · </span>
-                      <span className={statusTextClass(charge.effStatus)}>{formatStatusLabel(charge.effStatus)}</span>
-                      <span aria-hidden="true"> · </span>
-                      <span>{formatDueSummary(charge.dueDate)}</span>
-                    </p>
+              {upcomingCharges.map((charge) => {
+                const paid = getChargeAmountPaid(charge);
+                const balance = getChargeBalance(charge);
+                return (
+                  <div
+                    key={charge.id}
+                    className="px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0">
+                      <p className="font-medium text-slate-900 truncate">{charge.title}</p>
+                      <p className="mt-0.5 text-xs text-slate-500">
+                        <span>{charge.unitLabel}</span>
+                        <span aria-hidden="true"> · </span>
+                        <span className={statusTextClass(charge.effStatus)}>{formatStatusLabel(charge.effStatus)}</span>
+                        <span aria-hidden="true"> · </span>
+                        <span>{formatDueSummary(charge.dueDate)}</span>
+                      </p>
+                      {paid > 0 && balance > 0 && (
+                        <p className="mt-0.5 text-[11px] font-mono text-[#0369A1] tabular-nums">
+                          Paid {formatCurrency(paid, charge.currency)} of {formatCurrency(charge.amount, charge.currency)}
+                        </p>
+                      )}
+                    </div>
+                    <div className="flex items-center justify-between sm:justify-end gap-4 shrink-0">
+                      <span className="font-mono text-sm font-semibold text-slate-900 tabular-nums">
+                        {formatCurrency(balance, charge.currency)}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => onUploadProof(charge)}
+                        className="min-h-[40px] px-3.5 rounded-xl bg-[#14532D] text-white text-xs font-medium hover:bg-[#166534] transition-colors cursor-pointer"
+                      >
+                        Upload Proof
+                      </button>
+                    </div>
                   </div>
-                  <div className="flex items-center justify-between sm:justify-end gap-4 shrink-0">
-                    <span className="font-mono text-sm font-semibold text-slate-900 tabular-nums">
-                      {formatCurrency(charge.amount, charge.currency)}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => onUploadProof(charge)}
-                      className="min-h-[40px] px-3.5 rounded-xl bg-[#14532D] text-white text-xs font-medium hover:bg-[#166534] transition-colors cursor-pointer"
-                    >
-                      Upload Proof
-                    </button>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </section>
@@ -408,10 +457,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             >
               <p className="text-xs sm:text-sm text-slate-500">Proofs to verify</p>
               <p className="mt-2 font-mono text-2xl sm:text-3xl font-semibold text-slate-900 tabular-nums">
-                {pendingPayments.length}
+                {pendingCount}
               </p>
-              <p className={`mt-1 text-xs ${pendingPayments.length > 0 ? 'text-[#B45309] font-medium' : 'text-slate-500'}`}>
-                {pendingPayments.length > 0 ? 'Awaiting review' : 'All reviewed'}
+              <p className={`mt-1 text-xs ${pendingCount > 0 ? 'text-[#B45309] font-medium' : 'text-slate-500'}`}>
+                {pendingCount > 0 ? 'Awaiting review' : 'All reviewed'}
               </p>
             </button>
 
@@ -424,7 +473,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               <p className="mt-2 font-mono text-xl sm:text-2xl font-semibold text-slate-900 tabular-nums truncate">
                 {formatCurrency(outstandingTotal, defaultCurrency)}
               </p>
-              <p className="mt-1 text-xs text-slate-500">{outstanding.length} open bills</p>
+              <p className="mt-1 text-xs text-slate-500">
+                {openCount} open bills{partialCount > 0 ? ` · ${partialCount} partial` : ''}
+              </p>
             </button>
 
             <button
@@ -434,10 +485,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             >
               <p className="text-xs sm:text-sm text-slate-500">Overdue bills</p>
               <p className="mt-2 font-mono text-2xl sm:text-3xl font-semibold text-slate-900 tabular-nums">
-                {overdueCharges.length}
+                {overdueCount}
               </p>
-              <p className={`mt-1 text-xs ${overdueCharges.length > 0 ? 'text-[#B91C1C] font-medium' : 'text-slate-500'}`}>
-                {overdueCharges.length > 0 ? 'Send reminders' : 'None overdue'}
+              <p className={`mt-1 text-xs ${overdueCount > 0 ? 'text-[#B91C1C] font-medium' : 'text-slate-500'}`}>
+                {overdueCount > 0 ? 'Send reminders' : 'None overdue'}
               </p>
             </button>
 
@@ -450,7 +501,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               <p className="mt-2 font-mono text-xl sm:text-2xl font-semibold text-[#166534] tabular-nums truncate">
                 {formatCurrency(collectedTotal, defaultCurrency)}
               </p>
-              <p className="mt-1 text-xs text-slate-500">Total collected</p>
+              <p className="mt-1 text-xs text-slate-500 truncate">
+                {totalAdvanceCredit > 0
+                  ? `+${formatCurrency(totalAdvanceCredit, defaultCurrency)} advance credit`
+                  : `of ${formatCurrency(totalBilled, defaultCurrency)} billed`}
+              </p>
             </button>
           </div>
 
@@ -613,38 +668,49 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 </div>
               ) : (
                 <div className="divide-y divide-slate-100">
-                  {upcomingCharges.slice(0, 5).map((charge) => (
-                    <div key={charge.id} className="px-5 py-3.5 flex items-center justify-between gap-3">
-                      <div className="min-w-0">
-                        <p className="text-sm font-medium text-slate-900 truncate">
-                          {charge.unitLabel} · {charge.title}
-                        </p>
-                        <p className="mt-0.5 text-xs text-slate-500 truncate">
-                          <span>{charge.tenantName}</span>
-                          <span aria-hidden="true"> · </span>
-                          <span className={statusTextClass(charge.effStatus)}>
-                            {formatDueSummary(charge.dueDate)}
+                  {upcomingCharges.slice(0, 5).map((charge) => {
+                    const paid = getChargeAmountPaid(charge);
+                    const balance = getChargeBalance(charge);
+                    return (
+                      <div key={charge.id} className="px-5 py-3.5 flex items-center justify-between gap-3">
+                        <div className="min-w-0">
+                          <p className="text-sm font-medium text-slate-900 truncate">
+                            {charge.unitLabel} · {charge.title}
+                          </p>
+                          <p className="mt-0.5 text-xs text-slate-500 truncate">
+                            <span>{charge.tenantName}</span>
+                            <span aria-hidden="true"> · </span>
+                            <span className={statusTextClass(charge.effStatus)}>
+                              {charge.effStatus === 'partially_paid'
+                                ? `Partially paid · ${formatDueSummary(charge.dueDate)}`
+                                : formatDueSummary(charge.dueDate)}
+                            </span>
+                          </p>
+                          {paid > 0 && balance > 0 && (
+                            <p className="mt-0.5 text-[11px] font-mono text-[#0369A1] tabular-nums truncate">
+                              Paid {formatCurrency(paid, charge.currency)} of {formatCurrency(charge.amount, charge.currency)}
+                            </p>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="font-mono text-sm font-semibold text-slate-900 tabular-nums">
+                            {formatCurrency(balance, charge.currency)}
                           </span>
-                        </p>
+                          {charge.tenantUid && (
+                            <button
+                              type="button"
+                              onClick={() => onSendReminder(charge)}
+                              className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-lg text-slate-500 hover:text-[#14532D] hover:bg-[#F0FDF4] cursor-pointer"
+                              title="Send payment reminder"
+                              aria-label={`Remind ${charge.tenantName}`}
+                            >
+                              <BellRing className="w-4 h-4" />
+                            </button>
+                          )}
+                        </div>
                       </div>
-                      <div className="flex items-center gap-2 shrink-0">
-                        <span className="font-mono text-sm font-semibold text-slate-900 tabular-nums">
-                          {formatCurrency(charge.amount, charge.currency)}
-                        </span>
-                        {charge.tenantUid && (
-                          <button
-                            type="button"
-                            onClick={() => onSendReminder(charge)}
-                            className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-lg text-slate-500 hover:text-[#14532D] hover:bg-[#F0FDF4] cursor-pointer"
-                            title="Send payment reminder"
-                            aria-label={`Remind ${charge.tenantName}`}
-                          >
-                            <BellRing className="w-4 h-4" />
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </section>

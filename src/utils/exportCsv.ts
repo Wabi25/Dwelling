@@ -1,5 +1,12 @@
 import type { Charge, Payment } from '../types';
-import { formatCategoryLabel, formatMethodLabel, getEffectiveChargeStatus } from './format';
+import {
+  formatCategoryLabel,
+  formatMethodLabel,
+  formatStatusLabel,
+  getChargeAmountPaid,
+  getChargeBalance,
+  getEffectiveChargeStatus,
+} from './format';
 
 function escapeCsvCell(value: string | number | null | undefined): string {
   const str = String(value ?? '');
@@ -31,25 +38,33 @@ export function exportChargesToCsv(charges: Charge[], filename = 'dwelling-bills
     'Email',
     'Bill Title',
     'Category',
-    'Amount',
+    'Amount Billed',
+    'Amount Paid',
+    'Balance',
     'Currency',
     'Due Date',
     'Status',
     'Remarks',
   ];
-  const rows = charges.map((c) => [
-    c.propertyName,
-    c.unitLabel,
-    c.tenantName,
-    c.tenantEmail,
-    c.title,
-    formatCategoryLabel(c.category),
-    c.amount.toFixed(2),
-    c.currency,
-    c.dueDate,
-    getEffectiveChargeStatus(c),
-    c.notes,
-  ]);
+  const rows = charges.map((c) => {
+    const paid = getChargeAmountPaid(c);
+    const balance = getChargeBalance(c);
+    return [
+      c.propertyName,
+      c.unitLabel,
+      c.tenantName,
+      c.tenantEmail,
+      c.title,
+      formatCategoryLabel(c.category),
+      c.amount.toFixed(2),
+      paid.toFixed(2),
+      balance.toFixed(2),
+      c.currency,
+      c.dueDate,
+      formatStatusLabel(getEffectiveChargeStatus(c)),
+      c.notes,
+    ];
+  });
   downloadCsv(filename, [header, ...rows]);
 }
 
@@ -59,7 +74,9 @@ export function exportPaymentsToCsv(payments: Payment[], filename = 'dwelling-pa
     'Unit',
     'Tenant',
     'Bill Title',
-    'Amount',
+    'Amount Submitted',
+    'Applied Amount',
+    'Advance Credit',
     'Currency',
     'Method',
     'Reference No.',
@@ -69,20 +86,31 @@ export function exportPaymentsToCsv(payments: Payment[], filename = 'dwelling-pa
     'Reviewed By',
     'Remarks / Note',
   ];
-  const rows = payments.map((p) => [
-    p.propertyName,
-    p.unitLabel,
-    p.tenantName,
-    p.chargeTitle,
-    p.amount.toFixed(2),
-    p.currency,
-    formatMethodLabel(p.method),
-    p.referenceNumber,
-    p.paidDate,
-    p.status,
-    p.proofUrl || p.hasInlineProof ? 'Yes' : 'No (Manual)',
-    p.reviewedByName,
-    p.tenantNote || p.rejectionReason,
-  ]);
+  const rows = payments.map((p) => {
+    const credit = typeof p.creditAmount === 'number' ? p.creditAmount : 0;
+    const applied =
+      typeof p.appliedAmount === 'number'
+        ? p.appliedAmount
+        : p.status === 'accepted'
+          ? Math.max(0, p.amount - credit)
+          : 0;
+    return [
+      p.propertyName,
+      p.unitLabel,
+      p.tenantName,
+      p.chargeTitle,
+      p.amount.toFixed(2),
+      applied.toFixed(2),
+      credit.toFixed(2),
+      p.currency,
+      formatMethodLabel(p.method),
+      p.referenceNumber,
+      p.paidDate,
+      p.status,
+      p.proofUrl || p.hasInlineProof ? 'Yes' : 'No (Manual)',
+      p.reviewedByName,
+      p.tenantNote || p.rejectionReason,
+    ];
+  });
   downloadCsv(filename, [header, ...rows]);
 }

@@ -210,6 +210,14 @@ export const PropertiesView: React.FC<PropertiesViewProps> = ({
                                 <span>{lease.tenantPhone}</span>
                               </>
                             )}
+                            {typeof lease.creditBalance === 'number' && lease.creditBalance > 0 && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="text-[#166534] font-medium">
+                                  Credit: {formatCurrency(lease.creditBalance, lease.currency)}
+                                </span>
+                              </>
+                            )}
                           </p>
                         </div>
 

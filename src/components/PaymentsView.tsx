@@ -1,24 +1,41 @@
 import React, { useMemo, useState } from 'react';
 import { ChevronRight, Download, FileImage } from 'lucide-react';
-import type { Payment, PaymentStatus, UserProfile } from '../types';
+import type { Payment, PaymentFilterKey, UserProfile } from '../types';
 import { formatCurrency, formatMethodLabel, formatShortDate, isStaffRole } from '../utils/format';
 import { exportPaymentsToCsv } from '../utils/exportCsv';
 
 interface PaymentsViewProps {
   currentUser: UserProfile;
   payments: Payment[];
+  filter?: PaymentFilterKey;
+  onFilterChange?: (next: PaymentFilterKey) => void;
+  counts?: { pending: number; accepted: number; rejected: number; all?: number };
+  hasMore?: boolean;
+  loadingMore?: boolean;
+  onLoadMore?: () => void;
+  totalMatchingCount?: number;
   onInspectPayment: (payment: Payment) => void;
 }
-
-type TabFilter = 'all' | PaymentStatus;
 
 export const PaymentsView: React.FC<PaymentsViewProps> = ({
   currentUser,
   payments,
+  filter: controlledFilter,
+  onFilterChange,
+  counts: providedCounts,
+  hasMore = false,
+  loadingMore = false,
+  onLoadMore,
+  totalMatchingCount,
   onInspectPayment,
 }) => {
   const isStaff = isStaffRole(currentUser.role);
-  const [filter, setFilter] = useState<TabFilter>(isStaff ? 'pending' : 'all');
+  const [localFilter, setLocalFilter] = useState<PaymentFilterKey>(isStaff ? 'pending' : 'all');
+  const filter = controlledFilter ?? localFilter;
+  const setFilter = (next: PaymentFilterKey) => {
+    if (onFilterChange) onFilterChange(next);
+    else setLocalFilter(next);
+  };
 
   const filtered = useMemo(
     () =>
@@ -29,12 +46,13 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
   );
 
   const counts = useMemo(
-    () => ({
-      pending: payments.filter((p) => p.status === 'pending').length,
-      accepted: payments.filter((p) => p.status === 'accepted').length,
-      rejected: payments.filter((p) => p.status === 'rejected').length,
-    }),
-    [payments],
+    () =>
+      providedCounts ?? {
+        pending: payments.filter((p) => p.status === 'pending').length,
+        accepted: payments.filter((p) => p.status === 'accepted').length,
+        rejected: payments.filter((p) => p.status === 'rejected').length,
+      },
+    [providedCounts, payments],
   );
 
   return (
@@ -68,8 +86,8 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
             { key: 'pending', label: `Pending (${counts.pending})` },
             { key: 'accepted', label: `Accepted (${counts.accepted})` },
             { key: 'rejected', label: `Rejected (${counts.rejected})` },
-            { key: 'all', label: 'All' },
-          ] as { key: TabFilter; label: string }[]
+            { key: 'all', label: typeof counts.all === 'number' ? `All (${counts.all})` : 'All' },
+          ] as { key: PaymentFilterKey; label: string }[]
         ).map((tab) => (
           <button
             key={tab.key}
@@ -141,6 +159,14 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
                           : 'Rejected'}
                     </span>
                   </p>
+                  {p.status === 'accepted' && ((p.creditAmount || 0) > 0 || (typeof p.appliedAmount === 'number' && p.appliedAmount < p.amount)) && (
+                    <p className="mt-0.5 text-[11px] font-mono text-[#166534] tabular-nums">
+                      Applied {formatCurrency(p.appliedAmount ?? p.amount, p.currency)}
+                      {(p.creditAmount || 0) > 0
+                        ? ` · Credit +${formatCurrency(p.creditAmount || 0, p.currency)}`
+                        : ''}
+                    </p>
+                  )}
                   {p.referenceNumber && (
                     <p className="mt-0.5 text-xs font-mono text-slate-500">Ref: {p.referenceNumber}</p>
                   )}
@@ -159,6 +185,26 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
           </div>
         )}
       </div>
+
+      {(hasMore || (typeof totalMatchingCount === 'number' && totalMatchingCount > 0)) && (
+        <div className="flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500">
+          <span>
+            {typeof totalMatchingCount === 'number'
+              ? `Showing ${payments.length} of ${totalMatchingCount} ${totalMatchingCount === 1 ? 'payment' : 'payments'}`
+              : `Showing ${payments.length} ${payments.length === 1 ? 'payment' : 'payments'}`}
+          </span>
+          {hasMore && onLoadMore && (
+            <button
+              type="button"
+              disabled={loadingMore}
+              onClick={onLoadMore}
+              className="min-h-[40px] px-4 rounded-xl border border-slate-200 bg-white text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+            >
+              {loadingMore ? 'Loading more...' : 'Load more payments'}
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 };

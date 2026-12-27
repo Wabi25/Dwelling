@@ -9,9 +9,23 @@ export type ChargeCategory =
   | 'maintenance'
   | 'penalty'
   | 'other';
-export type ChargeStatus = 'unpaid' | 'pending_verification' | 'paid' | 'rejected' | 'overdue';
+export type ChargeStatus =
+  | 'unpaid'
+  | 'partially_paid'
+  | 'pending_verification'
+  | 'paid'
+  | 'rejected'
+  | 'overdue';
+export type ChargeFilterKey =
+  | 'all'
+  | 'open'
+  | 'partially_paid'
+  | 'overdue'
+  | 'pending_verification'
+  | 'paid';
 export type PaymentMethod = 'bank_transfer' | 'ewallet' | 'cash' | 'check' | 'card' | 'other';
 export type PaymentStatus = 'pending' | 'accepted' | 'rejected';
+export type PaymentFilterKey = 'all' | PaymentStatus;
 export type NotificationType =
   | 'due_reminder'
   | 'billing_notice'
@@ -114,6 +128,7 @@ export interface Lease {
   leaseStartDate: string;
   leaseEndDate: string;
   depositAmount: number;
+  creditBalance?: number;
   status: 'active' | 'ended' | 'pending_link';
   currency: string;
   createdByUid: string;
@@ -133,6 +148,8 @@ export interface Charge {
   title: string;
   category: ChargeCategory;
   amount: number;
+  amountPaid?: number;
+  balance?: number;
   currency: string;
   dueDate: string;
   notes: string;
@@ -154,6 +171,8 @@ export interface Payment {
   tenantUid: string;
   tenantName: string;
   amount: number;
+  appliedAmount?: number;
+  creditAmount?: number;
   currency: string;
   method: PaymentMethod;
   referenceNumber: string;
@@ -169,6 +188,24 @@ export interface Payment {
   rejectionReason: string;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
+}
+
+export interface PortfolioTotals {
+  totalBilled: number;
+  totalCollected: number;
+  totalOutstanding: number;
+  totalAdvanceCredit: number;
+  totalChargesCount: number;
+  openChargesCount: number;
+  partiallyPaidCount: number;
+  overdueChargesCount: number;
+  paidChargesCount: number;
+  pendingPaymentsCount: number;
+  acceptedPaymentsCount: number;
+  rejectedPaymentsCount: number;
+  totalPaymentsCount: number;
+  unreadNotificationsCount: number;
+  loaded: boolean;
 }
 
 export interface AppNotification {

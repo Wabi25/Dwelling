@@ -1,9 +1,18 @@
 import React, { useEffect, useState } from 'react';
-import { doc, getDoc, serverTimestamp, writeBatch } from 'firebase/firestore';
+import { doc, getDoc, runTransaction, serverTimestamp } from 'firebase/firestore';
 import { CheckCircle2, FileText, XCircle } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../firebase';
-import { SCHEMA_LIMITS, type Payment, type UserProfile } from '../types';
-import { clampStr, formatCurrency, formatMethodLabel, formatShortDate, generateSafeId, isStaffRole } from '../utils/format';
+import { SCHEMA_LIMITS, type Charge, type Lease, type Payment, type UserProfile } from '../types';
+import {
+  clampStr,
+  formatCurrency,
+  formatMethodLabel,
+  formatShortDate,
+  generateSafeId,
+  getChargeAmountPaid,
+  isStaffRole,
+  roundMoney,
+} from '../utils/format';
 import { BottomSheet } from './BottomSheet';
 
 interface ProofReviewModalProps {
@@ -72,44 +81,104 @@ export const ProofReviewModal: React.FC<ProofReviewModalProps> = ({
 
     setSaving(true);
     try {
-      const batch = writeBatch(db);
-      const nextChargeStatus = decision === 'accepted' ? 'paid' : 'rejected';
+      const outcome = await runTransaction(db, async (tx) => {
+        const payRef = doc(db, 'payments', payment.id);
+        const chgRef = doc(db, 'charges', payment.chargeId);
+        const leaseRef = doc(db, 'leases', payment.leaseId);
 
-      batch.update(doc(db, 'payments', payment.id), {
-        status: decision,
-        reviewedByUid: currentUser.uid,
-        reviewedByName: currentUser.fullName,
-        rejectionReason: decision === 'rejected' ? cleanReason : '',
-        updatedAt: serverTimestamp(),
+        const paySnap = await tx.get(payRef);
+        const chgSnap = await tx.get(chgRef);
+        const leaseSnap = await tx.get(leaseRef);
+
+        if (!paySnap.exists()) {
+          throw new Error('This payment record no longer exists.');
+        }
+        const livePayment = paySnap.data() as Payment;
+        if (livePayment.status !== 'pending') {
+          throw new Error('This payment has already been reviewed by another staff member.');
+        }
+        if (!chgSnap.exists()) {
+          throw new Error('The linked bill no longer exists.');
+        }
+
+        const liveCharge = chgSnap.data() as Charge;
+        const currentPaid = getChargeAmountPaid(liveCharge);
+        const currentBalance = Math.max(0, roundMoney(liveCharge.amount - currentPaid));
+
+        let appliedAmount = 0;
+        let creditAmount = 0;
+        let nextChargeStatus: Charge['status'];
+        let nextAmountPaid = currentPaid;
+        let nextBalance = currentBalance;
+
+        if (decision === 'accepted') {
+          appliedAmount = roundMoney(Math.min(livePayment.amount, currentBalance));
+          creditAmount = roundMoney(Math.max(0, livePayment.amount - currentBalance));
+          nextAmountPaid = roundMoney(currentPaid + appliedAmount);
+          nextBalance = Math.max(0, roundMoney(liveCharge.amount - nextAmountPaid));
+          nextChargeStatus = nextBalance <= 0 ? 'paid' : nextAmountPaid > 0 ? 'partially_paid' : 'unpaid';
+
+          if (creditAmount > 0 && leaseSnap.exists()) {
+            const liveLease = leaseSnap.data() as Lease;
+            const prevCredit = typeof liveLease.creditBalance === 'number' ? liveLease.creditBalance : 0;
+            tx.update(leaseRef, {
+              creditBalance: roundMoney(prevCredit + creditAmount),
+              updatedAt: serverTimestamp(),
+            });
+          }
+        } else {
+          nextChargeStatus = currentPaid > 0 && currentBalance > 0 ? 'partially_paid' : 'rejected';
+        }
+
+        tx.update(payRef, {
+          status: decision,
+          reviewedByUid: currentUser.uid,
+          reviewedByName: currentUser.fullName,
+          rejectionReason: decision === 'rejected' ? cleanReason : '',
+          appliedAmount,
+          creditAmount,
+          updatedAt: serverTimestamp(),
+        });
+
+        tx.update(chgRef, {
+          status: nextChargeStatus,
+          amountPaid: nextAmountPaid,
+          balance: nextBalance,
+          updatedAt: serverTimestamp(),
+        });
+
+        const notifId = generateSafeId('ntf');
+        const acceptedDetail =
+          creditAmount > 0
+            ? ` Applied ${formatCurrency(appliedAmount, livePayment.currency)} and added ${formatCurrency(creditAmount, livePayment.currency)} as advance credit.`
+            : nextBalance > 0
+              ? ` Remaining balance: ${formatCurrency(nextBalance, livePayment.currency)}.`
+              : ' This bill is now paid in full.';
+
+        tx.set(doc(db, 'notifications', notifId), {
+          id: notifId,
+          recipientUid: livePayment.tenantUid,
+          senderUid: currentUser.uid,
+          senderName: currentUser.fullName,
+          type: decision === 'accepted' ? 'payment_accepted' : 'payment_rejected',
+          title:
+            decision === 'accepted'
+              ? `Payment accepted: ${livePayment.chargeTitle}`
+              : `Payment rejected: ${livePayment.chargeTitle}`,
+          body: clampStr(
+            decision === 'accepted'
+              ? `Your ${formatCurrency(livePayment.amount, livePayment.currency)} payment for ${livePayment.unitLabel} was verified by ${currentUser.fullName}.${acceptedDetail}`
+              : `Your proof for ${livePayment.chargeTitle} was rejected by ${currentUser.fullName}. Reason: ${cleanReason}`,
+            SCHEMA_LIMITS.notifBodyMax,
+          ),
+          relatedId: livePayment.chargeId,
+          read: false,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+
+        return { appliedAmount, creditAmount };
       });
-
-      batch.update(doc(db, 'charges', payment.chargeId), {
-        status: nextChargeStatus,
-        updatedAt: serverTimestamp(),
-      });
-
-      const notifId = generateSafeId('ntf');
-      batch.set(doc(db, 'notifications', notifId), {
-        id: notifId,
-        recipientUid: payment.tenantUid,
-        senderUid: currentUser.uid,
-        senderName: currentUser.fullName,
-        type: decision === 'accepted' ? 'payment_accepted' : 'payment_rejected',
-        title:
-          decision === 'accepted'
-            ? `Payment accepted: ${payment.chargeTitle}`
-            : `Payment rejected: ${payment.chargeTitle}`,
-        body:
-          decision === 'accepted'
-            ? `Your ${formatCurrency(payment.amount, payment.currency)} payment for ${payment.unitLabel} has been verified by ${currentUser.fullName}.`
-            : `Your proof for ${payment.chargeTitle} was rejected by ${currentUser.fullName}. Reason: ${cleanReason}`,
-        relatedId: payment.chargeId,
-        read: false,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-
-      await batch.commit();
 
       onUpdated({
         ...payment,
@@ -117,13 +186,17 @@ export const ProofReviewModal: React.FC<ProofReviewModalProps> = ({
         reviewedByUid: currentUser.uid,
         reviewedByName: currentUser.fullName,
         rejectionReason: decision === 'rejected' ? cleanReason : '',
+        appliedAmount: outcome.appliedAmount,
+        creditAmount: outcome.creditAmount,
       });
       onClose();
     } catch (err) {
       if (err instanceof Error && err.message.includes('Missing or insufficient permissions')) {
         handleFirestoreError(err, OperationType.UPDATE, `payments/${payment.id}`);
+        setError('This payment was already reviewed or you lack permission for this property.');
+      } else {
+        setError(err instanceof Error ? err.message : 'Could not update payment verification.');
       }
-      setError(err instanceof Error ? err.message : 'Could not update payment verification.');
     } finally {
       setSaving(false);
     }
@@ -203,6 +276,22 @@ export const ProofReviewModal: React.FC<ProofReviewModalProps> = ({
               {formatCurrency(payment.amount, payment.currency)}
             </dd>
           </div>
+          {payment.status === 'accepted' && typeof payment.appliedAmount === 'number' && payment.appliedAmount !== payment.amount && (
+            <div className="flex items-center justify-between py-2.5 gap-4">
+              <dt className="text-slate-500">Applied to bill</dt>
+              <dd className="font-mono font-medium text-slate-900 tabular-nums">
+                {formatCurrency(payment.appliedAmount, payment.currency)}
+              </dd>
+            </div>
+          )}
+          {payment.status === 'accepted' && typeof payment.creditAmount === 'number' && payment.creditAmount > 0 && (
+            <div className="flex items-center justify-between py-2.5 gap-4">
+              <dt className="text-slate-500">Advance credit added</dt>
+              <dd className="font-mono font-semibold text-[#166534] tabular-nums">
+                +{formatCurrency(payment.creditAmount, payment.currency)}
+              </dd>
+            </div>
+          )}
           <div className="flex items-center justify-between py-2.5 gap-4">
             <dt className="text-slate-500">Method</dt>
             <dd className="text-slate-900">{formatMethodLabel(payment.method)}</dd>

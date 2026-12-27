@@ -24,6 +24,7 @@ import {
   getDoc,
   getDocs,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -605,14 +606,14 @@ describe('Dwelling Phase 2 Security Rules', () => {
       await assertSucceeds(batch.commit());
     });
 
-    it('denies mismatched lease/property/tenant/currency, overpayment, and paid charge', async () => {
+    it('denies mismatched lease/property/tenant/currency, self-credited payments, and paid charge', async () => {
       const db = testEnv.authenticatedContext('tenant_a', { email: 'tenanta@example.com', email_verified: true }).firestore();
 
       await assertFails(setDoc(doc(db, 'payments', 'pay_bad_lease'), makePayment({ id: 'pay_bad_lease', leaseId: 'lease_b' })));
       await assertFails(setDoc(doc(db, 'payments', 'pay_bad_prop'), makePayment({ id: 'pay_bad_prop', propertyId: 'prop_b' })));
       await assertFails(setDoc(doc(db, 'payments', 'pay_bad_curr'), makePayment({ id: 'pay_bad_curr', currency: 'USD' })));
       await assertFails(setDoc(doc(db, 'payments', 'pay_bad_user'), makePayment({ id: 'pay_bad_user', tenantUid: 'tenant_b' })));
-      await assertFails(setDoc(doc(db, 'payments', 'pay_over'), makePayment({ id: 'pay_over', amount: 10001 })));
+      await assertFails(setDoc(doc(db, 'payments', 'pay_self_credit'), makePayment({ id: 'pay_self_credit', amount: 12000, appliedAmount: 10000, creditAmount: 2000 })));
       await assertFails(setDoc(doc(db, 'payments', 'pay_on_paid'), makePayment({ id: 'pay_on_paid', chargeId: 'chg_a_paid' })));
       await assertFails(setDoc(doc(db, 'payments', 'pay_self_ok'), makePayment({ id: 'pay_self_ok', status: 'accepted' })));
     });
@@ -765,6 +766,259 @@ describe('Dwelling Phase 2 Security Rules', () => {
       // Manager cannot delete paid charge
       await assertFails(deleteDoc(doc(mgrDb, 'charges', 'chg_a_paid')));
       assert.ok(true);
+    });
+  });
+
+  describe('8. Phase 3 billing correctness', () => {
+    it('supports partial payments and marks paid only when balance reaches zero', async () => {
+      const tenantDb = testEnv.authenticatedContext('tenant_a', { email: 'tenanta@example.com', email_verified: true }).firestore();
+      const mgrDb = testEnv.authenticatedContext('mgr_a', { email: 'mgra@example.com', email_verified: true }).firestore();
+
+      // Tenant submits partial payment (4,000 of 10,000) with zero applied/credit
+      const submitBatch = writeBatch(tenantDb);
+      submitBatch.set(doc(tenantDb, 'payments', 'pay_part_1'), makePayment({
+        id: 'pay_part_1',
+        amount: 4000,
+        appliedAmount: 0,
+        creditAmount: 0,
+      }));
+      submitBatch.update(doc(tenantDb, 'charges', 'chg_a'), {
+        status: 'pending_verification',
+        latestPaymentId: 'pay_part_1',
+        updatedAt: serverTimestamp(),
+      });
+      await assertSucceeds(submitBatch.commit());
+
+      // Staff cannot mark charge as paid while balance > 0
+      await assertFails(updateDoc(doc(mgrDb, 'charges', 'chg_a'), {
+        status: 'paid',
+        amountPaid: 4000,
+        balance: 6000,
+        updatedAt: serverTimestamp(),
+      }));
+
+      // Staff cannot break amountPaid + balance == amount invariant
+      await assertFails(updateDoc(doc(mgrDb, 'charges', 'chg_a'), {
+        status: 'partially_paid',
+        amountPaid: 4000,
+        balance: 5000,
+        updatedAt: serverTimestamp(),
+      }));
+
+      // Staff accepts partial payment -> partially_paid
+      const accept1 = writeBatch(mgrDb);
+      accept1.update(doc(mgrDb, 'payments', 'pay_part_1'), {
+        status: 'accepted',
+        appliedAmount: 4000,
+        creditAmount: 0,
+        reviewedByUid: 'mgr_a',
+        reviewedByName: 'Manager A',
+        rejectionReason: '',
+        updatedAt: serverTimestamp(),
+      });
+      accept1.update(doc(mgrDb, 'charges', 'chg_a'), {
+        status: 'partially_paid',
+        amountPaid: 4000,
+        balance: 6000,
+        updatedAt: serverTimestamp(),
+      });
+      await assertSucceeds(accept1.commit());
+
+      // Manager cannot delete a partially_paid charge
+      await assertFails(deleteDoc(doc(mgrDb, 'charges', 'chg_a')));
+
+      // Tenant submits remaining 6,000 and staff accepts -> paid with balance 0
+      const submit2 = writeBatch(tenantDb);
+      submit2.set(doc(tenantDb, 'payments', 'pay_part_2'), makePayment({
+        id: 'pay_part_2',
+        amount: 6000,
+        appliedAmount: 0,
+        creditAmount: 0,
+      }));
+      submit2.update(doc(tenantDb, 'charges', 'chg_a'), {
+        status: 'pending_verification',
+        latestPaymentId: 'pay_part_2',
+        updatedAt: serverTimestamp(),
+      });
+      await assertSucceeds(submit2.commit());
+
+      const accept2 = writeBatch(mgrDb);
+      accept2.update(doc(mgrDb, 'payments', 'pay_part_2'), {
+        status: 'accepted',
+        appliedAmount: 6000,
+        creditAmount: 0,
+        reviewedByUid: 'mgr_a',
+        reviewedByName: 'Manager A',
+        rejectionReason: '',
+        updatedAt: serverTimestamp(),
+      });
+      accept2.update(doc(mgrDb, 'charges', 'chg_a'), {
+        status: 'paid',
+        amountPaid: 10000,
+        balance: 0,
+        updatedAt: serverTimestamp(),
+      });
+      await assertSucceeds(accept2.commit());
+    });
+
+    it('records overpayment as advance credit only when staff accepts', async () => {
+      const tenantDb = testEnv.authenticatedContext('tenant_a', { email: 'tenanta@example.com', email_verified: true }).firestore();
+      const mgrDb = testEnv.authenticatedContext('mgr_a', { email: 'mgra@example.com', email_verified: true }).firestore();
+
+      // Tenant submits 12,000 against a 10,000 charge with applied/credit still 0
+      await assertSucceeds(setDoc(doc(tenantDb, 'payments', 'pay_over_ok'), makePayment({
+        id: 'pay_over_ok',
+        amount: 12000,
+        appliedAmount: 0,
+        creditAmount: 0,
+      })));
+
+      // Staff cannot attach advance credit when rejecting
+      await assertFails(updateDoc(doc(mgrDb, 'payments', 'pay_over_ok'), {
+        status: 'rejected',
+        appliedAmount: 0,
+        creditAmount: 2000,
+        reviewedByUid: 'mgr_a',
+        reviewedByName: 'Manager A',
+        rejectionReason: 'Bad ref',
+        updatedAt: serverTimestamp(),
+      }));
+
+      // Staff accepts overpayment -> charge paid (balance 0), lease creditBalance updated to 2,000
+      const acceptOver = writeBatch(mgrDb);
+      acceptOver.update(doc(mgrDb, 'payments', 'pay_over_ok'), {
+        status: 'accepted',
+        appliedAmount: 10000,
+        creditAmount: 2000,
+        reviewedByUid: 'mgr_a',
+        reviewedByName: 'Manager A',
+        rejectionReason: '',
+        updatedAt: serverTimestamp(),
+      });
+      acceptOver.update(doc(mgrDb, 'charges', 'chg_a'), {
+        status: 'paid',
+        amountPaid: 10000,
+        balance: 0,
+        updatedAt: serverTimestamp(),
+      });
+      acceptOver.update(doc(mgrDb, 'leases', 'lease_a'), {
+        creditBalance: 2000,
+        updatedAt: serverTimestamp(),
+      });
+      await assertSucceeds(acceptOver.commit());
+    });
+
+    it('prevents two staff members (including owner) from reviewing the same pending payment twice', async () => {
+      const mgrDb = testEnv.authenticatedContext('mgr_a', { email: 'mgra@example.com', email_verified: true }).firestore();
+      const ownerDb = testEnv.authenticatedContext('owner_uid', { email: 'ronmangalindan25@gmail.com', email_verified: true }).firestore();
+
+      // Manager accepts the pending payment first
+      await assertSucceeds(updateDoc(doc(mgrDb, 'payments', 'pay_existing_a'), {
+        status: 'accepted',
+        appliedAmount: 10000,
+        creditAmount: 0,
+        reviewedByUid: 'mgr_a',
+        reviewedByName: 'Manager A',
+        rejectionReason: '',
+        updatedAt: serverTimestamp(),
+      }));
+
+      // Second staff review (owner) MUST be rejected because status is no longer pending
+      await assertFails(updateDoc(doc(ownerDb, 'payments', 'pay_existing_a'), {
+        status: 'rejected',
+        appliedAmount: 0,
+        creditAmount: 0,
+        reviewedByUid: 'owner_uid',
+        reviewedByName: 'Owner',
+        rejectionReason: 'Duplicate review attempt',
+        updatedAt: serverTimestamp(),
+      }));
+
+      // Same manager attempting to re-accept MUST also fail
+      await assertFails(updateDoc(doc(mgrDb, 'payments', 'pay_existing_a'), {
+        status: 'accepted',
+        reviewedByUid: 'mgr_a',
+        updatedAt: serverTimestamp(),
+      }));
+    });
+
+    it('prevents duplicate utility bills via fixed IDs created inside a transaction and preserves legacy docs', async () => {
+      const mgrDb = testEnv.authenticatedContext('mgr_a', { email: 'mgra@example.com', email_verified: true }).firestore();
+      const ownerDb = testEnv.authenticatedContext('owner_uid', { email: 'ronmangalindan25@gmail.com', email_verified: true }).firestore();
+      const utilId = 'util_lease_a_electricity_2026-12';
+      const utilRef = doc(mgrDb, 'charges', utilId);
+
+      // First transactional creation succeeds
+      const firstCreated = await assertSucceeds(runTransaction(mgrDb, async (tx) => {
+        const snap = await tx.get(utilRef);
+        if (snap.exists()) return false;
+        tx.set(utilRef, {
+          ...makeCharge({
+            id: utilId,
+            category: 'electricity',
+            title: 'December 2026 Electricity',
+            amount: 1500,
+            amountPaid: 0,
+            balance: 1500,
+            dueDate: '2026-12-15',
+            createdByUid: 'mgr_a',
+          }),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        return true;
+      }));
+      assert.equal(firstCreated, true);
+
+      // Second transactional creation skips cleanly instead of duplicating
+      const secondCreated = await assertSucceeds(runTransaction(ownerDb, async (tx) => {
+        const snap = await tx.get(utilRef);
+        if (snap.exists()) return false;
+        tx.set(utilRef, {
+          ...makeCharge({
+            id: utilId,
+            category: 'electricity',
+            title: 'December 2026 Electricity',
+            amount: 1500,
+            amountPaid: 0,
+            balance: 1500,
+            dueDate: '2026-12-15',
+            createdByUid: 'owner_uid',
+          }),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        return true;
+      }));
+      assert.equal(secondCreated, false);
+
+      // Blind overwrite with new createdAt fails update rule
+      await assertFails(setDoc(utilRef, {
+        ...makeCharge({
+          id: utilId,
+          category: 'electricity',
+          amount: 1500,
+          createdByUid: 'mgr_a',
+        }),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }));
+
+      // Legacy charge missing amountPaid/balance remains readable & updatable
+      await assertSucceeds(getDoc(doc(mgrDb, 'charges', 'chg_a')));
+      await assertSucceeds(updateDoc(doc(mgrDb, 'charges', 'chg_a'), {
+        notes: 'Updated legacy note',
+        updatedAt: serverTimestamp(),
+      }));
+
+      // Owner can still delete a partially_paid charge when needed
+      await assertSucceeds(updateDoc(doc(ownerDb, 'charges', 'chg_a'), {
+        status: 'partially_paid',
+        amountPaid: 2000,
+        balance: 8000,
+        updatedAt: serverTimestamp(),
+      }));
+      await assertSucceeds(deleteDoc(doc(ownerDb, 'charges', 'chg_a')));
     });
   });
 });

@@ -17,6 +17,9 @@ import {
   formatCurrency,
   formatShortDate,
   generateSafeId,
+  getChargeAmountPaid,
+  getChargeBalance,
+  roundMoney,
   todayISO,
 } from '../utils/format';
 import { BottomSheet } from './BottomSheet';
@@ -51,8 +54,9 @@ export const ProofUploadModal: React.FC<ProofUploadModalProps> = ({
 
   useEffect(() => {
     if (charge && open) {
+      const dueBal = getChargeBalance(charge);
       setMethod('bank_transfer');
-      setAmount(String(charge.amount));
+      setAmount(String(dueBal > 0 ? dueBal : charge.amount));
       setReferenceNumber('');
       setPaidDate(todayISO());
       setTenantNote('');
@@ -64,6 +68,12 @@ export const ProofUploadModal: React.FC<ProofUploadModalProps> = ({
   }, [charge, open]);
 
   if (!charge) return null;
+
+  const alreadyPaid = getChargeAmountPaid(charge);
+  const currentBalance = getChargeBalance(charge);
+  const parsedAmount = Number(amount);
+  const isPartialPreview = Number.isFinite(parsedAmount) && parsedAmount > 0 && parsedAmount < currentBalance;
+  const isOverpayPreview = Number.isFinite(parsedAmount) && parsedAmount > currentBalance && currentBalance > 0;
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -93,13 +103,13 @@ export const ProofUploadModal: React.FC<ProofUploadModalProps> = ({
     e.preventDefault();
     setError(null);
 
-    const amt = Number(amount);
+    const amt = roundMoney(Number(amount));
     if (Number.isNaN(amt) || amt <= 0) {
       setError('Please enter a valid payment amount.');
       return;
     }
-    if (amt > charge.amount) {
-      setError(`Payment amount cannot exceed the amount due (${formatCurrency(charge.amount, charge.currency)}).`);
+    if (amt > 100000000) {
+      setError('Payment amount exceeds the maximum allowed limit.');
       return;
     }
     if (!selectedFile && !referenceNumber.trim()) {
@@ -136,6 +146,8 @@ export const ProofUploadModal: React.FC<ProofUploadModalProps> = ({
         tenantUid: currentUser.uid,
         tenantName: currentUser.fullName,
         amount: amt,
+        appliedAmount: 0,
+        creditAmount: 0,
         currency: charge.currency,
         method,
         referenceNumber: clampStr(referenceNumber, SCHEMA_LIMITS.referenceMax),
@@ -227,11 +239,21 @@ export const ProofUploadModal: React.FC<ProofUploadModalProps> = ({
           <div className="rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-sm text-red-800">{error}</div>
         )}
 
-        <div className="flex items-baseline justify-between py-3 px-4 rounded-xl bg-slate-50 border border-slate-200/70">
-          <span className="text-sm text-slate-600">Amount due</span>
-          <span className="font-mono text-lg font-semibold text-slate-900 tabular-nums">
-            {formatCurrency(charge.amount, charge.currency)}
-          </span>
+        <div className="py-3 px-4 rounded-xl bg-slate-50 border border-slate-200/70 space-y-1">
+          <div className="flex items-baseline justify-between">
+            <span className="text-sm text-slate-600">
+              {alreadyPaid > 0 ? 'Remaining balance' : 'Amount due'}
+            </span>
+            <span className="font-mono text-lg font-semibold text-slate-900 tabular-nums">
+              {formatCurrency(currentBalance, charge.currency)}
+            </span>
+          </div>
+          {alreadyPaid > 0 && (
+            <p className="text-xs text-slate-500">
+              Total bill: {formatCurrency(charge.amount, charge.currency)} · Already paid:{' '}
+              <span className="font-medium text-[#0369A1]">{formatCurrency(alreadyPaid, charge.currency)}</span>
+            </p>
+          )}
         </div>
 
         {property?.paymentInstructions && (
@@ -290,7 +312,6 @@ export const ProofUploadModal: React.FC<ProofUploadModalProps> = ({
             <input
               type="number"
               min="0.01"
-              max={charge.amount}
               step="0.01"
               required
               value={amount}
@@ -309,6 +330,20 @@ export const ProofUploadModal: React.FC<ProofUploadModalProps> = ({
             />
           </div>
         </div>
+
+        {isPartialPreview && (
+          <div className="rounded-xl bg-sky-50 border border-sky-200 px-3.5 py-2.5 text-xs text-sky-900">
+            Partial payment: after staff acceptance, remaining balance will be{' '}
+            <strong className="font-mono">{formatCurrency(roundMoney(currentBalance - parsedAmount), charge.currency)}</strong>.
+          </div>
+        )}
+        {isOverpayPreview && (
+          <div className="rounded-xl bg-[#F0FDF4] border border-emerald-200 px-3.5 py-2.5 text-xs text-[#14532D]">
+            Overpayment of{' '}
+            <strong className="font-mono">{formatCurrency(roundMoney(parsedAmount - currentBalance), charge.currency)}</strong>{' '}
+            will be recorded as advance credit only once accepted by staff.
+          </div>
+        )}
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div>

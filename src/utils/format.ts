@@ -83,9 +83,44 @@ export function formatMethodLabel(method: PaymentMethod): string {
   return PAYMENT_METHODS.find((m) => m.value === method)?.label ?? 'Other';
 }
 
+export function roundMoney(n: number): number {
+  return Math.round((n + Number.EPSILON) * 100) / 100;
+}
+
+export function getChargeAmountPaid(charge: Charge): number {
+  if (typeof charge.amountPaid === 'number' && Number.isFinite(charge.amountPaid)) {
+    return Math.min(roundMoney(charge.amount), Math.max(0, roundMoney(charge.amountPaid)));
+  }
+  return charge.status === 'paid' ? roundMoney(charge.amount) : 0;
+}
+
+export function getChargeBalance(charge: Charge): number {
+  if (typeof charge.balance === 'number' && Number.isFinite(charge.balance)) {
+    return Math.max(0, roundMoney(charge.balance));
+  }
+  if (charge.status === 'paid') return 0;
+  return Math.max(0, roundMoney(charge.amount - getChargeAmountPaid(charge)));
+}
+
+export function isOpenChargeStatus(status: ChargeStatus): boolean {
+  return status === 'unpaid' || status === 'partially_paid' || status === 'overdue' || status === 'rejected';
+}
+
+export function buildUtilityChargeId(
+  leaseId: string,
+  category: ChargeCategory,
+  monthKey: string,
+): string {
+  const safeLease = leaseId.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 90);
+  const safeCat = category.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 20);
+  const safeMonth = monthKey.slice(0, 7).replace(/[^0-9\-]/g, '');
+  return `util_${safeLease}_${safeCat}_${safeMonth}`;
+}
+
 export function formatStatusLabel(status: ChargeStatus): string {
   const map: Record<ChargeStatus, string> = {
     unpaid: 'Unpaid',
+    partially_paid: 'Partially Paid',
     pending_verification: 'Awaiting Review',
     paid: 'Paid',
     rejected: 'Rejected',
@@ -98,6 +133,8 @@ export function statusTextClass(status: ChargeStatus): string {
   switch (status) {
     case 'paid':
       return 'text-[#166534]';
+    case 'partially_paid':
+      return 'text-[#0369A1]';
     case 'pending_verification':
       return 'text-[#B45309]';
     case 'overdue':
@@ -125,9 +162,13 @@ export function isOwnerOrAdminRole(role?: UserRole): boolean {
 }
 
 export function getEffectiveChargeStatus(charge: Charge): ChargeStatus {
-  if (charge.status === 'paid' || charge.status === 'pending_verification' || charge.status === 'rejected') {
+  const paid = getChargeAmountPaid(charge);
+  const balance = getChargeBalance(charge);
+  if (charge.status === 'paid' || balance <= 0) return 'paid';
+  if (charge.status === 'pending_verification' || charge.status === 'rejected') {
     return charge.status;
   }
+  if (paid > 0 && balance > 0) return 'partially_paid';
   const days = getDaysUntilDue(charge.dueDate);
   if (days !== null && days < 0) return 'overdue';
   return charge.status;

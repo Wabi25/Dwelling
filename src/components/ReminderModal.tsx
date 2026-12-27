@@ -2,7 +2,14 @@ import React, { useEffect, useState } from 'react';
 import { doc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import { SCHEMA_LIMITS, type Charge, type Lease, type UserProfile } from '../types';
-import { clampStr, formatCurrency, formatShortDate, generateSafeId } from '../utils/format';
+import {
+  clampStr,
+  formatCurrency,
+  formatShortDate,
+  generateSafeId,
+  getChargeBalance,
+  isOpenChargeStatus,
+} from '../utils/format';
 import { BottomSheet } from './BottomSheet';
 
 interface ReminderModalProps {
@@ -34,11 +41,12 @@ export const ReminderModal: React.FC<ReminderModalProps> = ({
 
   useEffect(() => {
     if (targetCharge) {
+      const bal = getChargeBalance(targetCharge);
       setNoticeType('due_reminder');
       setRecipientUid(targetCharge.tenantUid || 'all_unpaid');
       setTitle(`Payment reminder: ${targetCharge.title}`);
       setBody(
-        `Friendly reminder that ${formatCurrency(targetCharge.amount, targetCharge.currency)} for ${targetCharge.unitLabel} is due on ${formatShortDate(targetCharge.dueDate)}. Please upload your proof of payment in the app once settled.`,
+        `Friendly reminder that the remaining balance of ${formatCurrency(bal, targetCharge.currency)} for ${targetCharge.unitLabel} is due on ${formatShortDate(targetCharge.dueDate)}. Please upload your proof of payment in the app once settled.`,
       );
     } else {
       setNoticeType('due_reminder');
@@ -55,9 +63,10 @@ export const ReminderModal: React.FC<ReminderModalProps> = ({
     setNoticeType(nextType);
     if (nextType === 'billing_notice') {
       if (targetCharge) {
+        const bal = getChargeBalance(targetCharge);
         setTitle(`Billing notice: ${targetCharge.title}`);
         setBody(
-          `Billing notice for ${targetCharge.unitLabel}: ${formatCurrency(targetCharge.amount, targetCharge.currency)} due on ${formatShortDate(targetCharge.dueDate)}.${targetCharge.notes ? ` Remarks: ${targetCharge.notes}` : ' Please settle on or before the due date.'}`,
+          `Billing notice for ${targetCharge.unitLabel}: ${formatCurrency(bal, targetCharge.currency)} balance due on ${formatShortDate(targetCharge.dueDate)}.${targetCharge.notes ? ` Remarks: ${targetCharge.notes}` : ' Please settle on or before the due date.'}`,
         );
       } else {
         setTitle('Official billing notice');
@@ -66,9 +75,10 @@ export const ReminderModal: React.FC<ReminderModalProps> = ({
         );
       }
     } else if (targetCharge) {
+      const bal = getChargeBalance(targetCharge);
       setTitle(`Payment reminder: ${targetCharge.title}`);
       setBody(
-        `Friendly reminder that ${formatCurrency(targetCharge.amount, targetCharge.currency)} for ${targetCharge.unitLabel} is due on ${formatShortDate(targetCharge.dueDate)}. Please upload your proof of payment in the app once settled.`,
+        `Friendly reminder that the remaining balance of ${formatCurrency(bal, targetCharge.currency)} for ${targetCharge.unitLabel} is due on ${formatShortDate(targetCharge.dueDate)}. Please upload your proof of payment in the app once settled.`,
       );
     } else {
       setTitle('Upcoming rent & charges reminder');
@@ -93,7 +103,7 @@ export const ReminderModal: React.FC<ReminderModalProps> = ({
     if (recipientUid === 'all_unpaid') {
       const unpaidSet = new Set(
         charges
-          .filter((c) => c.tenantUid && (c.status === 'unpaid' || c.status === 'overdue' || c.status === 'rejected'))
+          .filter((c) => c.tenantUid && isOpenChargeStatus(c.status))
           .map((c) => c.tenantUid),
       );
       recipients = Array.from(unpaidSet);

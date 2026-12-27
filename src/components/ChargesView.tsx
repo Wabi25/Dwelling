@@ -14,7 +14,15 @@ import {
   Upload,
   Zap,
 } from 'lucide-react';
-import type { Charge, ChargeCategory, ChargeStatus, Property, UserProfile } from '../types';
+import type {
+  Charge,
+  ChargeCategory,
+  ChargeFilterKey,
+  ChargeStatus,
+  PortfolioTotals,
+  Property,
+  UserProfile,
+} from '../types';
 import {
   CHARGE_CATEGORIES,
   formatCategoryLabel,
@@ -22,7 +30,10 @@ import {
   formatDueSummary,
   formatShortDate,
   formatStatusLabel,
+  getChargeAmountPaid,
+  getChargeBalance,
   getEffectiveChargeStatus,
+  isOpenChargeStatus,
   isOwnerOrAdminRole,
   isStaffRole,
   statusTextClass,
@@ -33,6 +44,17 @@ interface ChargesViewProps {
   currentUser: UserProfile;
   charges: Charge[];
   properties: Property[];
+  filter?: ChargeFilterKey;
+  categoryFilter?: 'all' | ChargeCategory;
+  propertyFilter?: string;
+  onFilterChange?: (next: ChargeFilterKey) => void;
+  onCategoryFilterChange?: (next: 'all' | ChargeCategory) => void;
+  onPropertyFilterChange?: (next: string) => void;
+  hasMore?: boolean;
+  loadingMore?: boolean;
+  onLoadMore?: () => void;
+  totalMatchingCount?: number;
+  totals?: PortfolioTotals;
   onAddCharge: () => void;
   onApplyElectricAll: () => void;
   onOpenAutoElectric?: () => void;
@@ -45,12 +67,21 @@ interface ChargesViewProps {
   onDeleteCharges: (charges: Charge[]) => void;
 }
 
-type FilterKey = 'all' | 'open' | 'overdue' | 'pending_verification' | 'paid';
-
 export const ChargesView: React.FC<ChargesViewProps> = ({
   currentUser,
   charges,
   properties,
+  filter: controlledFilter,
+  categoryFilter: controlledCategoryFilter,
+  propertyFilter: controlledPropertyFilter,
+  onFilterChange,
+  onCategoryFilterChange,
+  onPropertyFilterChange,
+  hasMore = false,
+  loadingMore = false,
+  onLoadMore,
+  totalMatchingCount,
+  totals,
   onAddCharge,
   onApplyElectricAll,
   onOpenAutoElectric,
@@ -64,12 +95,31 @@ export const ChargesView: React.FC<ChargesViewProps> = ({
 }) => {
   const isStaff = isStaffRole(currentUser.role);
   const canDeleteProtected = isOwnerOrAdminRole(currentUser.role);
-  const [filter, setFilter] = useState<FilterKey>('all');
-  const [categoryFilter, setCategoryFilter] = useState<'all' | ChargeCategory>('all');
-  const [propertyFilter, setPropertyFilter] = useState<string>('all');
+  const [localFilter, setLocalFilter] = useState<ChargeFilterKey>('all');
+  const [localCategoryFilter, setLocalCategoryFilter] = useState<'all' | ChargeCategory>('all');
+  const [localPropertyFilter, setLocalPropertyFilter] = useState<string>('all');
   const [search, setSearch] = useState('');
   const [selectMode, setSelectMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+
+  const filter = controlledFilter ?? localFilter;
+  const categoryFilter = controlledCategoryFilter ?? localCategoryFilter;
+  const propertyFilter = controlledPropertyFilter ?? localPropertyFilter;
+  const setFilter = (next: ChargeFilterKey) => {
+    setSelectedIds(new Set());
+    if (onFilterChange) onFilterChange(next);
+    else setLocalFilter(next);
+  };
+  const setCategoryFilter = (next: 'all' | ChargeCategory) => {
+    setSelectedIds(new Set());
+    if (onCategoryFilterChange) onCategoryFilterChange(next);
+    else setLocalCategoryFilter(next);
+  };
+  const setPropertyFilter = (next: string) => {
+    setSelectedIds(new Set());
+    if (onPropertyFilterChange) onPropertyFilterChange(next);
+    else setLocalPropertyFilter(next);
+  };
 
   const enriched = useMemo(
     () =>
@@ -82,7 +132,8 @@ export const ChargesView: React.FC<ChargesViewProps> = ({
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return enriched.filter((c) => {
-      if (filter === 'open' && !['unpaid', 'overdue', 'rejected'].includes(c.effStatus)) return false;
+      if (filter === 'open' && !isOpenChargeStatus(c.effStatus)) return false;
+      if (filter === 'partially_paid' && c.effStatus !== 'partially_paid') return false;
       if (filter === 'overdue' && c.effStatus !== 'overdue') return false;
       if (filter === 'pending_verification' && c.effStatus !== 'pending_verification') return false;
       if (filter === 'paid' && c.effStatus !== 'paid') return false;
@@ -99,28 +150,49 @@ export const ChargesView: React.FC<ChargesViewProps> = ({
     });
   }, [enriched, filter, categoryFilter, propertyFilter, search]);
 
+  const useAllPortfolioSummary =
+    !!totals?.loaded &&
+    filter === 'all' &&
+    categoryFilter === 'all' &&
+    propertyFilter === 'all' &&
+    search.trim().length === 0;
+
   const summary = useMemo(() => {
     const currency = filtered[0]?.currency || charges[0]?.currency || properties[0]?.currency || 'PHP';
+    if (useAllPortfolioSummary && totals) {
+      return {
+        currency,
+        total: totals.totalBilled,
+        paid: totals.totalCollected,
+        open: totals.totalOutstanding,
+        isAllRecords: true,
+      };
+    }
     const total = filtered.reduce((s, c) => s + c.amount, 0);
-    const paid = filtered.filter((c) => c.effStatus === 'paid').reduce((s, c) => s + c.amount, 0);
-    const open = filtered
-      .filter((c) => c.effStatus === 'unpaid' || c.effStatus === 'overdue' || c.effStatus === 'rejected')
-      .reduce((s, c) => s + c.amount, 0);
-    return { currency, total, paid, open };
-  }, [filtered, charges, properties]);
+    const paid = filtered.reduce((s, c) => s + getChargeAmountPaid(c), 0);
+    const open = filtered.reduce((s, c) => s + getChargeBalance(c), 0);
+    return { currency, total, paid, open, isAllRecords: !hasMore };
+  }, [filtered, charges, properties, useAllPortfolioSummary, totals, hasMore]);
 
-  const filterTabs: { key: FilterKey; label: string }[] = [
+  const filterTabs: { key: ChargeFilterKey; label: string }[] = [
     { key: 'all', label: 'All' },
-    { key: 'open', label: 'Unpaid' },
+    { key: 'open', label: 'Open' },
+    {
+      key: 'partially_paid',
+      label: totals?.loaded && totals.partiallyPaidCount > 0 ? `Partial (${totals.partiallyPaidCount})` : 'Partial',
+    },
     { key: 'overdue', label: 'Overdue' },
     { key: 'pending_verification', label: 'In Review' },
     { key: 'paid', label: 'Paid' },
   ];
 
-  const canDeleteCharge = (c: { effStatus: ChargeStatus }) => {
+  const canDeleteCharge = (c: Charge & { effStatus: ChargeStatus }) => {
     if (!isStaff) return false;
     if (canDeleteProtected) return true;
-    return c.effStatus === 'unpaid' || c.effStatus === 'overdue' || c.effStatus === 'rejected';
+    return (
+      getChargeAmountPaid(c) === 0 &&
+      (c.effStatus === 'unpaid' || c.effStatus === 'overdue' || c.effStatus === 'rejected')
+    );
   };
 
   const toggleSelect = (id: string) => {
@@ -229,23 +301,25 @@ export const ChargesView: React.FC<ChargesViewProps> = ({
         </div>
       </div>
 
-      {/* Filtered summary strip */}
-      {filtered.length > 0 && (
+      {/* Filtered / portfolio summary strip */}
+      {(filtered.length > 0 || summary.isAllRecords) && (
         <div className="grid grid-cols-3 gap-2.5 sm:gap-3">
           <div className="bg-white border border-slate-200/80 rounded-2xl px-3.5 py-3">
-            <p className="text-[11px] sm:text-xs text-slate-500">Filtered Total</p>
+            <p className="text-[11px] sm:text-xs text-slate-500">
+              {useAllPortfolioSummary ? 'All Billed' : summary.isAllRecords ? 'Filtered Total' : 'Loaded Total'}
+            </p>
             <p className="mt-1 font-mono text-xs sm:text-base font-semibold text-slate-900 tabular-nums truncate">
               {formatCurrency(summary.total, summary.currency)}
             </p>
           </div>
           <div className="bg-white border border-slate-200/80 rounded-2xl px-3.5 py-3">
-            <p className="text-[11px] sm:text-xs text-slate-500">Open / Overdue</p>
+            <p className="text-[11px] sm:text-xs text-slate-500">Balance Due</p>
             <p className="mt-1 font-mono text-xs sm:text-base font-semibold text-[#B45309] tabular-nums truncate">
               {formatCurrency(summary.open, summary.currency)}
             </p>
           </div>
           <div className="bg-white border border-slate-200/80 rounded-2xl px-3.5 py-3">
-            <p className="text-[11px] sm:text-xs text-slate-500">Paid</p>
+            <p className="text-[11px] sm:text-xs text-slate-500">Amount Paid</p>
             <p className="mt-1 font-mono text-xs sm:text-base font-semibold text-[#166534] tabular-nums truncate">
               {formatCurrency(summary.paid, summary.currency)}
             </p>
@@ -379,12 +453,11 @@ export const ChargesView: React.FC<ChargesViewProps> = ({
         ) : (
           <div className="divide-y divide-slate-100">
             {filtered.map((charge) => {
-              const canPay =
-                !isStaff &&
-                (charge.effStatus === 'unpaid' || charge.effStatus === 'overdue' || charge.effStatus === 'rejected');
-              const isOpenStaff =
-                isStaff &&
-                (charge.effStatus === 'unpaid' || charge.effStatus === 'overdue' || charge.effStatus === 'rejected');
+              const paid = getChargeAmountPaid(charge);
+              const balance = getChargeBalance(charge);
+              const canPay = !isStaff && isOpenChargeStatus(charge.effStatus);
+              const isOpenStaff = isStaff && isOpenChargeStatus(charge.effStatus);
+              const canSplit = isOpenStaff && paid === 0 && charge.effStatus !== 'partially_paid';
               const allowDelete = canDeleteCharge(charge);
               const isSelected = selectedIds.has(charge.id);
 
@@ -430,6 +503,12 @@ export const ChargesView: React.FC<ChargesViewProps> = ({
                             : `${formatStatusLabel(charge.effStatus)} (${formatDueSummary(charge.dueDate)})`}
                         </span>
                       </p>
+                      {paid > 0 && balance > 0 && (
+                        <p className="mt-1 text-[11px] font-mono text-[#0369A1] tabular-nums">
+                          Paid {formatCurrency(paid, charge.currency)} · Balance {formatCurrency(balance, charge.currency)} of{' '}
+                          {formatCurrency(charge.amount, charge.currency)}
+                        </p>
+                      )}
                       {charge.notes && (
                         <p className="mt-1.5 text-xs text-slate-600 bg-slate-50 border border-slate-200/70 rounded-lg px-2.5 py-1.5 leading-relaxed">
                           <span className="font-medium text-slate-800">Remarks: </span>
@@ -440,9 +519,16 @@ export const ChargesView: React.FC<ChargesViewProps> = ({
                   </div>
 
                   <div className="flex flex-wrap items-center justify-between sm:justify-end gap-2 shrink-0">
-                    <span className="font-mono text-sm font-semibold text-slate-900 tabular-nums mr-1">
-                      {formatCurrency(charge.amount, charge.currency)}
-                    </span>
+                    <div className="text-right mr-1">
+                      <span className="font-mono text-sm font-semibold text-slate-900 tabular-nums block">
+                        {formatCurrency(paid > 0 && balance > 0 ? balance : charge.amount, charge.currency)}
+                      </span>
+                      {paid > 0 && balance > 0 && (
+                        <span className="text-[10px] text-slate-500 font-mono tabular-nums block">
+                          due of {formatCurrency(charge.amount, charge.currency)}
+                        </span>
+                      )}
+                    </div>
 
                     {canPay && (
                       <button
@@ -451,7 +537,11 @@ export const ChargesView: React.FC<ChargesViewProps> = ({
                         className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 rounded-xl bg-[#14532D] text-white text-xs font-medium hover:bg-[#166534] cursor-pointer whitespace-nowrap"
                       >
                         <Upload className="w-3.5 h-3.5" />
-                        {charge.effStatus === 'rejected' ? 'Re-upload' : 'Pay / Proof'}
+                        {charge.effStatus === 'rejected'
+                          ? 'Re-upload'
+                          : charge.effStatus === 'partially_paid'
+                            ? 'Pay Balance'
+                            : 'Pay / Proof'}
                       </button>
                     )}
 
@@ -466,7 +556,7 @@ export const ChargesView: React.FC<ChargesViewProps> = ({
                         >
                           <MessageSquareText className="w-4 h-4" />
                         </button>
-                        {isOpenStaff && (
+                        {canSplit && (
                           <button
                             type="button"
                             onClick={() => onSplitCharge(charge)}
@@ -504,10 +594,10 @@ export const ChargesView: React.FC<ChargesViewProps> = ({
                             type="button"
                             onClick={() => onMarkPaidManually(charge)}
                             className="min-h-[38px] inline-flex items-center gap-1 px-3 rounded-xl border border-slate-200 text-xs font-medium text-slate-700 hover:bg-[#F0FDF4] hover:text-[#14532D] hover:border-emerald-200 cursor-pointer whitespace-nowrap"
-                            title="Declare paid manually (no proof required)"
+                            title="Record full or partial payment manually (no proof required)"
                           >
                             <Check className="w-3.5 h-3.5" />
-                            Mark Paid
+                            {charge.effStatus === 'partially_paid' ? 'Record Pay' : 'Mark Paid'}
                           </button>
                         )}
                       </div>
@@ -519,6 +609,26 @@ export const ChargesView: React.FC<ChargesViewProps> = ({
           </div>
         )}
       </div>
+
+      {(hasMore || (typeof totalMatchingCount === 'number' && totalMatchingCount > 0)) && (
+        <div className="flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500">
+          <span>
+            {typeof totalMatchingCount === 'number'
+              ? `Showing ${charges.length} of ${totalMatchingCount} ${totalMatchingCount === 1 ? 'bill' : 'bills'}`
+              : `Showing ${charges.length} ${charges.length === 1 ? 'bill' : 'bills'}`}
+          </span>
+          {hasMore && onLoadMore && (
+            <button
+              type="button"
+              disabled={loadingMore}
+              onClick={onLoadMore}
+              className="min-h-[40px] px-4 rounded-xl border border-slate-200 bg-white text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+            >
+              {loadingMore ? 'Loading more...' : 'Load more bills'}
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 };

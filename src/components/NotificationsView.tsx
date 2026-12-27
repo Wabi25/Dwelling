@@ -12,6 +12,9 @@ import {
 interface NotificationsViewProps {
   currentUser: UserProfile;
   notifications: AppNotification[];
+  hasMore?: boolean;
+  loadingMore?: boolean;
+  onLoadMore?: () => void;
   onMarkRead: (notif: AppNotification) => void;
   onMarkAllRead: () => void;
   onSendReminder: () => void;
@@ -20,6 +23,9 @@ interface NotificationsViewProps {
 export const NotificationsView: React.FC<NotificationsViewProps> = ({
   currentUser,
   notifications,
+  hasMore = false,
+  loadingMore = false,
+  onLoadMore,
   onMarkRead,
   onMarkAllRead,
   onSendReminder,
@@ -180,6 +186,19 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
           </div>
         )}
       </div>
+
+      {hasMore && onLoadMore && (
+        <div className="flex justify-center pt-1">
+          <button
+            type="button"
+            disabled={loadingMore}
+            onClick={onLoadMore}
+            className="min-h-[42px] px-5 rounded-xl border border-slate-200 bg-white text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60 cursor-pointer"
+          >
+            {loadingMore ? 'Loading...' : 'Load older notifications'}
+          </button>
+        </div>
+      )}
     </div>
   );
 };

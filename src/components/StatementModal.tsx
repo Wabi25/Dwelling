@@ -6,7 +6,11 @@ import {
   formatCurrency,
   formatShortDate,
   formatStatusLabel,
+  getChargeAmountPaid,
+  getChargeBalance,
   getEffectiveChargeStatus,
+  roundMoney,
+  statusTextClass,
   todayISO,
 } from '../utils/format';
 import { BottomSheet } from './BottomSheet';
@@ -17,6 +21,7 @@ interface StatementModalProps {
   title: string;
   charges: Charge[];
   properties: Property[];
+  advanceCredit?: number;
 }
 
 export const StatementModal: React.FC<StatementModalProps> = ({
@@ -25,16 +30,15 @@ export const StatementModal: React.FC<StatementModalProps> = ({
   title,
   charges,
   properties,
+  advanceCredit = 0,
 }) => {
   const [copied, setCopied] = useState(false);
 
   const summary = useMemo(() => {
     const currency = charges[0]?.currency || properties[0]?.currency || 'PHP';
-    const total = charges.reduce((s, c) => s + c.amount, 0);
-    const paid = charges
-      .filter((c) => getEffectiveChargeStatus(c) === 'paid')
-      .reduce((s, c) => s + c.amount, 0);
-    const balance = Math.max(0, total - paid);
+    const total = roundMoney(charges.reduce((s, c) => s + c.amount, 0));
+    const paid = roundMoney(charges.reduce((s, c) => s + getChargeAmountPaid(c), 0));
+    const balance = roundMoney(charges.reduce((s, c) => s + getChargeBalance(c), 0));
     return { currency, total, paid, balance };
   }, [charges, properties]);
 
@@ -52,24 +56,33 @@ export const StatementModal: React.FC<StatementModalProps> = ({
     lines.push(`--------------------------------`);
     for (const c of charges) {
       const status = formatStatusLabel(getEffectiveChargeStatus(c));
+      const paid = getChargeAmountPaid(c);
+      const balance = getChargeBalance(c);
+      const detail =
+        paid > 0 && balance > 0
+          ? ` | Paid ${formatCurrency(paid, c.currency)} | Balance ${formatCurrency(balance, c.currency)}`
+          : '';
       lines.push(
-        `• ${c.unitLabel} — ${c.title} (${formatCategoryLabel(c.category)}) | ${formatCurrency(c.amount, c.currency)} | Due ${formatShortDate(c.dueDate)} | ${status}`,
+        `• ${c.unitLabel} — ${c.title} (${formatCategoryLabel(c.category)}) | ${formatCurrency(c.amount, c.currency)}${detail} | Due ${formatShortDate(c.dueDate)} | ${status}`,
       );
       if (c.notes) {
         lines.push(`  Remarks: ${c.notes}`);
       }
     }
     lines.push(`--------------------------------`);
-    lines.push(`Total Billed: ${formatCurrency(summary.total, summary.currency)}`);
-    lines.push(`Total Paid:   ${formatCurrency(summary.paid, summary.currency)}`);
-    lines.push(`Balance Due:  ${formatCurrency(summary.balance, summary.currency)}`);
+    lines.push(`Total Billed:   ${formatCurrency(summary.total, summary.currency)}`);
+    lines.push(`Total Paid:     ${formatCurrency(summary.paid, summary.currency)}`);
+    lines.push(`Balance Due:    ${formatCurrency(summary.balance, summary.currency)}`);
+    if (advanceCredit > 0) {
+      lines.push(`Advance Credit: ${formatCurrency(advanceCredit, summary.currency)}`);
+    }
     if (paymentInstructions) {
       lines.push('');
       lines.push(`Payment Details:`);
       lines.push(paymentInstructions);
     }
     return lines.join('\n');
-  }, [title, charges, summary, paymentInstructions]);
+  }, [title, charges, summary, paymentInstructions, advanceCredit]);
 
   const handleCopy = async () => {
     try {
@@ -111,12 +124,23 @@ export const StatementModal: React.FC<StatementModalProps> = ({
           </div>
         </div>
 
+        {advanceCredit > 0 && (
+          <div className="rounded-xl bg-[#F0FDF4] border border-emerald-200/80 px-3.5 py-2.5 flex items-center justify-between text-xs">
+            <span className="font-medium text-[#14532D]">Advance credit balance</span>
+            <span className="font-mono font-semibold text-[#14532D] tabular-nums">
+              {formatCurrency(advanceCredit, summary.currency)}
+            </span>
+          </div>
+        )}
+
         <div className="rounded-xl border border-slate-200/80 divide-y divide-slate-100 max-h-64 overflow-y-auto">
           {charges.length === 0 ? (
             <p className="p-6 text-center text-sm text-slate-500">No bills in this statement.</p>
           ) : (
             charges.map((c) => {
               const status = getEffectiveChargeStatus(c);
+              const paid = getChargeAmountPaid(c);
+              const balance = getChargeBalance(c);
               return (
                 <div key={c.id} className="px-3.5 py-2.5 flex items-start justify-between gap-3 text-xs">
                   <div className="min-w-0">
@@ -125,18 +149,15 @@ export const StatementModal: React.FC<StatementModalProps> = ({
                     </p>
                     <p className="text-slate-500 mt-0.5">
                       {formatCategoryLabel(c.category)} · Due {formatShortDate(c.dueDate)} ·{' '}
-                      <span
-                        className={
-                          status === 'paid'
-                            ? 'text-[#166534] font-medium'
-                            : status === 'overdue' || status === 'rejected'
-                              ? 'text-[#B91C1C] font-medium'
-                              : 'text-slate-600'
-                        }
-                      >
+                      <span className={`font-medium ${statusTextClass(status)}`}>
                         {formatStatusLabel(status)}
                       </span>
                     </p>
+                    {paid > 0 && balance > 0 && (
+                      <p className="text-[#0369A1] mt-0.5 font-mono tabular-nums">
+                        Paid {formatCurrency(paid, c.currency)} · Balance {formatCurrency(balance, c.currency)}
+                      </p>
+                    )}
                     {c.notes && <p className="text-slate-500 mt-0.5 italic">{c.notes}</p>}
                   </div>
                   <span className="font-mono font-semibold text-slate-900 tabular-nums shrink-0">

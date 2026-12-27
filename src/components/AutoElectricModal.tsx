@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { format } from 'date-fns';
-import { doc, serverTimestamp, setDoc, writeBatch } from 'firebase/firestore';
+import { doc, runTransaction, serverTimestamp, setDoc } from 'firebase/firestore';
 import { CalendarClock, Zap } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import {
@@ -12,11 +12,13 @@ import {
   type UtilitySchedule,
 } from '../types';
 import {
+  buildUtilityChargeId,
   clampStr,
   formatCurrency,
   generateSafeId,
   getDaysUntilDue,
   getNextDueDateForDay,
+  roundMoney,
 } from '../utils/format';
 import { BottomSheet } from './BottomSheet';
 
@@ -29,10 +31,6 @@ interface AutoElectricModalProps {
   charges: Charge[];
   schedules: UtilitySchedule[];
   onSaved: (message: string) => void;
-}
-
-function roundMoney(n: number): number {
-  return Math.round((n + Number.EPSILON) * 100) / 100;
 }
 
 export function getMonthKey(date = new Date()): string {
@@ -73,7 +71,6 @@ export async function runEqualUtilitySplit(params: {
   const {
     property,
     leases,
-    existingCharges,
     totalAmount,
     category,
     splitBasis,
@@ -93,88 +90,113 @@ export async function runEqualUtilitySplit(params: {
   const targets = getMonthlyTargets(leases, property.id, splitBasis);
   if (targets.length === 0) return { createdCount: 0, skippedDuplicates: 0 };
 
-  const existingLeaseIds = new Set(
-    existingCharges
-      .filter(
-        (c) =>
-          c.propertyId === property.id &&
-          c.category === category &&
-          c.title.toLowerCase() === title.toLowerCase(),
-      )
-      .map((c) => c.leaseId),
-  );
-
-  const pending = targets.filter((t) => !existingLeaseIds.has(t.id));
-  const skippedDuplicates = targets.length - pending.length;
-  if (pending.length === 0) return { createdCount: 0, skippedDuplicates };
-
   const base = Math.floor((totalAmount * 100) / targets.length) / 100;
   const totalBaseCents = Math.round(base * 100) * targets.length;
   const remainderCents = Math.round(totalAmount * 100) - totalBaseCents;
 
-  const batch = writeBatch(db);
-  for (let i = 0; i < pending.length; i += 1) {
-    const lease = pending[i];
-    const shareAmt = roundMoney(base + (i < remainderCents ? 0.01 : 0));
-    const chargeId = generateSafeId('chg');
-    const autoNote = clampStr(
-      `Auto equal split (${targets.length} ${splitBasis === 'unit' ? 'units' : 'tenants'}) of ${formatCurrency(totalAmount, property.currency)}${notes.trim() ? ` · ${notes.trim()}` : ''}`,
-      SCHEMA_LIMITS.notesMax,
-    );
+  // Check fixed IDs (lease + category + month) inside a transaction against the database
+  let createdCount = 0;
+  let skippedDuplicates = 0;
+  const CHUNK_SIZE = 150;
 
-    batch.set(doc(db, 'charges', chargeId), {
-      id: chargeId,
-      propertyId: property.id,
-      propertyName: property.name,
-      leaseId: lease.id,
-      unitLabel: lease.unitLabel,
-      tenantUid: lease.tenantUid,
-      tenantName: lease.tenantName,
-      tenantEmail: lease.tenantEmail,
-      title: clampStr(title, SCHEMA_LIMITS.titleMax),
-      category,
-      amount: shareAmt,
-      currency: lease.currency || property.currency,
-      dueDate,
-      notes: autoNote,
-      status,
-      latestPaymentId: '',
-      createdByUid: currentUser.uid,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+  for (let start = 0; start < targets.length; start += CHUNK_SIZE) {
+    const chunk = targets.slice(start, start + CHUNK_SIZE);
+    const isLastChunk = start + CHUNK_SIZE >= targets.length;
 
-    if (lease.tenantUid) {
-      const notifId = generateSafeId('ntf');
-      batch.set(doc(db, 'notifications', notifId), {
-        id: notifId,
-        recipientUid: lease.tenantUid,
-        senderUid: currentUser.uid,
-        senderName: currentUser.fullName,
-        type: 'billing_notice',
-        title: clampStr(`New bill: ${title}`, SCHEMA_LIMITS.notifTitleMax),
-        body: clampStr(
-          `Your equal share for ${lease.unitLabel} is ${formatCurrency(shareAmt, lease.currency || property.currency)}, due ${dueDate}.`,
-          SCHEMA_LIMITS.notifBodyMax,
-        ),
-        relatedId: chargeId,
-        read: false,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+    const chunkResult = await runTransaction(db, async (tx) => {
+      const candidateRefs = chunk.map((lease, offset) => {
+        const idx = start + offset;
+        const chargeId = buildUtilityChargeId(lease.id, category, monthKey);
+        return {
+          lease,
+          idx,
+          chargeId,
+          ref: doc(db, 'charges', chargeId),
+        };
       });
-    }
-  }
 
-  if (scheduleId) {
-    batch.update(doc(db, 'utilitySchedules', scheduleId), {
-      lastAppliedMonth: monthKey,
-      updatedByUid: currentUser.uid,
-      updatedAt: serverTimestamp(),
+      // All reads MUST happen before any writes in a Firestore transaction
+      const chargeSnaps = await Promise.all(candidateRefs.map((item) => tx.get(item.ref)));
+      const schedRef = isLastChunk && scheduleId ? doc(db, 'utilitySchedules', scheduleId) : null;
+      const schedSnap = schedRef ? await tx.get(schedRef) : null;
+
+      let chunkCreated = 0;
+      let chunkSkipped = 0;
+
+      for (let i = 0; i < candidateRefs.length; i += 1) {
+        if (chargeSnaps[i].exists()) {
+          chunkSkipped += 1;
+          continue;
+        }
+        const { lease, idx, chargeId, ref } = candidateRefs[i];
+        const shareAmt = roundMoney(base + (idx < remainderCents ? 0.01 : 0));
+        const autoNote = clampStr(
+          `Auto equal split (${targets.length} ${splitBasis === 'unit' ? 'units' : 'tenants'}) of ${formatCurrency(totalAmount, property.currency)}${notes.trim() ? ` · ${notes.trim()}` : ''}`,
+          SCHEMA_LIMITS.notesMax,
+        );
+
+        tx.set(ref, {
+          id: chargeId,
+          propertyId: property.id,
+          propertyName: property.name,
+          leaseId: lease.id,
+          unitLabel: lease.unitLabel,
+          tenantUid: lease.tenantUid,
+          tenantName: lease.tenantName,
+          tenantEmail: lease.tenantEmail,
+          title: clampStr(title, SCHEMA_LIMITS.titleMax),
+          category,
+          amount: shareAmt,
+          amountPaid: 0,
+          balance: shareAmt,
+          currency: lease.currency || property.currency,
+          dueDate,
+          notes: autoNote,
+          status,
+          latestPaymentId: '',
+          createdByUid: currentUser.uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+
+        if (lease.tenantUid) {
+          const notifId = generateSafeId('ntf');
+          tx.set(doc(db, 'notifications', notifId), {
+            id: notifId,
+            recipientUid: lease.tenantUid,
+            senderUid: currentUser.uid,
+            senderName: currentUser.fullName,
+            type: 'billing_notice',
+            title: clampStr(`New bill: ${title}`, SCHEMA_LIMITS.notifTitleMax),
+            body: clampStr(
+              `Your equal share for ${lease.unitLabel} is ${formatCurrency(shareAmt, lease.currency || property.currency)}, due ${dueDate}.`,
+              SCHEMA_LIMITS.notifBodyMax,
+            ),
+            relatedId: chargeId,
+            read: false,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+        chunkCreated += 1;
+      }
+
+      if (schedRef && schedSnap?.exists()) {
+        tx.update(schedRef, {
+          lastAppliedMonth: monthKey,
+          updatedByUid: currentUser.uid,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      return { chunkCreated, chunkSkipped };
     });
+
+    createdCount += chunkResult.chunkCreated;
+    skippedDuplicates += chunkResult.chunkSkipped;
   }
 
-  await batch.commit();
-  return { createdCount: pending.length, skippedDuplicates };
+  return { createdCount, skippedDuplicates };
 }
 
 export const AutoElectricModal: React.FC<AutoElectricModalProps> = ({

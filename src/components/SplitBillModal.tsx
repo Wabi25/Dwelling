@@ -15,6 +15,7 @@ import {
   formatCurrency,
   formatShortDate,
   generateSafeId,
+  getChargeAmountPaid,
   getDaysUntilDue,
 } from '../utils/format';
 import { BottomSheet } from './BottomSheet';
@@ -133,7 +134,8 @@ export const SplitBillModal: React.FC<SplitBillModalProps> = ({
   if (!charge) return null;
 
   const canModifyOriginal =
-    charge.status === 'unpaid' || charge.status === 'overdue' || charge.status === 'rejected';
+    (charge.status === 'unpaid' || charge.status === 'overdue' || charge.status === 'rejected') &&
+    getChargeAmountPaid(charge) <= 0;
 
   const addItemRow = (presetCategory?: ChargeCategory) => {
     const cat: ChargeCategory = presetCategory || 'other';
@@ -180,7 +182,7 @@ export const SplitBillModal: React.FC<SplitBillModalProps> = ({
     setError(null);
 
     if (!canModifyOriginal) {
-      setError('Paid or in-review bills cannot be split.');
+      setError('Paid, partially paid, or in-review bills cannot be split.');
       return;
     }
 
@@ -227,6 +229,8 @@ export const SplitBillModal: React.FC<SplitBillModalProps> = ({
             title: cleanTitle,
             category: it.category,
             amount: amt,
+            amountPaid: 0,
+            balance: amt,
             currency: charge.currency,
             dueDate: due,
             notes: clampStr(it.notes || `Split from ${charge.title}`, SCHEMA_LIMITS.notesMax),
@@ -294,6 +298,8 @@ export const SplitBillModal: React.FC<SplitBillModalProps> = ({
             title: shareTitle,
             category: charge.category,
             amount: share.amount,
+            amountPaid: 0,
+            balance: share.amount,
             currency: targetLease.currency || charge.currency,
             dueDate: charge.dueDate,
             notes: clampStr(

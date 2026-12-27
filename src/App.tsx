@@ -3,15 +3,24 @@ import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
 import {
   collection,
   doc,
+  getAggregateFromServer,
+  getCountFromServer,
   getDoc,
+  getDocs,
   limit,
   onSnapshot,
+  orderBy,
   query,
   serverTimestamp,
   setDoc,
+  startAfter,
+  sum,
   updateDoc,
   where,
   writeBatch,
+  type DocumentData,
+  type QueryConstraint,
+  type QueryDocumentSnapshot,
 } from 'firebase/firestore';
 import {
   Bell,
@@ -28,8 +37,13 @@ import type {
   AppNotification,
   AppTab,
   Charge,
+  ChargeCategory,
+  ChargeFilterKey,
+  ChargeStatus,
   Lease,
   Payment,
+  PaymentFilterKey,
+  PortfolioTotals,
   Property,
   StaffInvite,
   StaffMessage,
@@ -41,14 +55,17 @@ import {
   LEGACY_PROPERTY_IMAGE_MAP,
   formatCurrency,
   formatRoleLabel,
+  getChargeBalance,
   getDaysUntilDue,
   getEffectiveChargeStatus,
   isManagerRole,
+  isOpenChargeStatus,
   isOwnerOrAdminRole,
   isOwnerRole,
   isStaffRole,
   normalizeEmail,
   resolvePropertyImagePath,
+  roundMoney,
   todayISO,
 } from './utils/format';
 import { showLocalNotification, syncNotificationPermission } from './utils/notifications';
@@ -95,6 +112,49 @@ import { ReminderModal } from './components/ReminderModal';
 import { StaffInviteModal } from './components/StaffInviteModal';
 import { OfflineIndicator } from './components/OfflineIndicator';
 
+const CHARGES_PAGE_SIZE = 25;
+const PAYMENTS_PAGE_SIZE = 25;
+const NOTIFS_PAGE_SIZE = 30;
+const CHAT_PAGE_SIZE = 40;
+const OPEN_CHARGE_STATUSES: ChargeStatus[] = ['unpaid', 'partially_paid', 'overdue', 'rejected'];
+const OVERDUE_QUERY_STATUSES: ChargeStatus[] = ['unpaid', 'overdue'];
+
+const EMPTY_TOTALS: PortfolioTotals = {
+  totalBilled: 0,
+  totalCollected: 0,
+  totalOutstanding: 0,
+  totalAdvanceCredit: 0,
+  totalChargesCount: 0,
+  openChargesCount: 0,
+  partiallyPaidCount: 0,
+  overdueChargesCount: 0,
+  paidChargesCount: 0,
+  pendingPaymentsCount: 0,
+  acceptedPaymentsCount: 0,
+  rejectedPaymentsCount: 0,
+  totalPaymentsCount: 0,
+  unreadNotificationsCount: 0,
+  loaded: false,
+};
+
+function mergeById<T extends { id: string }>(first: T[], second: T[]): T[] {
+  const seen = new Set<string>();
+  const out: T[] = [];
+  for (const item of first) {
+    if (!seen.has(item.id)) {
+      seen.add(item.id);
+      out.push(item);
+    }
+  }
+  for (const item of second) {
+    if (!seen.has(item.id)) {
+      seen.add(item.id);
+      out.push(item);
+    }
+  }
+  return out;
+}
+
 export default function App() {
   const [authReady, setAuthReady] = useState(false);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
@@ -109,14 +169,50 @@ export default function App() {
   // Domain state synced from Firestore
   const [properties, setProperties] = useState<Property[]>([]);
   const [leases, setLeases] = useState<Lease[]>([]);
-  const [charges, setCharges] = useState<Charge[]>([]);
-  const [payments, setPayments] = useState<Payment[]>([]);
-  const [notifications, setNotifications] = useState<AppNotification[]>([]);
+  const [chargesPage1, setChargesPage1] = useState<Charge[]>([]);
+  const [chargesExtra, setChargesExtra] = useState<Charge[]>([]);
+  const [chargesCursor, setChargesCursor] = useState<QueryDocumentSnapshot<DocumentData> | null>(null);
+  const [hasMoreCharges, setHasMoreCharges] = useState(false);
+  const [loadingMoreCharges, setLoadingMoreCharges] = useState(false);
+  const [chargeFilter, setChargeFilter] = useState<ChargeFilterKey>('all');
+  const [chargeCategoryFilter, setChargeCategoryFilter] = useState<'all' | ChargeCategory>('all');
+  const [chargePropertyFilter, setChargePropertyFilter] = useState<string>('all');
+  const [fanoutChargesLimit, setFanoutChargesLimit] = useState<number>(CHARGES_PAGE_SIZE);
+
+  const [paymentsPage1, setPaymentsPage1] = useState<Payment[]>([]);
+  const [paymentsExtra, setPaymentsExtra] = useState<Payment[]>([]);
+  const [paymentsCursor, setPaymentsCursor] = useState<QueryDocumentSnapshot<DocumentData> | null>(null);
+  const [hasMorePayments, setHasMorePayments] = useState(false);
+  const [loadingMorePayments, setLoadingMorePayments] = useState(false);
+  const [paymentFilter, setPaymentFilter] = useState<PaymentFilterKey>('all');
+
+  const [upcomingChargesPreview, setUpcomingChargesPreview] = useState<Charge[]>([]);
+  const [pendingPaymentsPreview, setPendingPaymentsPreview] = useState<Payment[]>([]);
+  const [totals, setTotals] = useState<PortfolioTotals>(EMPTY_TOTALS);
+  const [totalRefreshKey, setTotalRefreshKey] = useState(0);
+
+  const [notificationsPage1, setNotificationsPage1] = useState<AppNotification[]>([]);
+  const [notificationsExtra, setNotificationsExtra] = useState<AppNotification[]>([]);
+  const [notifCursor, setNotifCursor] = useState<QueryDocumentSnapshot<DocumentData> | null>(null);
+  const [hasMoreNotifs, setHasMoreNotifs] = useState(false);
+  const [loadingMoreNotifs, setLoadingMoreNotifs] = useState(false);
+
   const [allUsers, setAllUsers] = useState<UserProfile[]>([]);
   const [staffInvites, setStaffInvites] = useState<StaffInvite[]>([]);
   const [staffMessages, setStaffMessages] = useState<StaffMessage[]>([]);
   const [utilitySchedules, setUtilitySchedules] = useState<UtilitySchedule[]>([]);
   const [unreadChatCount, setUnreadChatCount] = useState(0);
+
+  const bumpTotals = useCallback(() => {
+    setTotalRefreshKey((k) => k + 1);
+  }, []);
+
+  const charges = useMemo(() => mergeById(chargesPage1, chargesExtra), [chargesPage1, chargesExtra]);
+  const payments = useMemo(() => mergeById(paymentsPage1, paymentsExtra), [paymentsPage1, paymentsExtra]);
+  const notifications = useMemo(
+    () => mergeById(notificationsPage1, notificationsExtra),
+    [notificationsPage1, notificationsExtra],
+  );
 
   // User preferences (theme + notification toggles)
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => loadThemeMode());
@@ -266,9 +362,26 @@ export default function App() {
     if (!profile) {
       setProperties([]);
       setLeases([]);
-      setCharges([]);
-      setPayments([]);
-      setNotifications([]);
+      setChargesPage1([]);
+      setChargesExtra([]);
+      setChargesCursor(null);
+      setHasMoreCharges(false);
+      setChargeFilter('all');
+      setChargeCategoryFilter('all');
+      setChargePropertyFilter('all');
+      setFanoutChargesLimit(CHARGES_PAGE_SIZE);
+      setPaymentsPage1([]);
+      setPaymentsExtra([]);
+      setPaymentsCursor(null);
+      setHasMorePayments(false);
+      setPaymentFilter('all');
+      setUpcomingChargesPreview([]);
+      setPendingPaymentsPreview([]);
+      setTotals(EMPTY_TOTALS);
+      setNotificationsPage1([]);
+      setNotificationsExtra([]);
+      setNotifCursor(null);
+      setHasMoreNotifs(false);
       setAllUsers([]);
       setStaffInvites([]);
       setStaffMessages([]);
@@ -328,6 +441,44 @@ export default function App() {
     () => Array.from(new Set((profile?.assignedPropertyIds || []).filter(Boolean))).slice(0, 20).sort().join(','),
     [profile?.assignedPropertyIds],
   );
+  const assignedIdsList = useMemo(
+    () => (assignedPropsKey ? assignedPropsKey.split(',').filter(Boolean).slice(0, 20) : []),
+    [assignedPropsKey],
+  );
+
+  // Default verification queue filter for staff
+  useEffect(() => {
+    if (!role) return;
+    setPaymentFilter(isStaffRole(role) ? 'pending' : 'all');
+  }, [role]);
+
+  // Reset pagination when charge/payment filters change
+  const handleChargeFilterChange = useCallback((next: ChargeFilterKey) => {
+    setChargeFilter(next);
+    setChargesExtra([]);
+    setChargesCursor(null);
+    setFanoutChargesLimit(CHARGES_PAGE_SIZE);
+  }, []);
+
+  const handleChargeCategoryFilterChange = useCallback((next: 'all' | ChargeCategory) => {
+    setChargeCategoryFilter(next);
+    setChargesExtra([]);
+    setChargesCursor(null);
+    setFanoutChargesLimit(CHARGES_PAGE_SIZE);
+  }, []);
+
+  const handleChargePropertyFilterChange = useCallback((next: string) => {
+    setChargePropertyFilter(next);
+    setChargesExtra([]);
+    setChargesCursor(null);
+    setFanoutChargesLimit(CHARGES_PAGE_SIZE);
+  }, []);
+
+  const handlePaymentFilterChange = useCallback((next: PaymentFilterKey) => {
+    setPaymentFilter(next);
+    setPaymentsExtra([]);
+    setPaymentsCursor(null);
+  }, []);
 
   // Keep own user profile synced (picks up live role / property assignment updates)
   useEffect(() => {
@@ -361,30 +512,25 @@ export default function App() {
     return unsub;
   }, [uid]);
 
-  // Scoped Firestore listeners
+  // Scoped base Firestore listeners (ordered, matching firestore.indexes.json)
   useEffect(() => {
     if (!uid || !email || !role) return;
 
     const unsubs: Array<() => void> = [];
-    const assignedIds = assignedPropsKey ? assignedPropsKey.split(',').filter(Boolean).slice(0, 20) : [];
+    const assignedIds = assignedIdsList;
 
-    // 1. Notifications listener (always scoped to recipientUid)
+    // 1. Notifications listener (ordered newest first, paginated)
     const notifQ = query(
       collection(db, 'notifications'),
       where('recipientUid', '==', uid),
-      limit(60),
+      orderBy('createdAt', 'desc'),
+      limit(NOTIFS_PAGE_SIZE),
     );
     unsubs.push(
       onSnapshot(
         notifQ,
         (snap) => {
-          const items = snap.docs
-            .map((d) => d.data() as AppNotification)
-            .sort((a, b) => {
-              const ta = a.createdAt && typeof a.createdAt.toMillis === 'function' ? a.createdAt.toMillis() : 0;
-              const tb = b.createdAt && typeof b.createdAt.toMillis === 'function' ? b.createdAt.toMillis() : 0;
-              return tb - ta;
-            });
+          const items = snap.docs.map((d) => d.data() as AppNotification);
 
           if (!firstNotifSnapshot.current) {
             const prefs = notifPrefsRef.current;
@@ -408,7 +554,10 @@ export default function App() {
           }
           firstNotifSnapshot.current = false;
           for (const item of items) seenNotifIds.current.add(item.id);
-          setNotifications(items);
+          setNotificationsPage1(items);
+          setNotifCursor((prev) => prev || snap.docs[snap.docs.length - 1] || null);
+          setHasMoreNotifs(snap.docs.length === NOTIFS_PAGE_SIZE);
+          bumpTotals();
         },
         (error) => handleFirestoreError(error, OperationType.LIST, 'notifications'),
       ),
@@ -417,8 +566,13 @@ export default function App() {
     if (isStaff) {
       // Properties: owners/admins see all; managers see only assigned properties
       const propsQ = isOwnerOrAdmin
-        ? query(collection(db, 'properties'), limit(50))
-        : query(collection(db, 'properties'), where('managerIds', 'array-contains', uid), limit(50));
+        ? query(collection(db, 'properties'), orderBy('name', 'asc'), limit(50))
+        : query(
+            collection(db, 'properties'),
+            where('managerIds', 'array-contains', uid),
+            orderBy('name', 'asc'),
+            limit(50),
+          );
 
       unsubs.push(
         onSnapshot(
@@ -448,40 +602,42 @@ export default function App() {
         ),
       );
 
-      // Leases, charges, payments, utilitySchedules: scoped by assignedPropertyIds for managers
+      // Leases & utilitySchedules: scoped by assignedPropertyIds for managers
       if (isOwnerOrAdmin || assignedIds.length > 0) {
         const leasesQ = isOwnerOrAdmin
-          ? query(collection(db, 'leases'), limit(100))
-          : query(collection(db, 'leases'), where('propertyId', 'in', assignedIds), limit(100));
-        const chargesQ = isOwnerOrAdmin
-          ? query(collection(db, 'charges'), limit(150))
-          : query(collection(db, 'charges'), where('propertyId', 'in', assignedIds), limit(150));
-        const paymentsQ = isOwnerOrAdmin
-          ? query(collection(db, 'payments'), limit(100))
-          : query(collection(db, 'payments'), where('propertyId', 'in', assignedIds), limit(100));
+          ? query(collection(db, 'leases'), orderBy('unitLabel', 'asc'), limit(100))
+          : query(
+              collection(db, 'leases'),
+              where('propertyId', 'in', assignedIds),
+              orderBy('unitLabel', 'asc'),
+              limit(100),
+            );
         const schedQ = isOwnerOrAdmin
-          ? query(collection(db, 'utilitySchedules'), limit(40))
-          : query(collection(db, 'utilitySchedules'), where('propertyId', 'in', assignedIds), limit(40));
+          ? query(collection(db, 'utilitySchedules'), orderBy('propertyName', 'asc'), limit(40))
+          : query(
+              collection(db, 'utilitySchedules'),
+              where('propertyId', 'in', assignedIds),
+              orderBy('propertyName', 'asc'),
+              limit(40),
+            );
+        const pendingPayQ = isOwnerOrAdmin
+          ? query(collection(db, 'payments'), where('status', '==', 'pending'), orderBy('paidDate', 'desc'), limit(6))
+          : query(
+              collection(db, 'payments'),
+              where('propertyId', 'in', assignedIds),
+              where('status', '==', 'pending'),
+              orderBy('paidDate', 'desc'),
+              limit(6),
+            );
 
         unsubs.push(
           onSnapshot(
             leasesQ,
-            (snap) => setLeases(snap.docs.map((d) => d.data() as Lease)),
+            (snap) => {
+              setLeases(snap.docs.map((d) => d.data() as Lease));
+              bumpTotals();
+            },
             (error) => handleFirestoreError(error, OperationType.LIST, 'leases'),
-          ),
-        );
-        unsubs.push(
-          onSnapshot(
-            chargesQ,
-            (snap) => setCharges(snap.docs.map((d) => d.data() as Charge)),
-            (error) => handleFirestoreError(error, OperationType.LIST, 'charges'),
-          ),
-        );
-        unsubs.push(
-          onSnapshot(
-            paymentsQ,
-            (snap) => setPayments(snap.docs.map((d) => d.data() as Payment)),
-            (error) => handleFirestoreError(error, OperationType.LIST, 'payments'),
           ),
         );
         unsubs.push(
@@ -491,18 +647,27 @@ export default function App() {
             (error) => handleFirestoreError(error, OperationType.LIST, 'utilitySchedules'),
           ),
         );
+        unsubs.push(
+          onSnapshot(
+            pendingPayQ,
+            (snap) => {
+              setPendingPaymentsPreview(snap.docs.map((d) => d.data() as Payment));
+              bumpTotals();
+            },
+            (error) => handleFirestoreError(error, OperationType.LIST, 'payments'),
+          ),
+        );
       } else {
         setLeases([]);
-        setCharges([]);
-        setPayments([]);
         setUtilitySchedules([]);
+        setPendingPaymentsPreview([]);
       }
 
       // Users list: strictly owner/admin (managers load co-staff via individual getDoc below)
       if (isOwnerOrAdmin) {
         unsubs.push(
           onSnapshot(
-            query(collection(db, 'users'), limit(100)),
+            query(collection(db, 'users'), orderBy('fullName', 'asc'), limit(100)),
             (snap) => setAllUsers(snap.docs.map((d) => d.data() as UserProfile)),
             (error) => handleFirestoreError(error, OperationType.LIST, 'users'),
           ),
@@ -513,7 +678,7 @@ export default function App() {
       if (isOwner) {
         unsubs.push(
           onSnapshot(
-            query(collection(db, 'staffInvites'), limit(50)),
+            query(collection(db, 'staffInvites'), orderBy('createdAt', 'desc'), limit(50)),
             (snap) => setStaffInvites(snap.docs.map((d) => d.data() as StaffInvite)),
             (error) => handleFirestoreError(error, OperationType.LIST, 'staffInvites'),
           ),
@@ -521,7 +686,12 @@ export default function App() {
       } else if (isAdmin) {
         unsubs.push(
           onSnapshot(
-            query(collection(db, 'staffInvites'), where('role', '==', 'manager'), limit(50)),
+            query(
+              collection(db, 'staffInvites'),
+              where('role', '==', 'manager'),
+              orderBy('createdAt', 'desc'),
+              limit(50),
+            ),
             (snap) => setStaffInvites(snap.docs.map((d) => d.data() as StaffInvite)),
             (error) => handleFirestoreError(error, OperationType.LIST, 'staffInvites'),
           ),
@@ -532,15 +702,9 @@ export default function App() {
 
       unsubs.push(
         onSnapshot(
-          query(collection(db, 'staffMessages'), limit(80)),
+          query(collection(db, 'staffMessages'), orderBy('createdAt', 'desc'), limit(CHAT_PAGE_SIZE)),
           (snap) => {
-            const list = snap.docs
-              .map((d) => d.data() as StaffMessage)
-              .sort((a, b) => {
-                const ta = a.createdAt && typeof a.createdAt.toMillis === 'function' ? a.createdAt.toMillis() : Number.MAX_SAFE_INTEGER;
-                const tb = b.createdAt && typeof b.createdAt.toMillis === 'function' ? b.createdAt.toMillis() : Number.MAX_SAFE_INTEGER;
-                return ta - tb;
-              });
+            const list = snap.docs.map((d) => d.data() as StaffMessage).reverse();
 
             if (!firstChatSnapshot.current) {
               let newlyArrived = 0;
@@ -571,25 +735,27 @@ export default function App() {
       // Tenant listeners strictly scoped to own email/uid
       unsubs.push(
         onSnapshot(
-          query(collection(db, 'leases'), where('tenantEmail', '==', email), limit(20)),
+          query(collection(db, 'leases'), where('tenantEmail', '==', email), orderBy('unitLabel', 'asc'), limit(20)),
           (snap) => {
-            const list = snap.docs.map((d) => d.data() as Lease);
-            setLeases(list);
+            setLeases(snap.docs.map((d) => d.data() as Lease));
+            bumpTotals();
           },
           (error) => handleFirestoreError(error, OperationType.LIST, 'leases'),
         ),
       );
       unsubs.push(
         onSnapshot(
-          query(collection(db, 'charges'), where('tenantEmail', '==', email), limit(100)),
-          (snap) => setCharges(snap.docs.map((d) => d.data() as Charge)),
-          (error) => handleFirestoreError(error, OperationType.LIST, 'charges'),
-        ),
-      );
-      unsubs.push(
-        onSnapshot(
-          query(collection(db, 'payments'), where('tenantUid', '==', uid), limit(60)),
-          (snap) => setPayments(snap.docs.map((d) => d.data() as Payment)),
+          query(
+            collection(db, 'payments'),
+            where('tenantUid', '==', uid),
+            where('status', '==', 'pending'),
+            orderBy('paidDate', 'desc'),
+            limit(6),
+          ),
+          (snap) => {
+            setPendingPaymentsPreview(snap.docs.map((d) => d.data() as Payment));
+            bumpTotals();
+          },
           (error) => handleFirestoreError(error, OperationType.LIST, 'payments'),
         ),
       );
@@ -598,7 +764,461 @@ export default function App() {
     return () => {
       for (const u of unsubs) u();
     };
-  }, [uid, email, role, isStaff, isOwner, isAdmin, isOwnerOrAdmin, assignedPropsKey]);
+  }, [uid, email, role, isStaff, isOwner, isAdmin, isOwnerOrAdmin, assignedIdsList, bumpTotals]);
+
+  // Lightweight live preview for Dashboard upcoming dues (top 6 open bills)
+  useEffect(() => {
+    if (!uid || !email || !role) return;
+    if (isManager && assignedIdsList.length === 0) {
+      setUpcomingChargesPreview([]);
+      return;
+    }
+
+    const unsubs: Array<() => void> = [];
+    if (isManager && assignedIdsList.length > 1) {
+      // Firestore disallows two 'in' clauses; subscribe per assigned property and merge
+      const buckets = new Map<string, Charge[]>();
+      const pushMerged = () => {
+        const merged: Charge[] = [];
+        for (const list of buckets.values()) merged.push(...list);
+        merged.sort((a, b) => a.dueDate.localeCompare(b.dueDate) || a.id.localeCompare(b.id));
+        setUpcomingChargesPreview(merged.slice(0, 6));
+      };
+      for (const pid of assignedIdsList) {
+        const q = query(
+          collection(db, 'charges'),
+          where('propertyId', '==', pid),
+          where('status', 'in', OPEN_CHARGE_STATUSES),
+          orderBy('dueDate', 'asc'),
+          limit(6),
+        );
+        unsubs.push(
+          onSnapshot(
+            q,
+            (snap) => {
+              buckets.set(pid, snap.docs.map((d) => d.data() as Charge));
+              pushMerged();
+            },
+            (error) => handleFirestoreError(error, OperationType.LIST, 'charges'),
+          ),
+        );
+      }
+    } else {
+      const constraints: QueryConstraint[] = [];
+      if (isManager) constraints.push(where('propertyId', '==', assignedIdsList[0]));
+      else if (!isStaff) constraints.push(where('tenantEmail', '==', email));
+      constraints.push(where('status', 'in', OPEN_CHARGE_STATUSES));
+      constraints.push(orderBy('dueDate', 'asc'));
+      constraints.push(limit(6));
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'charges'), ...constraints),
+          (snap) => setUpcomingChargesPreview(snap.docs.map((d) => d.data() as Charge)),
+          (error) => handleFirestoreError(error, OperationType.LIST, 'charges'),
+        ),
+      );
+    }
+
+    return () => {
+      for (const u of unsubs) u();
+    };
+  }, [uid, email, role, isStaff, isManager, assignedIdsList]);
+
+  // Build reusable filter constraints for Charges pagination
+  const needsChargeFanout =
+    isManager &&
+    assignedIdsList.length > 1 &&
+    chargePropertyFilter === 'all' &&
+    (chargeFilter === 'open' || chargeFilter === 'overdue');
+
+  const buildChargeConstraints = useCallback(
+    (overridePropertyId?: string): QueryConstraint[] => {
+      const constraints: QueryConstraint[] = [];
+      if (isStaff) {
+        if (overridePropertyId) {
+          constraints.push(where('propertyId', '==', overridePropertyId));
+        } else if (chargePropertyFilter !== 'all') {
+          if (isManager && !assignedIdsList.includes(chargePropertyFilter)) {
+            constraints.push(where('propertyId', 'in', assignedIdsList));
+          } else {
+            constraints.push(where('propertyId', '==', chargePropertyFilter));
+          }
+        } else if (isManager) {
+          constraints.push(
+            assignedIdsList.length === 1
+              ? where('propertyId', '==', assignedIdsList[0])
+              : where('propertyId', 'in', assignedIdsList),
+          );
+        }
+      } else {
+        constraints.push(where('tenantEmail', '==', email));
+      }
+
+      if (chargeFilter === 'open') {
+        constraints.push(where('status', 'in', OPEN_CHARGE_STATUSES));
+      } else if (chargeFilter === 'overdue') {
+        constraints.push(where('status', 'in', OVERDUE_QUERY_STATUSES));
+        constraints.push(where('dueDate', '<', todayISO()));
+      } else if (chargeFilter !== 'all') {
+        constraints.push(where('status', '==', chargeFilter));
+      }
+
+      if (chargeCategoryFilter !== 'all') {
+        constraints.push(where('category', '==', chargeCategoryFilter));
+      }
+
+      constraints.push(orderBy('dueDate', 'asc'));
+      return constraints;
+    },
+    [isStaff, isManager, assignedIdsList, email, chargePropertyFilter, chargeFilter, chargeCategoryFilter],
+  );
+
+  // Ordered, filtered, paginated Charges listener (page 1 live)
+  useEffect(() => {
+    if (!uid || !email || !role) return;
+    if (isManager && assignedIdsList.length === 0) {
+      setChargesPage1([]);
+      setChargesExtra([]);
+      setChargesCursor(null);
+      setHasMoreCharges(false);
+      return;
+    }
+
+    if (needsChargeFanout) {
+      const unsubs: Array<() => void> = [];
+      const buckets = new Map<string, Charge[]>();
+      const pushMerged = () => {
+        const merged: Charge[] = [];
+        for (const list of buckets.values()) merged.push(...list);
+        merged.sort((a, b) => a.dueDate.localeCompare(b.dueDate) || a.id.localeCompare(b.id));
+        setChargesPage1(merged.slice(0, fanoutChargesLimit));
+        setChargesExtra([]);
+        setChargesCursor(null);
+        setHasMoreCharges(merged.length > fanoutChargesLimit);
+      };
+      for (const pid of assignedIdsList) {
+        const q = query(collection(db, 'charges'), ...buildChargeConstraints(pid), limit(fanoutChargesLimit + 1));
+        unsubs.push(
+          onSnapshot(
+            q,
+            (snap) => {
+              buckets.set(pid, snap.docs.map((d) => d.data() as Charge));
+              pushMerged();
+              bumpTotals();
+            },
+            (error) => handleFirestoreError(error, OperationType.LIST, 'charges'),
+          ),
+        );
+      }
+      return () => {
+        for (const u of unsubs) u();
+      };
+    }
+
+    const page1Q = query(collection(db, 'charges'), ...buildChargeConstraints(), limit(CHARGES_PAGE_SIZE));
+    const unsub = onSnapshot(
+      page1Q,
+      (snap) => {
+        const items = snap.docs.map((d) => d.data() as Charge);
+        setChargesPage1(items);
+        setChargesCursor((prev) => prev || snap.docs[snap.docs.length - 1] || null);
+        setHasMoreCharges(snap.docs.length === CHARGES_PAGE_SIZE);
+        bumpTotals();
+      },
+      (error) => handleFirestoreError(error, OperationType.LIST, 'charges'),
+    );
+    return unsub;
+  }, [
+    uid,
+    email,
+    role,
+    isManager,
+    assignedIdsList,
+    needsChargeFanout,
+    fanoutChargesLimit,
+    buildChargeConstraints,
+    bumpTotals,
+  ]);
+
+  const handleLoadMoreCharges = useCallback(async () => {
+    if (needsChargeFanout) {
+      setFanoutChargesLimit((prev) => prev + CHARGES_PAGE_SIZE);
+      return;
+    }
+    if (!chargesCursor || loadingMoreCharges) return;
+    setLoadingMoreCharges(true);
+    try {
+      const nextQ = query(
+        collection(db, 'charges'),
+        ...buildChargeConstraints(),
+        startAfter(chargesCursor),
+        limit(CHARGES_PAGE_SIZE),
+      );
+      const snap = await getDocs(nextQ);
+      const items = snap.docs.map((d) => d.data() as Charge);
+      setChargesExtra((prev) => mergeById(prev, items));
+      if (snap.docs.length > 0) setChargesCursor(snap.docs[snap.docs.length - 1]);
+      setHasMoreCharges(snap.docs.length === CHARGES_PAGE_SIZE);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, 'charges');
+    } finally {
+      setLoadingMoreCharges(false);
+    }
+  }, [needsChargeFanout, chargesCursor, loadingMoreCharges, buildChargeConstraints]);
+
+  // Build reusable filter constraints for Payments pagination
+  const buildPaymentConstraints = useCallback((): QueryConstraint[] => {
+    const constraints: QueryConstraint[] = [];
+    if (isStaff) {
+      if (isManager) {
+        constraints.push(
+          assignedIdsList.length === 1
+            ? where('propertyId', '==', assignedIdsList[0])
+            : where('propertyId', 'in', assignedIdsList),
+        );
+      }
+    } else {
+      constraints.push(where('tenantUid', '==', uid));
+    }
+
+    if (paymentFilter !== 'all') {
+      constraints.push(where('status', '==', paymentFilter));
+    }
+
+    constraints.push(orderBy('paidDate', 'desc'));
+    return constraints;
+  }, [isStaff, isManager, assignedIdsList, uid, paymentFilter]);
+
+  // Ordered, filtered, paginated Payments listener (page 1 live)
+  useEffect(() => {
+    if (!uid || !email || !role) return;
+    if (isManager && assignedIdsList.length === 0) {
+      setPaymentsPage1([]);
+      setPaymentsExtra([]);
+      setPaymentsCursor(null);
+      setHasMorePayments(false);
+      return;
+    }
+
+    const page1Q = query(collection(db, 'payments'), ...buildPaymentConstraints(), limit(PAYMENTS_PAGE_SIZE));
+    const unsub = onSnapshot(
+      page1Q,
+      (snap) => {
+        const items = snap.docs.map((d) => d.data() as Payment);
+        setPaymentsPage1(items);
+        setPaymentsCursor((prev) => prev || snap.docs[snap.docs.length - 1] || null);
+        setHasMorePayments(snap.docs.length === PAYMENTS_PAGE_SIZE);
+        bumpTotals();
+      },
+      (error) => handleFirestoreError(error, OperationType.LIST, 'payments'),
+    );
+    return unsub;
+  }, [uid, email, role, isManager, assignedIdsList, buildPaymentConstraints, bumpTotals]);
+
+  const handleLoadMorePayments = useCallback(async () => {
+    if (!paymentsCursor || loadingMorePayments) return;
+    setLoadingMorePayments(true);
+    try {
+      const nextQ = query(
+        collection(db, 'payments'),
+        ...buildPaymentConstraints(),
+        startAfter(paymentsCursor),
+        limit(PAYMENTS_PAGE_SIZE),
+      );
+      const snap = await getDocs(nextQ);
+      const items = snap.docs.map((d) => d.data() as Payment);
+      setPaymentsExtra((prev) => mergeById(prev, items));
+      if (snap.docs.length > 0) setPaymentsCursor(snap.docs[snap.docs.length - 1]);
+      setHasMorePayments(snap.docs.length === PAYMENTS_PAGE_SIZE);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, 'payments');
+    } finally {
+      setLoadingMorePayments(false);
+    }
+  }, [paymentsCursor, loadingMorePayments, buildPaymentConstraints]);
+
+  const handleLoadMoreNotifs = useCallback(async () => {
+    if (!uid || !notifCursor || loadingMoreNotifs) return;
+    setLoadingMoreNotifs(true);
+    try {
+      const nextQ = query(
+        collection(db, 'notifications'),
+        where('recipientUid', '==', uid),
+        orderBy('createdAt', 'desc'),
+        startAfter(notifCursor),
+        limit(NOTIFS_PAGE_SIZE),
+      );
+      const snap = await getDocs(nextQ);
+      const items = snap.docs.map((d) => d.data() as AppNotification);
+      setNotificationsExtra((prev) => mergeById(prev, items));
+      if (snap.docs.length > 0) setNotifCursor(snap.docs[snap.docs.length - 1]);
+      setHasMoreNotifs(snap.docs.length === NOTIFS_PAGE_SIZE);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, 'notifications');
+    } finally {
+      setLoadingMoreNotifs(false);
+    }
+  }, [uid, notifCursor, loadingMoreNotifs]);
+
+  // Full-portfolio server aggregations (covers ALL records, not just the loaded page)
+  useEffect(() => {
+    if (!uid || !email || !role) return;
+    if (isManager && assignedIdsList.length === 0) {
+      setTotals({ ...EMPTY_TOTALS, loaded: true });
+      return;
+    }
+
+    let cancelled = false;
+    const scopeChargeBase = (): QueryConstraint[] => {
+      if (isOwnerOrAdmin) return [];
+      if (isManager) {
+        return assignedIdsList.length === 1
+          ? [where('propertyId', '==', assignedIdsList[0])]
+          : [where('propertyId', 'in', assignedIdsList)];
+      }
+      return [where('tenantEmail', '==', email)];
+    };
+    const scopeLeaseBase = (): QueryConstraint[] => {
+      if (isOwnerOrAdmin) return [];
+      if (isManager) {
+        return assignedIdsList.length === 1
+          ? [where('propertyId', '==', assignedIdsList[0])]
+          : [where('propertyId', 'in', assignedIdsList)];
+      }
+      return [where('tenantEmail', '==', email)];
+    };
+    const scopePayBase = (): QueryConstraint[] => {
+      if (isOwnerOrAdmin) return [];
+      if (isManager) {
+        return assignedIdsList.length === 1
+          ? [where('propertyId', '==', assignedIdsList[0])]
+          : [where('propertyId', 'in', assignedIdsList)];
+      }
+      return [where('tenantUid', '==', uid)];
+    };
+
+    const runAggregations = async () => {
+      try {
+        const cBase = scopeChargeBase();
+        const lBase = scopeLeaseBase();
+        const pBase = scopePayBase();
+        const todayStr = todayISO();
+
+        const overdueCountPromise =
+          isManager && assignedIdsList.length > 1
+            ? Promise.all(
+                assignedIdsList.map((pid) =>
+                  getCountFromServer(
+                    query(
+                      collection(db, 'charges'),
+                      where('propertyId', '==', pid),
+                      where('status', 'in', OVERDUE_QUERY_STATUSES),
+                      where('dueDate', '<', todayStr),
+                    ),
+                  ),
+                ),
+              ).then((snaps) => snaps.reduce((acc, s) => acc + s.data().count, 0))
+            : getCountFromServer(
+                query(
+                  collection(db, 'charges'),
+                  ...cBase,
+                  where('status', 'in', OVERDUE_QUERY_STATUSES),
+                  where('dueDate', '<', todayStr),
+                ),
+              ).then((s) => s.data().count);
+
+        const [
+          billedAgg,
+          paidFullAgg,
+          partialPaidAgg,
+          pendingPartialAgg,
+          creditAgg,
+          totalChargesSnap,
+          unpaidCountSnap,
+          partialCountSnap,
+          overdueStoredCountSnap,
+          rejectedChargeCountSnap,
+          paidCountSnap,
+          overdueEffectiveCount,
+          pendingPaySnap,
+          acceptedPaySnap,
+          rejectedPaySnap,
+          totalPaySnap,
+          unreadNotifSnap,
+        ] = await Promise.all([
+          getAggregateFromServer(query(collection(db, 'charges'), ...cBase), { total: sum('amount') }),
+          getAggregateFromServer(
+            query(collection(db, 'charges'), ...cBase, where('status', '==', 'paid')),
+            { total: sum('amount') },
+          ),
+          getAggregateFromServer(
+            query(collection(db, 'charges'), ...cBase, where('status', '==', 'partially_paid')),
+            { total: sum('amountPaid') },
+          ),
+          getAggregateFromServer(
+            query(collection(db, 'charges'), ...cBase, where('status', '==', 'pending_verification')),
+            { total: sum('amountPaid') },
+          ),
+          getAggregateFromServer(query(collection(db, 'leases'), ...lBase), { total: sum('creditBalance') }),
+          getCountFromServer(query(collection(db, 'charges'), ...cBase)),
+          getCountFromServer(query(collection(db, 'charges'), ...cBase, where('status', '==', 'unpaid'))),
+          getCountFromServer(query(collection(db, 'charges'), ...cBase, where('status', '==', 'partially_paid'))),
+          getCountFromServer(query(collection(db, 'charges'), ...cBase, where('status', '==', 'overdue'))),
+          getCountFromServer(query(collection(db, 'charges'), ...cBase, where('status', '==', 'rejected'))),
+          getCountFromServer(query(collection(db, 'charges'), ...cBase, where('status', '==', 'paid'))),
+          overdueCountPromise,
+          getCountFromServer(query(collection(db, 'payments'), ...pBase, where('status', '==', 'pending'))),
+          getCountFromServer(query(collection(db, 'payments'), ...pBase, where('status', '==', 'accepted'))),
+          getCountFromServer(query(collection(db, 'payments'), ...pBase, where('status', '==', 'rejected'))),
+          getCountFromServer(query(collection(db, 'payments'), ...pBase)),
+          getCountFromServer(
+            query(collection(db, 'notifications'), where('recipientUid', '==', uid), where('read', '==', false)),
+          ),
+        ]);
+
+        if (cancelled) return;
+
+        const totalBilled = roundMoney(Number(billedAgg.data().total || 0));
+        const totalCollected = roundMoney(
+          Number(paidFullAgg.data().total || 0) +
+            Number(partialPaidAgg.data().total || 0) +
+            Number(pendingPartialAgg.data().total || 0),
+        );
+        const totalOutstanding = Math.max(0, roundMoney(totalBilled - totalCollected));
+        const totalAdvanceCredit = roundMoney(Number(creditAgg.data().total || 0));
+
+        const unpaidCount = unpaidCountSnap.data().count;
+        const partiallyPaidCount = partialCountSnap.data().count;
+        const overdueStoredCount = overdueStoredCountSnap.data().count;
+        const rejectedCount = rejectedChargeCountSnap.data().count;
+
+        setTotals({
+          totalBilled,
+          totalCollected,
+          totalOutstanding,
+          totalAdvanceCredit,
+          totalChargesCount: totalChargesSnap.data().count,
+          openChargesCount: unpaidCount + partiallyPaidCount + overdueStoredCount + rejectedCount,
+          partiallyPaidCount,
+          overdueChargesCount: overdueEffectiveCount,
+          paidChargesCount: paidCountSnap.data().count,
+          pendingPaymentsCount: pendingPaySnap.data().count,
+          acceptedPaymentsCount: acceptedPaySnap.data().count,
+          rejectedPaymentsCount: rejectedPaySnap.data().count,
+          totalPaymentsCount: totalPaySnap.data().count,
+          unreadNotificationsCount: unreadNotifSnap.data().count,
+          loaded: true,
+        });
+      } catch (err) {
+        console.warn('Could not compute portfolio aggregates (deploy firestore.indexes.json if missing index):', err);
+      }
+    };
+
+    void runAggregations();
+    return () => {
+      cancelled = true;
+    };
+  }, [uid, email, role, isOwnerOrAdmin, isManager, assignedIdsList, totalRefreshKey]);
 
   // Manager helper: load related co-staff profiles via individual getDoc (no users list query)
   const managerTeamUidsKey = useMemo(() => {
@@ -787,7 +1407,8 @@ export default function App() {
 
   // Tenant helper: fire a local/native push alert once per day for bills due within 3 days or overdue
   useEffect(() => {
-    if (isStaff || !uid || charges.length === 0 || !notifPrefs.dailyDueReminder) return;
+    const candidateCharges = upcomingChargesPreview.length > 0 ? upcomingChargesPreview : charges;
+    if (isStaff || !uid || candidateCharges.length === 0 || !notifPrefs.dailyDueReminder) return;
     const todayKey = `dwelling_due_alert_${uid}_${todayISO()}`;
     try {
       if (localStorage.getItem(todayKey) === '1') return;
@@ -795,9 +1416,9 @@ export default function App() {
       // ignore storage restrictions
     }
 
-    const urgent = charges.filter((c) => {
+    const urgent = candidateCharges.filter((c) => {
       const eff = getEffectiveChargeStatus(c);
-      if (eff !== 'unpaid' && eff !== 'overdue' && eff !== 'rejected') return false;
+      if (!isOpenChargeStatus(eff)) return false;
       const days = getDaysUntilDue(c.dueDate);
       return days !== null && days <= 3;
     });
@@ -806,7 +1427,7 @@ export default function App() {
     const first = urgent[0];
     const body =
       urgent.length === 1
-        ? `${first.title} (${formatCurrency(first.amount, first.currency)}) for ${first.unitLabel} is ${getDaysUntilDue(first.dueDate)! < 0 ? 'overdue' : 'due soon'}.`
+        ? `${first.title} (${formatCurrency(getChargeBalance(first), first.currency)} due) for ${first.unitLabel} is ${getDaysUntilDue(first.dueDate)! < 0 ? 'overdue' : 'due soon'}.`
         : `You have ${urgent.length} bills due soon or overdue. Open Dwelling to review and upload proof.`;
 
     showLocalNotification('Rent & billing reminder', body, todayKey);
@@ -815,7 +1436,7 @@ export default function App() {
     } catch {
       // ignore
     }
-  }, [isStaff, uid, charges, notifPrefs.dailyDueReminder]);
+  }, [isStaff, uid, upcomingChargesPreview, charges, notifPrefs.dailyDueReminder]);
 
   const handleRunDueSchedule = async (sched: UtilitySchedule) => {
     if (!profile) return;
@@ -837,6 +1458,7 @@ export default function App() {
       if (res.createdCount === 0) {
         showToast(res.skippedDuplicates > 0 ? 'Already billed for this month.' : 'No active tenants found.');
       } else {
+        bumpTotals();
         showToast(`Applied equal ${sched.category} bill to ${res.createdCount} ${sched.splitBasis}(s).`);
       }
     } catch (err) {
@@ -847,9 +1469,63 @@ export default function App() {
     }
   };
 
-  const unreadCount = useMemo(() => notifications.filter((n) => !n.read).length, [notifications]);
-  const pendingProofCount = useMemo(() => payments.filter((p) => p.status === 'pending').length, [payments]);
+  const unreadCount = totals.loaded
+    ? totals.unreadNotificationsCount
+    : notifications.filter((n) => !n.read).length;
+  const pendingProofCount = totals.loaded
+    ? totals.pendingPaymentsCount
+    : pendingPaymentsPreview.length;
   const staffMembers = useMemo(() => allUsers.filter((u) => isStaffRole(u.role)), [allUsers]);
+
+  const matchingChargesCount = useMemo(() => {
+    if (!totals.loaded || chargeCategoryFilter !== 'all' || chargePropertyFilter !== 'all') return undefined;
+    switch (chargeFilter) {
+      case 'all':
+        return totals.totalChargesCount;
+      case 'open':
+        return totals.openChargesCount;
+      case 'partially_paid':
+        return totals.partiallyPaidCount;
+      case 'overdue':
+        return totals.overdueChargesCount;
+      case 'paid':
+        return totals.paidChargesCount;
+      default:
+        return undefined;
+    }
+  }, [totals, chargeFilter, chargeCategoryFilter, chargePropertyFilter]);
+
+  const matchingPaymentsCount = useMemo(() => {
+    if (!totals.loaded) return undefined;
+    switch (paymentFilter) {
+      case 'all':
+        return totals.totalPaymentsCount;
+      case 'pending':
+        return totals.pendingPaymentsCount;
+      case 'accepted':
+        return totals.acceptedPaymentsCount;
+      case 'rejected':
+        return totals.rejectedPaymentsCount;
+      default:
+        return undefined;
+    }
+  }, [totals, paymentFilter]);
+
+  const statementAdvanceCredit = useMemo(() => {
+    if (!isStaff) {
+      return roundMoney(leases.reduce((s, l) => s + (l.creditBalance || 0), 0));
+    }
+    if (chargePropertyFilter !== 'all') {
+      return roundMoney(
+        leases
+          .filter((l) => l.propertyId === chargePropertyFilter)
+          .reduce((s, l) => s + (l.creditBalance || 0), 0),
+      );
+    }
+    return totals.loaded
+      ? totals.totalAdvanceCredit
+      : roundMoney(leases.reduce((s, l) => s + (l.creditBalance || 0), 0));
+  }, [isStaff, leases, chargePropertyFilter, totals]);
 
   const handleMarkNotifRead = async (notif: AppNotification) => {
     if (notif.read) return;
@@ -858,6 +1534,7 @@ export default function App() {
         read: true,
         updatedAt: serverTimestamp(),
       });
+      bumpTotals();
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `notifications/${notif.id}`);
     }
@@ -875,6 +1552,7 @@ export default function App() {
         });
       }
       await batch.commit();
+      bumpTotals();
       showToast('All notifications marked read.');
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, 'notifications');
@@ -1134,6 +1812,9 @@ export default function App() {
               leases={leases}
               charges={charges}
               payments={payments}
+              upcomingChargesPreview={upcomingChargesPreview}
+              pendingPaymentsPreview={pendingPaymentsPreview}
+              totals={totals}
               utilitySchedules={utilitySchedules}
               canAddProperty={isOwnerOrAdmin}
               onNavigate={setActiveTab}
@@ -1220,6 +1901,17 @@ export default function App() {
               currentUser={profile}
               charges={charges}
               properties={properties}
+              filter={chargeFilter}
+              categoryFilter={chargeCategoryFilter}
+              propertyFilter={chargePropertyFilter}
+              onFilterChange={handleChargeFilterChange}
+              onCategoryFilterChange={handleChargeCategoryFilterChange}
+              onPropertyFilterChange={handleChargePropertyFilterChange}
+              hasMore={hasMoreCharges}
+              loadingMore={loadingMoreCharges}
+              onLoadMore={() => void handleLoadMoreCharges()}
+              totalMatchingCount={matchingChargesCount}
+              totals={totals}
               onAddCharge={() => {
                 setDefaultChargeLeaseId(undefined);
                 setDefaultChargeScope('single');
@@ -1252,6 +1944,22 @@ export default function App() {
             <PaymentsView
               currentUser={profile}
               payments={payments}
+              filter={paymentFilter}
+              onFilterChange={handlePaymentFilterChange}
+              counts={
+                totals.loaded
+                  ? {
+                      pending: totals.pendingPaymentsCount,
+                      accepted: totals.acceptedPaymentsCount,
+                      rejected: totals.rejectedPaymentsCount,
+                      all: totals.totalPaymentsCount,
+                    }
+                  : undefined
+              }
+              hasMore={hasMorePayments}
+              loadingMore={loadingMorePayments}
+              onLoadMore={() => void handleLoadMorePayments()}
+              totalMatchingCount={matchingPaymentsCount}
               onInspectPayment={(payment) => setReviewPayment(payment)}
             />
           )}
@@ -1268,6 +1976,9 @@ export default function App() {
             <NotificationsView
               currentUser={profile}
               notifications={notifications}
+              hasMore={hasMoreNotifs}
+              loadingMore={loadingMoreNotifs}
+              onLoadMore={() => void handleLoadMoreNotifs()}
               onMarkRead={(n) => void handleMarkNotifRead(n)}
               onMarkAllRead={() => void handleMarkAllRead()}
               onSendReminder={() => {
@@ -1374,7 +2085,10 @@ export default function App() {
           leases={leases}
           charges={charges}
           payments={payments}
-          onDeleted={(prop) => showToast(`${prop.name} deleted.`)}
+          onDeleted={(prop) => {
+            bumpTotals();
+            showToast(`${prop.name} deleted.`);
+          }}
         />
       )}
 
@@ -1386,7 +2100,10 @@ export default function App() {
         defaultPropertyId={defaultLeasePropertyId}
         existing={editingLease}
         knownUsers={allUsers}
-        onSaved={(lease) => showToast(`${lease.unitLabel} tenant saved.`)}
+        onSaved={(lease) => {
+          bumpTotals();
+          showToast(`${lease.unitLabel} tenant saved.`);
+        }}
       />
 
       <ChargeModal
@@ -1399,13 +2116,19 @@ export default function App() {
         defaultLeaseId={defaultChargeLeaseId}
         defaultScope={defaultChargeScope}
         defaultPropertyId={defaultChargePropertyId}
-        onCreated={(created) =>
+        onCreated={(created, skippedDuplicates = 0) => {
+          bumpTotals();
+          if (created.length === 0 && skippedDuplicates > 0) {
+            showToast(`Skipped ${skippedDuplicates} duplicate bill(s) already issued for this month.`);
+            return;
+          }
+          const skipNote = skippedDuplicates > 0 ? ` (${skippedDuplicates} duplicate(s) skipped)` : '';
           showToast(
             created.length === 1
-              ? 'Bill added.'
-              : `Created ${created.length} bills.`,
-          )
-        }
+              ? `Bill added.${skipNote}`
+              : `Created ${created.length} bills.${skipNote}`,
+          );
+        }}
       />
 
       <AutoElectricModal
@@ -1416,7 +2139,10 @@ export default function App() {
         leases={leases}
         charges={charges}
         schedules={utilitySchedules}
-        onSaved={(msg) => showToast(msg)}
+        onSaved={(msg) => {
+          bumpTotals();
+          showToast(msg);
+        }}
       />
 
       <ChargeRemarksModal
@@ -1424,9 +2150,10 @@ export default function App() {
         onClose={() => setRemarksCharge(null)}
         currentUser={profile}
         charge={remarksCharge}
-        onSaved={(_updated, notified) =>
-          showToast(notified ? 'Remarks saved & billing notice sent.' : 'Remarks saved.')
-        }
+        onSaved={(_updated, notified) => {
+          bumpTotals();
+          showToast(notified ? 'Remarks saved & billing notice sent.' : 'Remarks saved.');
+        }}
       />
 
       <SplitBillModal
@@ -1435,9 +2162,10 @@ export default function App() {
         currentUser={profile}
         charge={splittingCharge}
         leases={leases}
-        onSplitComplete={(count, originalTitle) =>
-          showToast(`Split "${originalTitle}" into ${count} bills.`)
-        }
+        onSplitComplete={(count, originalTitle) => {
+          bumpTotals();
+          showToast(`Split "${originalTitle}" into ${count} bills.`);
+        }}
       />
 
       <DeleteChargeModal
@@ -1446,9 +2174,11 @@ export default function App() {
         chargesToDelete={chargesToDelete}
         payments={payments}
         canDeleteProtected={isOwnerOrAdmin}
-        onDeleted={(ids) =>
-          showToast(ids.length === 1 ? 'Bill erased.' : `Erased ${ids.length} bills.`)
-        }
+        onDeleted={(ids) => {
+          setChargesExtra((prev) => prev.filter((c) => !ids.includes(c.id)));
+          bumpTotals();
+          showToast(ids.length === 1 ? 'Bill erased.' : `Erased ${ids.length} bills.`);
+        }}
       />
 
       <StatementModal
@@ -1457,6 +2187,7 @@ export default function App() {
         title={statementState.title}
         charges={statementState.charges}
         properties={properties}
+        advanceCredit={statementAdvanceCredit}
       />
 
       <ManualPaymentModal
@@ -1464,9 +2195,21 @@ export default function App() {
         onClose={() => setManualPayCharge(null)}
         currentUser={profile}
         charge={manualPayCharge}
-        onRecorded={(_payment, updatedCharge) =>
-          showToast(`${updatedCharge.unitLabel} bill declared paid.`)
-        }
+        onRecorded={(payment, updatedCharge) => {
+          bumpTotals();
+          const credit = payment.creditAmount || 0;
+          if (credit > 0) {
+            showToast(
+              `${updatedCharge.unitLabel} bill paid (+${formatCurrency(credit, payment.currency)} advance credit).`,
+            );
+          } else if (updatedCharge.status === 'paid') {
+            showToast(`${updatedCharge.unitLabel} bill declared paid.`);
+          } else {
+            showToast(
+              `Partial payment recorded. Balance: ${formatCurrency(getChargeBalance(updatedCharge), updatedCharge.currency)}.`,
+            );
+          }
+        }}
       />
 
       <ProofUploadModal
@@ -1475,7 +2218,10 @@ export default function App() {
         currentUser={profile}
         charge={proofUploadCharge}
         property={proofProperty}
-        onSubmitted={() => showToast('Proof submitted for verification.')}
+        onSubmitted={() => {
+          bumpTotals();
+          showToast('Proof submitted for verification.');
+        }}
       />
 
       <ProofReviewModal
@@ -1483,9 +2229,19 @@ export default function App() {
         onClose={() => setReviewPayment(null)}
         currentUser={profile}
         payment={reviewPayment}
-        onUpdated={(p) =>
-          showToast(p.status === 'accepted' ? 'Payment accepted.' : 'Payment proof rejected.')
-        }
+        onUpdated={(p) => {
+          bumpTotals();
+          if (p.status === 'accepted') {
+            const credit = p.creditAmount || 0;
+            showToast(
+              credit > 0
+                ? `Payment accepted (+${formatCurrency(credit, p.currency)} advance credit).`
+                : 'Payment accepted.',
+            );
+          } else {
+            showToast('Payment proof rejected.');
+          }
+        }}
       />
 
       <ReminderModal

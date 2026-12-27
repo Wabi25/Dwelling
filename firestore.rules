@@ -208,7 +208,7 @@ service cloud.firestore {
 
     function isValidLease(data) {
       return data.keys().hasAll(['id', 'propertyId', 'propertyName', 'unitLabel', 'tenantUid', 'tenantEmail', 'tenantName', 'tenantPhone', 'monthlyRent', 'dueDayOfMonth', 'leaseStartDate', 'leaseEndDate', 'depositAmount', 'status', 'currency', 'createdByUid', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['id', 'propertyId', 'propertyName', 'unitLabel', 'tenantUid', 'tenantEmail', 'tenantName', 'tenantPhone', 'monthlyRent', 'dueDayOfMonth', 'leaseStartDate', 'leaseEndDate', 'depositAmount', 'status', 'currency', 'createdByUid', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'propertyId', 'propertyName', 'unitLabel', 'tenantUid', 'tenantEmail', 'tenantName', 'tenantPhone', 'monthlyRent', 'dueDayOfMonth', 'leaseStartDate', 'leaseEndDate', 'depositAmount', 'creditBalance', 'status', 'currency', 'createdByUid', 'createdAt', 'updatedAt']) &&
         isValidId(data.id) &&
         isValidId(data.propertyId) &&
         data.propertyName is string && data.propertyName.size() >= 1 && data.propertyName.size() <= 120 &&
@@ -222,6 +222,7 @@ service cloud.firestore {
         isValidDateString(data.leaseStartDate) &&
         isValidOptionalDateString(data.leaseEndDate) &&
         data.depositAmount is number && data.depositAmount >= 0 && data.depositAmount <= 100000000 &&
+        (!('creditBalance' in data) || (data.creditBalance is number && data.creditBalance >= 0 && data.creditBalance <= 100000000)) &&
         data.status in ['active', 'ended', 'pending_link'] &&
         isValidCurrency(data.currency) &&
         isValidId(data.createdByUid) &&
@@ -231,7 +232,7 @@ service cloud.firestore {
 
     function isValidCharge(data) {
       return data.keys().hasAll(['id', 'propertyId', 'propertyName', 'leaseId', 'unitLabel', 'tenantUid', 'tenantName', 'tenantEmail', 'title', 'category', 'amount', 'currency', 'dueDate', 'notes', 'status', 'latestPaymentId', 'createdByUid', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['id', 'propertyId', 'propertyName', 'leaseId', 'unitLabel', 'tenantUid', 'tenantName', 'tenantEmail', 'title', 'category', 'amount', 'currency', 'dueDate', 'notes', 'status', 'latestPaymentId', 'createdByUid', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'propertyId', 'propertyName', 'leaseId', 'unitLabel', 'tenantUid', 'tenantName', 'tenantEmail', 'title', 'category', 'amount', 'amountPaid', 'balance', 'currency', 'dueDate', 'notes', 'status', 'latestPaymentId', 'createdByUid', 'createdAt', 'updatedAt']) &&
         isValidId(data.id) &&
         isValidId(data.propertyId) &&
         data.propertyName is string && data.propertyName.size() >= 1 && data.propertyName.size() <= 120 &&
@@ -243,10 +244,15 @@ service cloud.firestore {
         data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
         data.category in ['rent', 'water', 'electricity', 'parking', 'maintenance', 'penalty', 'other'] &&
         data.amount is number && data.amount > 0 && data.amount <= 100000000 &&
+        (!('amountPaid' in data) || (data.amountPaid is number && data.amountPaid >= 0 && data.amountPaid <= data.amount)) &&
+        (!('balance' in data) || (data.balance is number && data.balance >= 0 && data.balance <= data.amount)) &&
+        (!('amountPaid' in data) || !('balance' in data) || (data.amountPaid + data.balance >= data.amount - 0.02 && data.amountPaid + data.balance <= data.amount + 0.02)) &&
+        (data.status != 'paid' || !('balance' in data) || data.balance == 0) &&
+        (data.status != 'partially_paid' || !('amountPaid' in data) || !('balance' in data) || (data.amountPaid > 0 && data.balance > 0)) &&
         isValidCurrency(data.currency) &&
         isValidDateString(data.dueDate) &&
         data.notes is string && data.notes.size() <= 400 &&
-        data.status in ['unpaid', 'pending_verification', 'paid', 'rejected', 'overdue'] &&
+        data.status in ['unpaid', 'partially_paid', 'pending_verification', 'paid', 'rejected', 'overdue'] &&
         data.latestPaymentId is string && data.latestPaymentId.size() <= 128 &&
         isValidId(data.createdByUid) &&
         data.createdAt is timestamp &&
@@ -255,7 +261,7 @@ service cloud.firestore {
 
     function isValidPayment(data) {
       return data.keys().hasAll(['id', 'chargeId', 'chargeTitle', 'leaseId', 'propertyId', 'propertyName', 'unitLabel', 'tenantUid', 'tenantName', 'amount', 'currency', 'method', 'referenceNumber', 'paidDate', 'tenantNote', 'proofUrl', 'proofFileName', 'proofMimeType', 'hasInlineProof', 'status', 'reviewedByUid', 'reviewedByName', 'rejectionReason', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['id', 'chargeId', 'chargeTitle', 'leaseId', 'propertyId', 'propertyName', 'unitLabel', 'tenantUid', 'tenantName', 'amount', 'currency', 'method', 'referenceNumber', 'paidDate', 'tenantNote', 'proofUrl', 'proofFileName', 'proofMimeType', 'hasInlineProof', 'status', 'reviewedByUid', 'reviewedByName', 'rejectionReason', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'chargeId', 'chargeTitle', 'leaseId', 'propertyId', 'propertyName', 'unitLabel', 'tenantUid', 'tenantName', 'amount', 'appliedAmount', 'creditAmount', 'currency', 'method', 'referenceNumber', 'paidDate', 'tenantNote', 'proofUrl', 'proofFileName', 'proofMimeType', 'hasInlineProof', 'status', 'reviewedByUid', 'reviewedByName', 'rejectionReason', 'createdAt', 'updatedAt']) &&
         isValidId(data.id) &&
         isValidId(data.chargeId) &&
         data.chargeTitle is string && data.chargeTitle.size() >= 1 && data.chargeTitle.size() <= 120 &&
@@ -266,6 +272,9 @@ service cloud.firestore {
         data.tenantUid is string && data.tenantUid.size() <= 128 &&
         data.tenantName is string && data.tenantName.size() >= 1 && data.tenantName.size() <= 100 &&
         data.amount is number && data.amount > 0 && data.amount <= 100000000 &&
+        (!('appliedAmount' in data) || (data.appliedAmount is number && data.appliedAmount >= 0 && data.appliedAmount <= data.amount)) &&
+        (!('creditAmount' in data) || (data.creditAmount is number && data.creditAmount >= 0 && data.creditAmount <= data.amount)) &&
+        (!('appliedAmount' in data) || !('creditAmount' in data) || (data.appliedAmount + data.creditAmount == 0) || (data.appliedAmount + data.creditAmount >= data.amount - 0.02 && data.appliedAmount + data.creditAmount <= data.amount + 0.02)) &&
         isValidCurrency(data.currency) &&
         data.method in ['bank_transfer', 'ewallet', 'cash', 'check', 'card', 'other'] &&
         data.referenceNumber is string && data.referenceNumber.size() <= 100 &&
@@ -369,8 +378,10 @@ service cloud.firestore {
         data.propertyId == charge.propertyId &&
         data.currency == charge.currency &&
         data.amount > 0 &&
-        data.amount <= charge.amount &&
-        charge.status in ['unpaid', 'overdue', 'rejected'];
+        data.amount <= 100000000 &&
+        (!('appliedAmount' in data) || data.appliedAmount == 0) &&
+        (!('creditAmount' in data) || data.creditAmount == 0) &&
+        charge.status in ['unpaid', 'partially_paid', 'overdue', 'rejected'];
     }
 
     function matchesChargeForStaffPayment(data) {
@@ -380,7 +391,8 @@ service cloud.firestore {
         data.tenantUid == charge.tenantUid &&
         data.currency == charge.currency &&
         data.amount > 0 &&
-        data.amount <= charge.amount;
+        data.amount <= 100000000 &&
+        charge.status in ['unpaid', 'partially_paid', 'pending_verification', 'overdue', 'rejected'];
     }
 
     function managerCanUpdateTenantProperties(existingData, incomingData) {
@@ -619,9 +631,9 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         (
-          // Action: Owner/Admin or assigned manager updates lease terms or status
+          // Action: Owner/Admin or assigned manager updates lease terms, advance credit, or status
           (isStaffForProperty(existing().propertyId) &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['propertyName', 'unitLabel', 'tenantUid', 'tenantEmail', 'tenantName', 'tenantPhone', 'monthlyRent', 'dueDayOfMonth', 'leaseStartDate', 'leaseEndDate', 'depositAmount', 'status', 'currency', 'updatedAt'])) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['propertyName', 'unitLabel', 'tenantUid', 'tenantEmail', 'tenantName', 'tenantPhone', 'monthlyRent', 'dueDayOfMonth', 'leaseStartDate', 'leaseEndDate', 'depositAmount', 'creditBalance', 'status', 'currency', 'updatedAt'])) ||
           // Action: Tenant links their verified account to a pre-created lease matching their email
           (existing().tenantUid == '' &&
             existing().tenantEmail == request.auth.token.email &&
@@ -668,12 +680,12 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         (
-          // Action: Owner/Admin or assigned manager updates charge or payment status
+          // Action: Owner/Admin or assigned manager updates charge, partial amounts, or payment status
           (isStaffForProperty(existing().propertyId) &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'amount', 'dueDate', 'notes', 'status', 'latestPaymentId', 'tenantUid', 'tenantName', 'tenantEmail', 'updatedAt'])) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'amount', 'amountPaid', 'balance', 'dueDate', 'notes', 'status', 'latestPaymentId', 'tenantUid', 'tenantName', 'tenantEmail', 'updatedAt'])) ||
           // Action: Tenant marks charge as pending_verification atomically with a valid payment doc
           (existing().tenantUid == request.auth.uid &&
-            existing().status in ['unpaid', 'rejected', 'overdue'] &&
+            existing().status in ['unpaid', 'partially_paid', 'rejected', 'overdue'] &&
             incoming().status == 'pending_verification' &&
             incoming().latestPaymentId.size() > 0 &&
             existsAfter(paymentDocPath(incoming().latestPaymentId)) &&
@@ -689,7 +701,9 @@ service cloud.firestore {
 
       allow delete: if isValidId(chargeId) && (
         isOwnerOrAdmin() ||
-        (isManagerAssignedToProperty(existing().propertyId) && existing().status in ['unpaid', 'overdue', 'rejected'])
+        (isManagerAssignedToProperty(existing().propertyId) &&
+          existing().status in ['unpaid', 'overdue', 'rejected'] &&
+          (!('amountPaid' in existing()) || existing().amountPaid == 0))
       );
     }
 
@@ -739,14 +753,13 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         (
-          // Terminal state guard: assigned managers can only review pending payments
-          (isManagerAssignedToProperty(existing().propertyId) &&
+          // Terminal state guard: ALL staff (managers, admins, owners) can only review pending payments once
+          (isStaffForProperty(existing().propertyId) &&
             existing().status == 'pending' &&
             incoming().status in ['accepted', 'rejected'] &&
             incoming().reviewedByUid == request.auth.uid &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedByUid', 'reviewedByName', 'rejectionReason', 'updatedAt'])) ||
-          (isOwnerOrAdmin() &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedByUid', 'reviewedByName', 'rejectionReason', 'updatedAt']))
+            (incoming().status == 'accepted' || (!('creditAmount' in incoming()) || incoming().creditAmount == 0)) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedByUid', 'reviewedByName', 'rejectionReason', 'appliedAmount', 'creditAmount', 'updatedAt']))
         );
 
       allow delete: if isValidId(paymentId) && isOwnerOrAdmin();
