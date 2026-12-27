@@ -39,16 +39,18 @@ export const DeletePropertyModal: React.FC<DeletePropertyModalProps> = ({
     setDeleting(true);
 
     try {
-      const [leasesSnap, chargesSnap, paymentsSnap] = await Promise.all([
+      const [leasesSnap, chargesSnap, paymentsSnap, tenantAccessSnap] = await Promise.all([
         getDocs(query(collection(db, 'leases'), where('propertyId', '==', property.id))),
         getDocs(query(collection(db, 'charges'), where('propertyId', '==', property.id))),
         getDocs(query(collection(db, 'payments'), where('propertyId', '==', property.id))),
+        getDocs(collection(db, 'properties', property.id, 'tenantAccess')),
       ]);
 
       const refsToDelete = [
         ...leasesSnap.docs.map((d) => d.ref),
         ...chargesSnap.docs.map((d) => d.ref),
         ...paymentsSnap.docs.map((d) => d.ref),
+        ...tenantAccessSnap.docs.map((d) => d.ref),
       ];
 
       // Also delete any inline proofAssets and best-effort clean Storage receipts
@@ -59,6 +61,11 @@ export const DeletePropertyModal: React.FC<DeletePropertyModalProps> = ({
           refsToDelete.push(doc(db, 'proofAssets', pDoc.id));
         }
         if (data.proofUrl) {
+          if (data.tenantUid && data.propertyId) {
+            storageCleanups.push(
+              deleteObject(storageRef(storage, `proofs/${data.tenantUid}/${data.propertyId}/${pDoc.id}/receipt.jpg`)).catch(() => undefined),
+            );
+          }
           storageCleanups.push(
             deleteObject(storageRef(storage, `proofs/${pDoc.id}/receipt.jpg`)).catch(() => undefined),
           );

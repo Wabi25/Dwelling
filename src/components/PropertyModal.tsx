@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { doc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
+import { arrayUnion, doc, serverTimestamp, updateDoc, writeBatch } from 'firebase/firestore';
 import { Trash2 } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import { SCHEMA_LIMITS, type Property, type UserProfile } from '../types';
@@ -72,11 +72,16 @@ export const PropertyModal: React.FC<PropertyModalProps> = ({
       return;
     }
 
+    if (!existing && !isOwnerOrAdminRole(currentUser.role)) {
+      setError('Only owners and admins can create new properties.');
+      return;
+    }
+
     setSaving(true);
     try {
       if (existing) {
         const ref = doc(db, 'properties', existing.id);
-        const updatePayload = {
+        const basePayload = {
           name: cleanName,
           address: cleanAddress,
           description: clampStr(description, SCHEMA_LIMITS.descriptionMax),
@@ -84,19 +89,21 @@ export const PropertyModal: React.FC<PropertyModalProps> = ({
           currency,
           paymentInstructions: clampStr(paymentInstructions, SCHEMA_LIMITS.paymentInstructionsMax),
           imagePath,
-          managerIds: existing.managerIds,
           updatedAt: serverTimestamp(),
         };
+        const updatePayload = isOwnerOrAdminRole(currentUser.role)
+          ? { ...basePayload, managerIds: existing.managerIds }
+          : basePayload;
         await updateDoc(ref, updatePayload);
         onSaved({
           ...existing,
-          ...updatePayload,
+          ...basePayload,
+          managerIds: existing.managerIds,
           updatedAt: existing.updatedAt,
         });
       } else {
         const id = generateSafeId('prop');
         const ref = doc(db, 'properties', id);
-        const managerIds = currentUser.role === 'manager' ? [currentUser.uid] : [];
         const docData: Property = {
           id,
           name: cleanName,
@@ -107,13 +114,19 @@ export const PropertyModal: React.FC<PropertyModalProps> = ({
           paymentInstructions: clampStr(paymentInstructions, SCHEMA_LIMITS.paymentInstructionsMax),
           imagePath,
           ownerId: currentUser.uid,
-          managerIds,
+          managerIds: [],
         };
-        await setDoc(ref, {
+        const batch = writeBatch(db);
+        batch.set(ref, {
           ...docData,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
+        batch.update(doc(db, 'users', currentUser.uid), {
+          assignedPropertyIds: arrayUnion(id),
+          updatedAt: serverTimestamp(),
+        });
+        await batch.commit();
         onSaved(docData);
       }
       onClose();

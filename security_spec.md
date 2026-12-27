@@ -1,23 +1,11 @@
-# Dwelling Security Specification (Phase 0 TDD)
+# Dwelling Security Specification
 
-## 1. Data Invariants
-1. **Identity & Role Integrity**: A newly registering user cannot self-assign `manager`, `admin`, or `owner` unless their verified email (`email_verified == true`) matches the bootstrapped owner email OR matches an unused `staffInvites/{inviteCode}` created by an owner/admin.
-2. **PII Isolation**: User profiles (`users/{uid}`) contain email and phone and are strictly readable only by the user themselves (`uid == request.auth.uid`) or verified staff (`manager`/`admin`/`owner`).
-3. **Property & Lease Ownership**: Only verified staff can create/modify properties, leases, and charges. Every lease references an existing property. Every charge references an existing lease and property.
-4. **Tenant Scoping**: Tenants can only read/list leases, charges, payments, and notifications where `tenantUid == request.auth.uid` (or `recipientUid == request.auth.uid` for notifications).
-5. **Payment Verification Integrity**: Only a charge's owning tenant can create a `pending` payment submission referencing an existing charge. Tenants can NEVER mark a payment `accepted` or `rejected` or modify `reviewedByUid`. Only verified staff can accept or reject a `pending` payment (and terminal outcomes are locked for non-owners/admins).
-6. **Temporal Integrity**: All `createdAt` and `updatedAt` fields must equal `request.time`. Immortal fields (`uid`, `createdAt`, `createdByUid`, `tenantUid`, `propertyId`, `leaseId`, `chargeId`) cannot change on update.
-
-## 2. The "Dirty Dozen" Attack Payloads
-1. **Self-Assigned Owner Role**: Tenant calls `setDoc('/users/attacker', { ..., role: 'owner' })` with no valid invite code -> DENIED.
-2. **Email Spoofing Admin**: Unverified account with `email: 'ronmangalindan25@gmail.com'` and `email_verified: false` tries to create a property -> DENIED.
-3. **Shadow Ghost Field**: Tenant adds `{ isVerified: true }` when creating a payment -> DENIED by `hasOnly`.
-4. **Cross-Tenant Charge Read**: Tenant A queries `charges` without `where('tenantUid', '==', tenantA.uid)` -> DENIED by `allow list`.
-5. **Tenant Self-Approving Payment**: Tenant updates `payments/{id}` changing `status: 'accepted'` -> DENIED.
-6. **Terminal Outcome Tampering**: Manager tries to reopen an `accepted` payment back to `pending` -> DENIED.
-7. **Orphan Charge Creation**: Manager creates a charge referencing a non-existent `leaseId` -> DENIED by `exists()`.
-8. **ID Poisoning**: Attacker creates a document with a 500-char ID or invalid characters -> DENIED by `isValidId()`.
-9. **Spoofed Timestamp**: Client writes `createdAt: Timestamp(2020-01-01)` instead of `serverTimestamp()` -> DENIED by `== request.time`.
-10. **PII Leak**: Tenant A attempts `get('/users/tenantB')` -> DENIED.
-11. **Value Poisoning**: Tenant updates `notifications/{id}` setting `read: "yes"` (string instead of bool) or modifying `title` -> DENIED by `isValidAppNotification` + `affectedKeys().hasOnly(['read', 'updatedAt'])`.
-12. **Fake Payment Submission for Another Tenant**: Tenant A creates a payment with `tenantUid: tenantB.uid` -> DENIED.
+## 1. Phase 2 Data Invariants
+1. **Manager Property Scoping**: Managers may read/write only properties where their UID is listed in `managerIds`, and related `leases`, `charges`, `payments`, `proofAssets`, `utilitySchedules`, and `users` docs sharing one of their `assignedPropertyIds`. Managers cannot run unscoped collection `list` queries on `properties`, `leases`, `charges`, `payments`, `utilitySchedules`, or `users`.
+2. **Owner-Only Admin/Owner Roles & Invites**: Only verified `owner` accounts may grant, change, or remove `owner` and `admin` roles or create/read/list/update/delete `admin` and `owner` `staffInvites`. Admins can manage `tenant` and `manager` accounts and `role == 'manager'` invites only. Claiming a staff invite strictly locks `role` and `propertyIds`.
+3. **Payment-to-Charge Integrity**: Tenant payments must match the referenced charge's `leaseId`, `propertyId`, `tenantUid`, and `currency`, must have `0 < amount <= charge.amount`, and can only be created when the charge is `unpaid`, `overdue`, or `rejected`. Tenants marking a charge `pending_verification` must attach a `latestPaymentId` that exists after the batch and belongs to that charge and tenant.
+4. **Tenant Property Isolation**: Tenants may read only properties where they hold a `/properties/{propertyId}/tenantAccess/{tenantUid}` membership doc backed by a matching lease on that property. Tenants cannot list `properties`.
+5. **Proof Ownership**: Inline `proofAssets/{paymentId}` docs may be created only by the payment's owning tenant, only when the payment exists after the batch with matching `tenantUid`, `propertyId`, and `hasInlineProof == true`, and cannot be overwritten.
+6. **Cloud Storage Rules (`storage.rules`)**: Default-deny; `proofs/{tenantUid}/{propertyId}/{paymentId}/{fileName}` allows image-only uploads (`.jpg`, `.jpeg`, `.png`, `.webp`, `<= 5 MB`) by the owning verified tenant only, no overwrites, read by the owning tenant, owners/admins, or assigned managers, and delete by owners/admins only.
+   - Note: Firebase Storage security rules' `firestore.get()` only reads the `(default)` Firestore database. On AI Studio's named database (`ai-studio-8cae3511-56ca-4608-be44-09524e39fdca`), `ProofUploadModal.tsx` falls back cleanly to Firestore `proofAssets`, which are fully enforced by `firestore.rules`.
+7. **Baseline Hardening**: Verified email required (`email_verified == true`), strict `keys().hasOnly([...])` validation, `request.time` timestamp integrity, immutable lineage fields, bounded IDs (`1..128`), and terminal payment state locks for non-owners/admins.

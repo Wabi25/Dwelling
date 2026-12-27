@@ -22,6 +22,7 @@ interface DashboardViewProps {
   charges: Charge[];
   payments: Payment[];
   utilitySchedules?: UtilitySchedule[];
+  canAddProperty?: boolean;
   onNavigate: (tab: AppTab) => void;
   onAddProperty: () => void;
   onAddLease: () => void;
@@ -42,6 +43,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   charges,
   payments,
   utilitySchedules = [],
+  canAddProperty = true,
   onNavigate,
   onAddProperty,
   onAddLease,
@@ -373,20 +375,26 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             />
           </div>
           <div className="lg:col-span-7 p-6 sm:p-8 flex flex-col justify-center">
-            <h2 className="font-display text-xl font-semibold text-slate-900">Set up your first property</h2>
+            <h2 className="font-display text-xl font-semibold text-slate-900">
+              {canAddProperty ? 'Set up your first property' : 'Waiting for property assignment'}
+            </h2>
             <p className="mt-2 text-sm text-slate-600 leading-relaxed max-w-lg">
-              Create an apartment building with payment instructions, add multiple tenants with their own monthly rent and due dates, then start issuing bills and verifying uploaded payment proofs.
+              {canAddProperty
+                ? 'Create an apartment building with payment instructions, add multiple tenants with their own monthly rent and due dates, then start issuing bills and verifying uploaded payment proofs.'
+                : 'Ask an owner or admin to assign a property to your account so you can manage its tenants, charges, and payment proofs.'}
             </p>
-            <div className="mt-5 flex flex-wrap gap-2.5">
-              <button
-                type="button"
-                onClick={onAddProperty}
-                className="min-h-[44px] inline-flex items-center gap-2 px-5 rounded-xl bg-[#14532D] text-white text-sm font-medium hover:bg-[#166534] cursor-pointer"
-              >
-                <Building2 className="w-4 h-4" />
-                Add First Property
-              </button>
-            </div>
+            {canAddProperty && (
+              <div className="mt-5 flex flex-wrap gap-2.5">
+                <button
+                  type="button"
+                  onClick={onAddProperty}
+                  className="min-h-[44px] inline-flex items-center gap-2 px-5 rounded-xl bg-[#14532D] text-white text-sm font-medium hover:bg-[#166534] cursor-pointer"
+                >
+                  <Building2 className="w-4 h-4" />
+                  Add First Property
+                </button>
+              </div>
+            )}
           </div>
         </div>
       ) : (

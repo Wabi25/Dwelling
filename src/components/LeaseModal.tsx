@@ -1,5 +1,16 @@
 import React, { useEffect, useState } from 'react';
-import { doc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
+import {
+  arrayRemove,
+  arrayUnion,
+  collection,
+  doc,
+  getDoc,
+  getDocs,
+  query,
+  serverTimestamp,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import { SCHEMA_LIMITS, type Lease, type Property, type UserProfile } from '../types';
 import { clampStr, generateSafeId, normalizeEmail, ordinalDay, todayISO } from '../utils/format';
@@ -114,6 +125,7 @@ export const LeaseModal: React.FC<LeaseModalProps> = ({
 
     setSaving(true);
     try {
+      const batch = writeBatch(db);
       if (existing) {
         const ref = doc(db, 'leases', existing.id);
         const payload = {
@@ -132,7 +144,56 @@ export const LeaseModal: React.FC<LeaseModalProps> = ({
           currency: prop.currency,
           updatedAt: serverTimestamp(),
         };
-        await updateDoc(ref, payload);
+        batch.update(ref, payload);
+
+        if (resolvedUid && resolvedStatus !== 'ended') {
+          const accessRef = doc(db, 'properties', prop.id, 'tenantAccess', resolvedUid);
+          const accessSnap = await getDoc(accessRef);
+          if (accessSnap.exists()) {
+            batch.update(accessRef, {
+              leaseId: existing.id,
+              updatedAt: serverTimestamp(),
+            });
+          } else {
+            batch.set(accessRef, {
+              propertyId: prop.id,
+              tenantUid: resolvedUid,
+              leaseId: existing.id,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+          if (matchedUser?.role === 'tenant') {
+            batch.update(doc(db, 'users', resolvedUid), {
+              tenantPropertyIds: arrayUnion(prop.id),
+              updatedAt: serverTimestamp(),
+            });
+          }
+        } else if (resolvedStatus === 'ended' && existing.tenantUid) {
+          const otherLeasesSnap = await getDocs(
+            query(
+              collection(db, 'leases'),
+              where('propertyId', '==', prop.id),
+              where('tenantUid', '==', existing.tenantUid),
+            ),
+          );
+          const hasOtherActive = otherLeasesSnap.docs.some((d) => {
+            if (d.id === existing.id) return false;
+            return (d.data() as Lease).status !== 'ended';
+          });
+          if (!hasOtherActive) {
+            batch.delete(doc(db, 'properties', prop.id, 'tenantAccess', existing.tenantUid));
+            const prevUser = knownUsers.find((u) => u.uid === existing.tenantUid);
+            if (prevUser?.role === 'tenant') {
+              batch.update(doc(db, 'users', existing.tenantUid), {
+                tenantPropertyIds: arrayRemove(prop.id),
+                updatedAt: serverTimestamp(),
+              });
+            }
+          }
+        }
+
+        await batch.commit();
         onSaved({ ...existing, ...payload, updatedAt: existing.updatedAt });
       } else {
         const id = generateSafeId('lease');
@@ -155,11 +216,38 @@ export const LeaseModal: React.FC<LeaseModalProps> = ({
           currency: prop.currency,
           createdByUid: currentUser.uid,
         };
-        await setDoc(ref, {
+        batch.set(ref, {
           ...docData,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
+
+        if (resolvedUid && resolvedStatus !== 'ended') {
+          const accessRef = doc(db, 'properties', prop.id, 'tenantAccess', resolvedUid);
+          const accessSnap = await getDoc(accessRef);
+          if (accessSnap.exists()) {
+            batch.update(accessRef, {
+              leaseId: id,
+              updatedAt: serverTimestamp(),
+            });
+          } else {
+            batch.set(accessRef, {
+              propertyId: prop.id,
+              tenantUid: resolvedUid,
+              leaseId: id,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+          if (matchedUser?.role === 'tenant') {
+            batch.update(doc(db, 'users', resolvedUid), {
+              tenantPropertyIds: arrayUnion(prop.id),
+              updatedAt: serverTimestamp(),
+            });
+          }
+        }
+
+        await batch.commit();
         onSaved(docData);
       }
       onClose();

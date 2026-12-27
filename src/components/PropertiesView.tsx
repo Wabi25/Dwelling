@@ -6,6 +6,7 @@ import { formatCurrency, ordinalDay, resolvePropertyImagePath } from '../utils/f
 interface PropertiesViewProps {
   properties: Property[];
   leases: Lease[];
+  canAddProperty?: boolean;
   canDeleteProperty?: boolean;
   onAddProperty: () => void;
   onEditProperty: (property: Property) => void;
@@ -19,6 +20,7 @@ interface PropertiesViewProps {
 export const PropertiesView: React.FC<PropertiesViewProps> = ({
   properties,
   leases,
+  canAddProperty = true,
   canDeleteProperty = false,
   onAddProperty,
   onEditProperty,
@@ -39,31 +41,39 @@ export const PropertiesView: React.FC<PropertiesViewProps> = ({
             Assign multiple tenants per building with individual rent amounts and due dates.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={onAddProperty}
-          className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-4 rounded-xl bg-[#14532D] text-white text-sm font-medium hover:bg-[#166534] whitespace-nowrap shrink-0 cursor-pointer"
-        >
-          <Plus className="w-4 h-4" />
-          Add Property
-        </button>
+        {canAddProperty && (
+          <button
+            type="button"
+            onClick={onAddProperty}
+            className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-4 rounded-xl bg-[#14532D] text-white text-sm font-medium hover:bg-[#166534] whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Plus className="w-4 h-4" />
+            Add Property
+          </button>
+        )}
       </div>
 
       {properties.length === 0 ? (
         <div className="bg-white border border-slate-200/80 rounded-2xl p-10 text-center">
           <Building2 className="w-7 h-7 text-slate-300 mx-auto" />
-          <p className="mt-3 font-medium text-slate-900">No properties yet</p>
-          <p className="mt-1 text-sm text-slate-500 max-w-sm mx-auto">
-            Start by adding your first apartment building, then add each tenant unit and its monthly due date.
+          <p className="mt-3 font-medium text-slate-900">
+            {canAddProperty ? 'No properties yet' : 'No assigned properties yet'}
           </p>
-          <button
-            type="button"
-            onClick={onAddProperty}
-            className="mt-5 min-h-[44px] inline-flex items-center gap-2 px-5 rounded-xl bg-[#14532D] text-white text-sm font-medium hover:bg-[#166534] cursor-pointer"
-          >
-            <Plus className="w-4 h-4" />
-            Add First Property
-          </button>
+          <p className="mt-1 text-sm text-slate-500 max-w-sm mx-auto">
+            {canAddProperty
+              ? 'Start by adding your first apartment building, then add each tenant unit and its monthly due date.'
+              : 'Ask an owner or admin to assign a property to your manager account.'}
+          </p>
+          {canAddProperty && (
+            <button
+              type="button"
+              onClick={onAddProperty}
+              className="mt-5 min-h-[44px] inline-flex items-center gap-2 px-5 rounded-xl bg-[#14532D] text-white text-sm font-medium hover:bg-[#166534] cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              Add First Property
+            </button>
+          )}
         </div>
       ) : (
         <div className="space-y-6">

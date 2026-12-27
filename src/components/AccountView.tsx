@@ -1,9 +1,9 @@
 import React, { useState } from 'react';
-import { doc, serverTimestamp, updateDoc } from 'firebase/firestore';
+import { arrayRemove, arrayUnion, doc, serverTimestamp, updateDoc, writeBatch } from 'firebase/firestore';
 import { Bell, Download, KeyRound, LogOut, RefreshCw, Settings, UserPlus } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../firebase';
-import { SCHEMA_LIMITS, type StaffInvite, type UserProfile, type UserRole } from '../types';
-import { clampStr, formatRoleLabel, isOwnerOrAdminRole } from '../utils/format';
+import { SCHEMA_LIMITS, type Property, type StaffInvite, type UserProfile, type UserRole } from '../types';
+import { clampStr, formatRoleLabel, isOwnerOrAdminRole, isOwnerRole } from '../utils/format';
 import { CURRENT_APP_VERSION, type AppUpdateInfo } from '../utils/appUpdate';
 import {
   getNotificationPermission,
@@ -15,6 +15,7 @@ import { PWAInstallButton } from './PWAInstallButton';
 interface AccountViewProps {
   currentUser: UserProfile;
   allUsers: UserProfile[];
+  properties?: Property[];
   staffInvites: StaffInvite[];
   updateInfo: AppUpdateInfo | null;
   checkingUpdate: boolean;
@@ -23,12 +24,14 @@ interface AccountViewProps {
   onInviteStaff: () => void;
   onProfileUpdated: (profile: UserProfile) => void;
   onUserRoleUpdated: (uid: string, role: UserRole) => void;
+  onAssignmentsUpdated?: (message: string) => void;
   onSignOut: () => void;
 }
 
 export const AccountView: React.FC<AccountViewProps> = ({
   currentUser,
   allUsers,
+  properties = [],
   staffInvites,
   updateInfo,
   checkingUpdate,
@@ -37,9 +40,12 @@ export const AccountView: React.FC<AccountViewProps> = ({
   onInviteStaff,
   onProfileUpdated,
   onUserRoleUpdated,
+  onAssignmentsUpdated,
   onSignOut,
 }) => {
   const canManageRoles = isOwnerOrAdminRole(currentUser.role);
+  const isOwner = isOwnerRole(currentUser.role);
+  const [updatingUid, setUpdatingUid] = useState<string | null>(null);
   const [fullName, setFullName] = useState(currentUser.fullName);
   const [phone, setPhone] = useState(currentUser.phone);
   const [saving, setSaving] = useState(false);
@@ -100,17 +106,79 @@ export const AccountView: React.FC<AccountViewProps> = ({
   };
 
   const handleRoleChange = async (target: UserProfile, nextRole: UserRole) => {
+    setError('');
+    if (!isOwner && (target.role === 'owner' || target.role === 'admin' || nextRole === 'owner' || nextRole === 'admin')) {
+      setError('Only owners may grant, change, or remove Owner or Admin roles.');
+      return;
+    }
+    setUpdatingUid(target.uid);
     try {
-      await updateDoc(doc(db, 'users', target.uid), {
-        role: nextRole,
-        updatedAt: serverTimestamp(),
-      });
+      const batch = writeBatch(db);
+      const userRef = doc(db, 'users', target.uid);
+      if (target.role === 'manager' && nextRole === 'tenant') {
+        batch.update(userRef, {
+          role: nextRole,
+          assignedPropertyIds: [],
+          updatedAt: serverTimestamp(),
+        });
+        for (const prop of properties) {
+          if (prop.managerIds?.includes(target.uid)) {
+            batch.update(doc(db, 'properties', prop.id), {
+              managerIds: arrayRemove(target.uid),
+              updatedAt: serverTimestamp(),
+            });
+          }
+        }
+      } else {
+        batch.update(userRef, {
+          role: nextRole,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
       onUserRoleUpdated(target.uid, nextRole);
     } catch (err) {
       if (err instanceof Error && err.message.includes('Missing or insufficient permissions')) {
         handleFirestoreError(err, OperationType.UPDATE, `users/${target.uid}`);
       }
       setError(err instanceof Error ? err.message : 'Could not change user role.');
+    } finally {
+      setUpdatingUid(null);
+    }
+  };
+
+  const handleToggleManagerProperty = async (target: UserProfile, prop: Property) => {
+    setError('');
+    const currentAssigned = target.assignedPropertyIds || [];
+    const isAssigned = currentAssigned.includes(prop.id) || (prop.managerIds || []).includes(target.uid);
+    if (!isAssigned && currentAssigned.length >= 20) {
+      setError('A manager can be assigned to at most 20 properties.');
+      return;
+    }
+    setUpdatingUid(target.uid);
+    try {
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'users', target.uid), {
+        assignedPropertyIds: isAssigned ? arrayRemove(prop.id) : arrayUnion(prop.id),
+        updatedAt: serverTimestamp(),
+      });
+      batch.update(doc(db, 'properties', prop.id), {
+        managerIds: isAssigned ? arrayRemove(target.uid) : arrayUnion(target.uid),
+        updatedAt: serverTimestamp(),
+      });
+      await batch.commit();
+      onAssignmentsUpdated?.(
+        isAssigned
+          ? `Removed ${target.fullName} from ${prop.name}.`
+          : `Assigned ${target.fullName} to ${prop.name}.`,
+      );
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('Missing or insufficient permissions')) {
+        handleFirestoreError(err, OperationType.UPDATE, `properties/${prop.id}`);
+      }
+      setError(err instanceof Error ? err.message : 'Could not update property assignment.');
+    } finally {
+      setUpdatingUid(null);
     }
   };
 
@@ -254,7 +322,9 @@ export const AccountView: React.FC<AccountViewProps> = ({
                   Staff Access Codes
                 </h2>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Create credentials so managers, admins, and co-owners can register with their own email and password.
+                  {isOwner
+                    ? 'Create credentials so managers, admins, and co-owners can register with their own email and password.'
+                    : 'Create credentials so property managers can register with their own email and password.'}
                 </p>
               </div>
               <button
@@ -294,33 +364,70 @@ export const AccountView: React.FC<AccountViewProps> = ({
             <div className="px-5 py-4 border-b border-slate-100">
               <h2 className="font-display text-base font-semibold text-slate-900">Registered Accounts</h2>
               <p className="text-xs text-slate-500 mt-0.5">
-                Promote or update access roles for any registered account.
+                {isOwner
+                  ? 'Manage access roles and assign properties to managers.'
+                  : 'Manage tenant and manager accounts. Only owners can edit Admin or Owner roles.'}
               </p>
             </div>
             <div className="divide-y divide-slate-100">
-              {allUsers.map((u) => (
-                <div
-                  key={u.uid}
-                  className="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-                >
-                  <div className="min-w-0">
-                    <p className="text-sm font-medium text-slate-900 truncate">{u.fullName}</p>
-                    <p className="text-xs text-slate-500 truncate">{u.email}</p>
+              {allUsers.map((u) => {
+                const isProtectedFromAdmin = !isOwner && (u.role === 'owner' || u.role === 'admin');
+                const disableSelect = u.uid === currentUser.uid || isProtectedFromAdmin || updatingUid === u.uid;
+                const roleOptions: UserRole[] = isOwner || isProtectedFromAdmin
+                  ? ['tenant', 'manager', 'admin', 'owner']
+                  : ['tenant', 'manager'];
+
+                return (
+                  <div key={u.uid} className="px-5 py-3.5 space-y-2.5">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <p className="text-sm font-medium text-slate-900 truncate">{u.fullName}</p>
+                        <p className="text-xs text-slate-500 truncate">{u.email}</p>
+                      </div>
+                      <select
+                        aria-label={`Role for ${u.fullName}`}
+                        value={u.role}
+                        disabled={disableSelect}
+                        onChange={(e) => void handleRoleChange(u, e.target.value as UserRole)}
+                        className="h-10 px-3 rounded-xl bg-white border border-slate-200 text-sm disabled:bg-slate-50 disabled:text-slate-500 focus:outline-none focus:ring-2 focus:ring-[#14532D]/20 focus:border-[#14532D]"
+                      >
+                        {roleOptions.map((r) => (
+                          <option key={r} value={r}>
+                            {formatRoleLabel(r)}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    {u.role === 'manager' && properties.length > 0 && (
+                      <div className="rounded-xl bg-slate-50 border border-slate-200/70 px-3.5 py-2.5">
+                        <p className="text-xs font-medium text-slate-600 mb-2">Assigned properties</p>
+                        <div className="flex flex-wrap gap-x-4 gap-y-2">
+                          {properties.map((prop) => {
+                            const checked =
+                              (u.assignedPropertyIds || []).includes(prop.id) ||
+                              (prop.managerIds || []).includes(u.uid);
+                            return (
+                              <label
+                                key={prop.id}
+                                className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer"
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  disabled={updatingUid === u.uid}
+                                  onChange={() => void handleToggleManagerProperty(u, prop)}
+                                  className="w-4 h-4 accent-[#14532D] rounded"
+                                />
+                                <span className="truncate max-w-[180px]">{prop.name}</span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
                   </div>
-                  <select
-                    aria-label={`Role for ${u.fullName}`}
-                    value={u.role}
-                    disabled={u.uid === currentUser.uid}
-                    onChange={(e) => void handleRoleChange(u, e.target.value as UserRole)}
-                    className="h-10 px-3 rounded-xl bg-white border border-slate-200 text-sm disabled:bg-slate-50 disabled:text-slate-500 focus:outline-none focus:ring-2 focus:ring-[#14532D]/20 focus:border-[#14532D]"
-                  >
-                    <option value="tenant">Tenant</option>
-                    <option value="manager">Manager</option>
-                    <option value="admin">Admin</option>
-                    <option value="owner">Owner</option>
-                  </select>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </section>
         </>

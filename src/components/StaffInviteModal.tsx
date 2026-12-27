@@ -3,7 +3,7 @@ import { doc, serverTimestamp, setDoc } from 'firebase/firestore';
 import { Check, Copy } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import { SCHEMA_LIMITS, type Property, type StaffInvite, type UserProfile } from '../types';
-import { clampStr, generateInviteCode, normalizeEmail } from '../utils/format';
+import { clampStr, generateInviteCode, isOwnerRole, normalizeEmail } from '../utils/format';
 import { BottomSheet } from './BottomSheet';
 
 interface StaffInviteModalProps {
@@ -28,6 +28,10 @@ export const StaffInviteModal: React.FC<StaffInviteModalProps> = ({
   const [createdCode, setCreatedCode] = useState('');
   const [copied, setCopied] = useState(false);
   const [saving, setSaving] = useState(false);
+  const isOwner = isOwnerRole(currentUser.role);
+  const availableRoles: Array<'manager' | 'admin' | 'owner'> = isOwner
+    ? ['manager', 'admin', 'owner']
+    : ['manager'];
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -58,6 +62,11 @@ export const StaffInviteModal: React.FC<StaffInviteModalProps> = ({
       setError('Name and email address are required.');
       return;
     }
+    const effectiveRole: 'manager' | 'admin' | 'owner' = isOwner ? role : 'manager';
+    if (!isOwner && role !== 'manager') {
+      setError('Only owners may invite Admin or Owner accounts.');
+      return;
+    }
 
     const inviteCode = generateInviteCode();
     setSaving(true);
@@ -66,7 +75,7 @@ export const StaffInviteModal: React.FC<StaffInviteModalProps> = ({
         inviteCode,
         email: cleanEmail,
         fullName: cleanName,
-        role,
+        role: effectiveRole,
         propertyIds: selectedPropIds,
         used: false,
         usedByUid: '',
@@ -103,7 +112,7 @@ export const StaffInviteModal: React.FC<StaffInviteModalProps> = ({
     <BottomSheet
       open={open}
       onClose={onClose}
-      title="Invite Manager, Admin, or Owner"
+      title={isOwner ? 'Invite Manager, Admin, or Owner' : 'Invite Property Manager'}
       subtitle="Generate a single-use access code tied strictly to their email address."
     >
       {createdCode ? (
@@ -167,8 +176,8 @@ export const StaffInviteModal: React.FC<StaffInviteModalProps> = ({
 
           <div>
             <label className="block text-sm font-medium text-slate-700 mb-1.5">Role</label>
-            <div className="grid grid-cols-3 gap-2">
-              {(['manager', 'admin', 'owner'] as const).map((r) => (
+            <div className={`grid gap-2 ${availableRoles.length === 1 ? 'grid-cols-1' : 'grid-cols-3'}`}>
+              {availableRoles.map((r) => (
                 <button
                   key={r}
                   type="button"
@@ -183,6 +192,11 @@ export const StaffInviteModal: React.FC<StaffInviteModalProps> = ({
                 </button>
               ))}
             </div>
+            {!isOwner && (
+              <p className="mt-1.5 text-xs text-slate-500">
+                Only owners can generate Admin or Owner access codes.
+              </p>
+            )}
           </div>
 
           {properties.length > 0 && (

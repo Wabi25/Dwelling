@@ -56,6 +56,11 @@ export const DeleteChargeModal: React.FC<DeleteChargeModalProps> = ({
             refsToDelete.push(doc(db, 'proofAssets', p.id));
           }
           if (p.proofUrl) {
+            if (p.tenantUid && p.propertyId) {
+              storageCleanups.push(
+                deleteObject(storageRef(storage, `proofs/${p.tenantUid}/${p.propertyId}/${p.id}/receipt.jpg`)).catch(() => undefined),
+              );
+            }
             storageCleanups.push(
               deleteObject(storageRef(storage, `proofs/${p.id}/receipt.jpg`)).catch(() => undefined),
             );

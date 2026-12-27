@@ -37,6 +37,26 @@ service cloud.firestore {
       return /databases/$(database)/documents/users/$(uid);
     }
 
+    function propertyDocPath(propertyId) {
+      return /databases/$(database)/documents/properties/$(propertyId);
+    }
+
+    function tenantAccessDocPath(propertyId, tenantUid) {
+      return /databases/$(database)/documents/properties/$(propertyId)/tenantAccess/$(tenantUid);
+    }
+
+    function leaseDocPath(leaseId) {
+      return /databases/$(database)/documents/leases/$(leaseId);
+    }
+
+    function chargeDocPath(chargeId) {
+      return /databases/$(database)/documents/charges/$(chargeId);
+    }
+
+    function paymentDocPath(paymentId) {
+      return /databases/$(database)/documents/payments/$(paymentId);
+    }
+
     function hasActiveUserDoc() {
       return exists(userDocPath(request.auth.uid)) &&
         get(userDocPath(request.auth.uid)).data.status == 'active';
@@ -46,20 +66,67 @@ service cloud.firestore {
       return get(userDocPath(request.auth.uid)).data.role;
     }
 
-    function isOwnerOrAdmin() {
+    function myAssignedPropertyIds() {
+      return get(userDocPath(request.auth.uid)).data.assignedPropertyIds;
+    }
+
+    function isOwner() {
       return isBootstrappedOwner() || (
         isVerified() &&
         hasActiveUserDoc() &&
-        currentRole() in ['owner', 'admin']
+        currentRole() == 'owner'
       );
     }
 
-    function isStaff() {
-      return isBootstrappedOwner() || (
-        isVerified() &&
+    function isAdmin() {
+      return isVerified() &&
         hasActiveUserDoc() &&
-        currentRole() in ['owner', 'admin', 'manager']
-      );
+        currentRole() == 'admin';
+    }
+
+    function isOwnerOrAdmin() {
+      return isOwner() || isAdmin();
+    }
+
+    function isManager() {
+      return isVerified() &&
+        hasActiveUserDoc() &&
+        currentRole() == 'manager';
+    }
+
+    function isStaff() {
+      return isOwnerOrAdmin() || isManager();
+    }
+
+    function isManagerAssignedToProperty(propertyId) {
+      return isManager() &&
+        isValidId(propertyId) &&
+        exists(propertyDocPath(propertyId)) &&
+        request.auth.uid in get(propertyDocPath(propertyId)).data.managerIds;
+    }
+
+    function isStaffForProperty(propertyId) {
+      return isOwnerOrAdmin() || isManagerAssignedToProperty(propertyId);
+    }
+
+    function isTenantOfProperty(propertyId) {
+      return isVerified() &&
+        isValidId(propertyId) &&
+        exists(tenantAccessDocPath(propertyId, request.auth.uid));
+    }
+
+    function isUserRelatedToManager(targetData) {
+      return isManager() &&
+        myAssignedPropertyIds().size() > 0 && (
+          ('assignedPropertyIds' in targetData &&
+            targetData.assignedPropertyIds is list &&
+            targetData.assignedPropertyIds.size() > 0 &&
+            targetData.assignedPropertyIds.hasAny(myAssignedPropertyIds())) ||
+          ('tenantPropertyIds' in targetData &&
+            targetData.tenantPropertyIds is list &&
+            targetData.tenantPropertyIds.size() > 0 &&
+            targetData.tenantPropertyIds.hasAny(myAssignedPropertyIds()))
+        );
     }
 
     function isValidDateString(val) {
@@ -83,7 +150,7 @@ service cloud.firestore {
     // ---------- Validation Blueprints ----------
     function isValidUserProfile(data) {
       return data.keys().hasAll(['uid', 'fullName', 'email', 'phone', 'role', 'status', 'inviteCode', 'assignedPropertyIds', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['uid', 'fullName', 'email', 'phone', 'role', 'status', 'inviteCode', 'assignedPropertyIds', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'fullName', 'email', 'phone', 'role', 'status', 'inviteCode', 'assignedPropertyIds', 'tenantPropertyIds', 'createdAt', 'updatedAt']) &&
         isValidId(data.uid) &&
         data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 100 &&
         data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
@@ -92,6 +159,7 @@ service cloud.firestore {
         data.status in ['active', 'inactive'] &&
         data.inviteCode is string && data.inviteCode.size() <= 32 &&
         isStringArrayBounded(data.assignedPropertyIds, 20) &&
+        (!('tenantPropertyIds' in data) || isStringArrayBounded(data.tenantPropertyIds, 20)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -124,6 +192,16 @@ service cloud.firestore {
         data.imagePath is string && data.imagePath.size() <= 200 &&
         isValidId(data.ownerId) &&
         isStringArrayBounded(data.managerIds, 10) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTenantAccess(data) {
+      return data.keys().hasAll(['propertyId', 'tenantUid', 'leaseId', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['propertyId', 'tenantUid', 'leaseId', 'createdAt', 'updatedAt']) &&
+        isValidId(data.propertyId) &&
+        isValidId(data.tenantUid) &&
+        isValidId(data.leaseId) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -212,7 +290,9 @@ service cloud.firestore {
         isValidId(data.tenantUid) &&
         isValidId(data.propertyId) &&
         data.mimeType is string && data.mimeType.size() >= 1 && data.mimeType.size() <= 80 &&
+        data.mimeType.matches('^image/(jpeg|png|webp|gif)$') &&
         data.dataUrl is string && data.dataUrl.size() >= 1 && data.dataUrl.size() <= 220000 &&
+        data.dataUrl.matches('^data:image/(jpeg|png|webp|gif);base64,.*') &&
         data.createdAt is timestamp;
     }
 
@@ -262,23 +342,66 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
-    // ---------- Helper for Staff Invite Verification ----------
+    // ---------- Relational Helpers ----------
     function matchesValidStaffInvite(data) {
       let invitePath = /databases/$(database)/documents/staffInvites/$(data.inviteCode);
+      let inv = get(invitePath).data;
       return isVerified() &&
         data.inviteCode.size() >= 6 &&
         exists(invitePath) &&
-        get(invitePath).data.used == false &&
-        get(invitePath).data.role == data.role &&
-        get(invitePath).data.email == request.auth.token.email &&
+        inv.used == false &&
+        inv.role == data.role &&
+        inv.email == request.auth.token.email &&
+        inv.propertyIds == data.assignedPropertyIds &&
+        (
+          inv.role == 'manager' ||
+          (exists(userDocPath(inv.createdByUid)) && get(userDocPath(inv.createdByUid)).data.role == 'owner')
+        ) &&
         getAfter(invitePath).data.used == true &&
         getAfter(invitePath).data.usedByUid == request.auth.uid;
     }
 
+    function matchesChargeForTenantPayment(data) {
+      let charge = get(chargeDocPath(data.chargeId)).data;
+      return charge.tenantUid == request.auth.uid &&
+        data.tenantUid == request.auth.uid &&
+        data.leaseId == charge.leaseId &&
+        data.propertyId == charge.propertyId &&
+        data.currency == charge.currency &&
+        data.amount > 0 &&
+        data.amount <= charge.amount &&
+        charge.status in ['unpaid', 'overdue', 'rejected'];
+    }
+
+    function matchesChargeForStaffPayment(data) {
+      let charge = get(chargeDocPath(data.chargeId)).data;
+      return data.leaseId == charge.leaseId &&
+        data.propertyId == charge.propertyId &&
+        data.tenantUid == charge.tenantUid &&
+        data.currency == charge.currency &&
+        data.amount > 0 &&
+        data.amount <= charge.amount;
+    }
+
+    function managerCanUpdateTenantProperties(existingData, incomingData) {
+      let existingProps = ('tenantPropertyIds' in existingData) ? existingData.tenantPropertyIds : [];
+      let incomingProps = ('tenantPropertyIds' in incomingData) ? incomingData.tenantPropertyIds : [];
+      return isManager() &&
+        existingData.role == 'tenant' &&
+        myAssignedPropertyIds().size() > 0 &&
+        incomingData.diff(existingData).affectedKeys().hasOnly(['tenantPropertyIds', 'updatedAt']) &&
+        incomingProps.toSet().difference(existingProps.toSet()).hasOnly(myAssignedPropertyIds()) &&
+        existingProps.toSet().difference(incomingProps.toSet()).hasOnly(myAssignedPropertyIds());
+    }
+
     // ---------- Collections ----------
     match /users/{uid} {
-      allow get: if isValidId(uid) && isSignedIn() && (request.auth.uid == uid || isStaff());
-      allow list: if isStaff();
+      allow get: if isValidId(uid) && isSignedIn() && (
+        request.auth.uid == uid ||
+        isOwnerOrAdmin() ||
+        isUserRelatedToManager(existing())
+      );
+      allow list: if isOwnerOrAdmin();
 
       allow create: if isValidId(uid) &&
         isVerified() &&
@@ -290,7 +413,10 @@ service cloud.firestore {
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
         (
-          incoming().role == 'tenant' ||
+          (incoming().role == 'tenant' &&
+            incoming().inviteCode == '' &&
+            incoming().assignedPropertyIds.size() == 0 &&
+            (!('tenantPropertyIds' in incoming()) || incoming().tenantPropertyIds.size() == 0)) ||
           (isBootstrappedOwner() && incoming().role == 'owner') ||
           matchesValidStaffInvite(incoming())
         );
@@ -304,61 +430,90 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         (
-          // Tier 1: Owner or Admin can update roles, status, and assigned properties
-          (isOwnerOrAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'phone', 'role', 'status', 'assignedPropertyIds', 'updatedAt'])) ||
-          // Tier 2: Self can update own name and phone only (cannot escalate role)
-          (request.auth.uid == uid && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'phone', 'updatedAt']))
+          // Tier 1: Only Owners may grant, change, or remove owner and admin roles
+          (isOwner() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'phone', 'role', 'status', 'assignedPropertyIds', 'tenantPropertyIds', 'updatedAt']) &&
+            (uid != request.auth.uid || (incoming().role == existing().role && incoming().status == existing().status))) ||
+          // Tier 2: Admins may manage tenant and manager accounts only (cannot touch owner/admin roles)
+          (isAdmin() &&
+            existing().role in ['tenant', 'manager'] &&
+            incoming().role in ['tenant', 'manager'] &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'phone', 'role', 'status', 'assignedPropertyIds', 'tenantPropertyIds', 'updatedAt'])) ||
+          // Tier 3: Assigned managers may add/remove their own assigned propertyIds on tenant docs
+          managerCanUpdateTenantProperties(existing(), incoming()) ||
+          // Tier 4: Self can update own name and phone only (cannot escalate role or property access)
+          (request.auth.uid == uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'phone', 'updatedAt']))
         );
 
-      allow delete: if isValidId(uid) && isOwnerOrAdmin() && uid != request.auth.uid;
+      allow delete: if isValidId(uid) && uid != request.auth.uid && (
+        isOwner() ||
+        (isAdmin() && existing().role in ['tenant', 'manager'])
+      );
     }
 
     match /staffInvites/{inviteCode} {
       allow get: if isValidId(inviteCode) && isVerified() && (
-        isOwnerOrAdmin() ||
+        isOwner() ||
+        (isAdmin() && existing().role == 'manager') ||
         existing().email == request.auth.token.email
       );
-      allow list: if isOwnerOrAdmin();
+      allow list: if isOwner() || (isAdmin() && existing().role == 'manager');
 
       allow create: if isValidId(inviteCode) &&
-        isOwnerOrAdmin() &&
         isValidStaffInvite(incoming()) &&
         incoming().inviteCode == inviteCode &&
         incoming().createdByUid == request.auth.uid &&
         incoming().used == false &&
         incoming().usedByUid == '' &&
         incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
+        incoming().updatedAt == request.time &&
+        (
+          isOwner() ||
+          (isAdmin() && incoming().role == 'manager')
+        );
 
       allow update: if isValidId(inviteCode) &&
         isVerified() &&
         isValidStaffInvite(incoming()) &&
         incoming().inviteCode == existing().inviteCode &&
         incoming().email == existing().email &&
-        incoming().role == existing().role &&
         incoming().createdByUid == existing().createdByUid &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         (
-          // Action: Claim invite during staff signup
+          // Action: Claim invite during staff signup (role and propertyIds locked)
           (existing().used == false &&
             existing().email == request.auth.token.email &&
+            incoming().role == existing().role &&
+            incoming().propertyIds == existing().propertyIds &&
             incoming().used == true &&
             incoming().usedByUid == request.auth.uid &&
             incoming().diff(existing()).affectedKeys().hasOnly(['used', 'usedByUid', 'updatedAt'])) ||
-          // Action: Owner/Admin edits invite metadata
-          isOwnerOrAdmin()
+          // Action: Owner can update any invite
+          isOwner() ||
+          // Action: Admin can update manager invites only (cannot grant admin/owner)
+          (isAdmin() && existing().role == 'manager' && incoming().role == 'manager')
         );
 
-      allow delete: if isValidId(inviteCode) && isOwnerOrAdmin();
+      allow delete: if isValidId(inviteCode) && (
+        isOwner() ||
+        (isAdmin() && existing().role == 'manager')
+      );
     }
 
     match /properties/{propertyId} {
-      allow get: if isValidId(propertyId) && isVerified();
-      allow list: if isStaff();
+      allow get: if isValidId(propertyId) && isVerified() && (
+        isOwnerOrAdmin() ||
+        (isManager() && request.auth.uid in existing().managerIds) ||
+        isTenantOfProperty(propertyId)
+      );
+      allow list: if isOwnerOrAdmin() || (
+        isManager() && request.auth.uid in existing().managerIds
+      );
 
       allow create: if isValidId(propertyId) &&
-        isStaff() &&
+        isOwnerOrAdmin() &&
         isValidProperty(incoming()) &&
         incoming().id == propertyId &&
         incoming().ownerId == request.auth.uid &&
@@ -366,35 +521,90 @@ service cloud.firestore {
         incoming().updatedAt == request.time;
 
       allow update: if isValidId(propertyId) &&
-        isStaff() &&
+        isVerified() &&
         isValidProperty(incoming()) &&
         incoming().id == existing().id &&
         incoming().ownerId == existing().ownerId &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'address', 'description', 'totalUnits', 'currency', 'paymentInstructions', 'imagePath', 'managerIds', 'updatedAt']);
+        (
+          (isOwnerOrAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'address', 'description', 'totalUnits', 'currency', 'paymentInstructions', 'imagePath', 'managerIds', 'updatedAt'])) ||
+          (isManager() &&
+            request.auth.uid in existing().managerIds &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'address', 'description', 'totalUnits', 'currency', 'paymentInstructions', 'imagePath', 'updatedAt']))
+        );
 
       allow delete: if isValidId(propertyId) && isOwnerOrAdmin();
+
+      // Zero-PII membership marker verifying a tenant holds a lease on this property
+      match /tenantAccess/{tenantUid} {
+        allow get: if isValidId(propertyId) && isValidId(tenantUid) && isVerified() && (
+          request.auth.uid == tenantUid ||
+          isStaffForProperty(propertyId)
+        );
+        allow list: if isStaffForProperty(propertyId);
+
+        allow create: if isValidId(propertyId) &&
+          isValidId(tenantUid) &&
+          isVerified() &&
+          isValidTenantAccess(incoming()) &&
+          incoming().propertyId == propertyId &&
+          incoming().tenantUid == tenantUid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          existsAfter(leaseDocPath(incoming().leaseId)) &&
+          getAfter(leaseDocPath(incoming().leaseId)).data.propertyId == propertyId &&
+          (
+            isStaffForProperty(propertyId) ||
+            (request.auth.uid == tenantUid && (
+              getAfter(leaseDocPath(incoming().leaseId)).data.tenantUid == request.auth.uid ||
+              (getAfter(leaseDocPath(incoming().leaseId)).data.tenantUid == '' &&
+                getAfter(leaseDocPath(incoming().leaseId)).data.tenantEmail == request.auth.token.email)
+            ))
+          );
+
+        allow update: if isValidId(propertyId) &&
+          isValidId(tenantUid) &&
+          isVerified() &&
+          isValidTenantAccess(incoming()) &&
+          incoming().propertyId == existing().propertyId &&
+          incoming().tenantUid == existing().tenantUid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          existsAfter(leaseDocPath(incoming().leaseId)) &&
+          getAfter(leaseDocPath(incoming().leaseId)).data.propertyId == propertyId &&
+          (
+            isStaffForProperty(propertyId) ||
+            (request.auth.uid == tenantUid &&
+              getAfter(leaseDocPath(incoming().leaseId)).data.tenantUid == request.auth.uid)
+          );
+
+        allow delete: if isValidId(propertyId) &&
+          isValidId(tenantUid) &&
+          isStaffForProperty(propertyId);
+      }
     }
 
     match /leases/{leaseId} {
       allow get: if isValidId(leaseId) && isVerified() && (
-        isStaff() ||
+        isStaffForProperty(existing().propertyId) ||
         existing().tenantUid == request.auth.uid ||
         existing().tenantEmail == request.auth.token.email
       );
       allow list: if isVerified() && (
-        isStaff() ||
+        isOwnerOrAdmin() ||
+        (isManager() && existing().propertyId in myAssignedPropertyIds()) ||
         existing().tenantUid == request.auth.uid ||
         existing().tenantEmail == request.auth.token.email
       );
 
       allow create: if isValidId(leaseId) &&
-        isStaff() &&
         isValidLease(incoming()) &&
         incoming().id == leaseId &&
         incoming().createdByUid == request.auth.uid &&
-        exists(/databases/$(database)/documents/properties/$(incoming().propertyId)) &&
+        exists(propertyDocPath(incoming().propertyId)) &&
+        isStaffForProperty(incoming().propertyId) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
 
@@ -407,8 +617,9 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         (
-          // Action: Staff updates lease terms or status
-          (isStaff() && incoming().diff(existing()).affectedKeys().hasOnly(['propertyName', 'unitLabel', 'tenantUid', 'tenantEmail', 'tenantName', 'tenantPhone', 'monthlyRent', 'dueDayOfMonth', 'leaseStartDate', 'leaseEndDate', 'depositAmount', 'status', 'currency', 'updatedAt'])) ||
+          // Action: Owner/Admin or assigned manager updates lease terms or status
+          (isStaffForProperty(existing().propertyId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['propertyName', 'unitLabel', 'tenantUid', 'tenantEmail', 'tenantName', 'tenantPhone', 'monthlyRent', 'dueDayOfMonth', 'leaseStartDate', 'leaseEndDate', 'depositAmount', 'status', 'currency', 'updatedAt'])) ||
           // Action: Tenant links their verified account to a pre-created lease matching their email
           (existing().tenantUid == '' &&
             existing().tenantEmail == request.auth.token.email &&
@@ -422,23 +633,25 @@ service cloud.firestore {
 
     match /charges/{chargeId} {
       allow get: if isValidId(chargeId) && isVerified() && (
-        isStaff() ||
+        isStaffForProperty(existing().propertyId) ||
         existing().tenantUid == request.auth.uid ||
         existing().tenantEmail == request.auth.token.email
       );
       allow list: if isVerified() && (
-        isStaff() ||
+        isOwnerOrAdmin() ||
+        (isManager() && existing().propertyId in myAssignedPropertyIds()) ||
         existing().tenantUid == request.auth.uid ||
         existing().tenantEmail == request.auth.token.email
       );
 
       allow create: if isValidId(chargeId) &&
-        isStaff() &&
         isValidCharge(incoming()) &&
         incoming().id == chargeId &&
         incoming().createdByUid == request.auth.uid &&
-        exists(/databases/$(database)/documents/properties/$(incoming().propertyId)) &&
-        exists(/databases/$(database)/documents/leases/$(incoming().leaseId)) &&
+        exists(propertyDocPath(incoming().propertyId)) &&
+        exists(leaseDocPath(incoming().leaseId)) &&
+        get(leaseDocPath(incoming().leaseId)).data.propertyId == incoming().propertyId &&
+        isStaffForProperty(incoming().propertyId) &&
         incoming().status in ['unpaid', 'overdue'] &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
@@ -453,13 +666,17 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         (
-          // Action: Staff updates charge or payment status
-          (isStaff() && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'amount', 'dueDate', 'notes', 'status', 'latestPaymentId', 'tenantUid', 'tenantName', 'tenantEmail', 'updatedAt'])) ||
-          // Action: Tenant marks charge as pending_verification when attaching proof
+          // Action: Owner/Admin or assigned manager updates charge or payment status
+          (isStaffForProperty(existing().propertyId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'amount', 'dueDate', 'notes', 'status', 'latestPaymentId', 'tenantUid', 'tenantName', 'tenantEmail', 'updatedAt'])) ||
+          // Action: Tenant marks charge as pending_verification atomically with a valid payment doc
           (existing().tenantUid == request.auth.uid &&
             existing().status in ['unpaid', 'rejected', 'overdue'] &&
             incoming().status == 'pending_verification' &&
             incoming().latestPaymentId.size() > 0 &&
+            existsAfter(paymentDocPath(incoming().latestPaymentId)) &&
+            getAfter(paymentDocPath(incoming().latestPaymentId)).data.chargeId == chargeId &&
+            getAfter(paymentDocPath(incoming().latestPaymentId)).data.tenantUid == request.auth.uid &&
             incoming().diff(existing()).affectedKeys().hasOnly(['status', 'latestPaymentId', 'updatedAt'])) ||
           // Action: Tenant links own UID when claiming lease matching email
           (existing().tenantUid == '' &&
@@ -470,17 +687,18 @@ service cloud.firestore {
 
       allow delete: if isValidId(chargeId) && (
         isOwnerOrAdmin() ||
-        (isStaff() && existing().status in ['unpaid', 'overdue', 'rejected'])
+        (isManagerAssignedToProperty(existing().propertyId) && existing().status in ['unpaid', 'overdue', 'rejected'])
       );
     }
 
     match /payments/{paymentId} {
       allow get: if isValidId(paymentId) && isVerified() && (
-        isStaff() ||
+        isStaffForProperty(existing().propertyId) ||
         existing().tenantUid == request.auth.uid
       );
       allow list: if isVerified() && (
-        isStaff() ||
+        isOwnerOrAdmin() ||
+        (isManager() && existing().propertyId in myAssignedPropertyIds()) ||
         existing().tenantUid == request.auth.uid
       );
 
@@ -488,24 +706,24 @@ service cloud.firestore {
         isVerified() &&
         isValidPayment(incoming()) &&
         incoming().id == paymentId &&
-        exists(/databases/$(database)/documents/charges/$(incoming().chargeId)) &&
+        exists(chargeDocPath(incoming().chargeId)) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
         (
-          // Tenant submitting proof of payment for their own charge
-          (incoming().tenantUid == request.auth.uid &&
-            incoming().status == 'pending' &&
+          // Tenant submitting proof of payment strictly matching their charge
+          (incoming().status == 'pending' &&
             incoming().reviewedByUid == '' &&
             incoming().reviewedByName == '' &&
             incoming().rejectionReason == '' &&
-            get(/databases/$(database)/documents/charges/$(incoming().chargeId)).data.tenantUid == request.auth.uid) ||
-          // Staff manually declaring a tenant paid without proof of payment
-          (isStaff() &&
+            matchesChargeForTenantPayment(incoming())) ||
+          // Owner/Admin or assigned manager manually declaring a charge paid without proof
+          (isStaffForProperty(incoming().propertyId) &&
             incoming().status == 'accepted' &&
             incoming().reviewedByUid == request.auth.uid &&
             incoming().proofUrl == '' &&
             incoming().hasInlineProof == false &&
-            incoming().rejectionReason == '')
+            incoming().rejectionReason == '' &&
+            matchesChargeForStaffPayment(incoming()))
         );
 
       allow update: if isValidId(paymentId) &&
@@ -519,8 +737,9 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         (
-          // Terminal state guard: only pending payments can be verified by staff (unless owner/admin overrides)
-          (isStaff() && existing().status == 'pending' &&
+          // Terminal state guard: assigned managers can only review pending payments
+          (isManagerAssignedToProperty(existing().propertyId) &&
+            existing().status == 'pending' &&
             incoming().status in ['accepted', 'rejected'] &&
             incoming().reviewedByUid == request.auth.uid &&
             incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedByUid', 'reviewedByName', 'rejectionReason', 'updatedAt'])) ||
@@ -533,7 +752,7 @@ service cloud.firestore {
 
     match /proofAssets/{paymentId} {
       allow get: if isValidId(paymentId) && isVerified() && (
-        isStaff() ||
+        isStaffForProperty(existing().propertyId) ||
         existing().tenantUid == request.auth.uid
       );
       allow list: if false;
@@ -543,7 +762,11 @@ service cloud.firestore {
         isValidProofAsset(incoming()) &&
         incoming().paymentId == paymentId &&
         incoming().tenantUid == request.auth.uid &&
-        incoming().createdAt == request.time;
+        incoming().createdAt == request.time &&
+        existsAfter(paymentDocPath(paymentId)) &&
+        getAfter(paymentDocPath(paymentId)).data.tenantUid == request.auth.uid &&
+        getAfter(paymentDocPath(paymentId)).data.propertyId == incoming().propertyId &&
+        getAfter(paymentDocPath(paymentId)).data.hasInlineProof == true;
 
       allow update: if false;
       allow delete: if isValidId(paymentId) && isOwnerOrAdmin();
@@ -569,9 +792,7 @@ service cloud.firestore {
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
         (
-          // Staff can send any notification to any user
           isStaff() ||
-          // Tenants can only create payment_submitted notifications addressed to an active property staff member
           (incoming().type == 'payment_submitted' &&
             exists(userDocPath(incoming().recipientUid)) &&
             get(userDocPath(incoming().recipientUid)).data.role in ['owner', 'admin', 'manager'])
@@ -620,25 +841,27 @@ service cloud.firestore {
     }
 
     match /utilitySchedules/{scheduleId} {
-      allow get: if isValidId(scheduleId) && isStaff();
-      allow list: if isStaff();
+      allow get: if isValidId(scheduleId) && isStaffForProperty(existing().propertyId);
+      allow list: if isOwnerOrAdmin() || (
+        isManager() && existing().propertyId in myAssignedPropertyIds()
+      );
 
       allow create: if isValidId(scheduleId) &&
-        isStaff() &&
         isValidUtilitySchedule(incoming()) &&
         incoming().id == scheduleId &&
         incoming().updatedByUid == request.auth.uid &&
-        exists(/databases/$(database)/documents/properties/$(incoming().propertyId)) &&
+        exists(propertyDocPath(incoming().propertyId)) &&
+        isStaffForProperty(incoming().propertyId) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
 
       allow update: if isValidId(scheduleId) &&
-        isStaff() &&
         isValidUtilitySchedule(incoming()) &&
         incoming().id == existing().id &&
         incoming().propertyId == existing().propertyId &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedByUid == request.auth.uid &&
+        isStaffForProperty(existing().propertyId) &&
         incoming().updatedAt == request.time;
 
       allow delete: if isValidId(scheduleId) && isOwnerOrAdmin();

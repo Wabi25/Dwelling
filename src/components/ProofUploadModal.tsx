@@ -99,6 +99,10 @@ export const ProofUploadModal: React.FC<ProofUploadModalProps> = ({
       setError('Please enter a valid payment amount.');
       return;
     }
+    if (amt > charge.amount) {
+      setError(`Payment amount cannot exceed the amount due (${formatCurrency(charge.amount, charge.currency)}).`);
+      return;
+    }
     if (!selectedFile && !referenceNumber.trim()) {
       setError('Attach a receipt screenshot/photo or enter your payment reference number.');
       return;
@@ -121,7 +125,7 @@ export const ProofUploadModal: React.FC<ProofUploadModalProps> = ({
 
         // Try Firebase Storage first; gracefully fall back to compact proofAssets doc
         try {
-          const sRef = storageRef(storage, `proofs/${paymentId}/receipt.jpg`);
+          const sRef = storageRef(storage, `proofs/${currentUser.uid}/${charge.propertyId}/${paymentId}/receipt.jpg`);
           await uploadBytes(sRef, compressed.blob, { contentType: 'image/jpeg' });
           proofUrl = await getDownloadURL(sRef);
         } catch {
@@ -295,6 +299,7 @@ export const ProofUploadModal: React.FC<ProofUploadModalProps> = ({
             <input
               type="number"
               min="0.01"
+              max={charge.amount}
               step="0.01"
               required
               value={amount}

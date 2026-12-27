@@ -112,6 +112,14 @@ export function isStaffRole(role?: UserRole): boolean {
   return role === 'owner' || role === 'admin' || role === 'manager';
 }
 
+export function isOwnerRole(role?: UserRole): boolean {
+  return role === 'owner';
+}
+
+export function isManagerRole(role?: UserRole): boolean {
+  return role === 'manager';
+}
+
 export function isOwnerOrAdminRole(role?: UserRole): boolean {
   return role === 'owner' || role === 'admin';
 }

@@ -59,6 +59,15 @@ export interface UserProfile {
   status: 'active' | 'inactive';
   inviteCode: string;
   assignedPropertyIds: string[];
+  tenantPropertyIds?: string[];
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
+}
+
+export interface TenantAccess {
+  propertyId: string;
+  tenantUid: string;
+  leaseId: string;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
 }

@@ -12,7 +12,8 @@
         "role": { "type": "string", "enum": ["tenant", "manager", "admin", "owner"] },
         "status": { "type": "string", "enum": ["active", "inactive"] },
         "inviteCode": { "type": "string", "maxLength": 32 },
-        "assignedPropertyIds": { "type": "array", "description": "Max 20 property IDs assigned to a manager" },
+        "assignedPropertyIds": { "type": "array", "description": "Max 20 property IDs assigned to a manager/staff" },
+        "tenantPropertyIds": { "type": "array", "description": "Max 20 property IDs where a tenant holds a lease (optional for legacy docs, default [])" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -210,20 +211,37 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "propertyId", "propertyName", "category", "splitBasis", "defaultTotalAmount", "dueDayOfMonth", "enabled", "autoApplyOnOpen", "lastAppliedMonth", "notes", "updatedByUid", "createdAt", "updatedAt"]
+    },
+    "TenantAccess": {
+      "title": "TenantAccess",
+      "description": "Zero-PII lookup record granting a tenant read access to a property where they hold a lease.",
+      "type": "object",
+      "properties": {
+        "propertyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "tenantUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "leaseId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["propertyId", "tenantUid", "leaseId", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
     "/users/{uid}": {
       "schema": { "$ref": "#/entities/UserProfile" },
-      "description": "User accounts and role assignments. Readable only by owner or verified staff."
+      "description": "User accounts and role assignments. Readable only by self, owner/admin, or managers assigned to a shared property."
     },
     "/staffInvites/{inviteCode}": {
       "schema": { "$ref": "#/entities/StaffInvite" },
-      "description": "Single-use staff credential invites created by owners/admins."
+      "description": "Single-use staff credential invites. Only owners can create/manage owner and admin invites; admins can manage manager invites."
     },
     "/properties/{propertyId}": {
       "schema": { "$ref": "#/entities/Property" },
-      "description": "Managed apartment buildings and payment instructions."
+      "description": "Managed apartment buildings and payment instructions. Readable only by owner/admin, assigned managers, or tenants with a lease."
+    },
+    "/properties/{propertyId}/tenantAccess/{tenantUid}": {
+      "schema": { "$ref": "#/entities/TenantAccess" },
+      "description": "Zero-PII membership marker verifying a tenant holds a lease on this property."
     },
     "/leases/{leaseId}": {
       "schema": { "$ref": "#/entities/Lease" },

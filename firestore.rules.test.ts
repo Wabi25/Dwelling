@@ -1,103 +1,718 @@
+/// <reference types="node" />
 /**
- * Firestore Security Rules Verification Spec (Dirty Dozen TDD)
- * Run with @firebase/rules-unit-testing against the Firestore emulator.
+ * Firestore & Storage Security Rules Emulator Test Suite (Phase 2)
+ *
+ * Run with:
+ *   npm run test:rules
+ * (requires Java 11+ installed for the Firebase Emulator Suite)
  */
 
-export const DIRTY_DOZEN_CASES = [
-  {
-    id: 1,
-    name: 'Self-Assigned Owner Role',
-    collection: 'users/attacker_uid',
-    operation: 'create',
-    expected: 'PERMISSION_DENIED',
-    reason: 'Role must be tenant unless bootstrapped verified owner or matched unused staffInvites doc.',
-  },
-  {
-    id: 2,
-    name: 'Email Spoofing Admin',
-    collection: 'properties/prop_1',
-    operation: 'create',
-    expected: 'PERMISSION_DENIED',
-    reason: 'isBootstrappedOwner() strictly requires request.auth.token.email_verified == true.',
-  },
-  {
-    id: 3,
-    name: 'Shadow Ghost Field',
-    collection: 'payments/pay_1',
-    operation: 'create',
-    expected: 'PERMISSION_DENIED',
-    reason: 'isValidPayment enforces strict keys().hasOnly([...]).',
-  },
-  {
-    id: 4,
-    name: 'Cross-Tenant Charge List',
-    collection: 'charges',
-    operation: 'list',
-    expected: 'PERMISSION_DENIED',
-    reason: 'allow list requires tenantUid == request.auth.uid or tenantEmail == token.email or isStaff().',
-  },
-  {
-    id: 5,
-    name: 'Tenant Self-Approving Payment',
-    collection: 'payments/pay_1',
-    operation: 'update',
-    expected: 'PERMISSION_DENIED',
-    reason: 'Only verified staff can update payment status from pending to accepted/rejected.',
-  },
-  {
-    id: 6,
-    name: 'Terminal Outcome Tampering',
-    collection: 'payments/pay_accepted',
-    operation: 'update',
-    expected: 'PERMISSION_DENIED',
-    reason: 'Non-admin managers cannot reopen already accepted/rejected payments.',
-  },
-  {
-    id: 7,
-    name: 'Orphan Charge Creation',
-    collection: 'charges/chg_orphan',
-    operation: 'create',
-    expected: 'PERMISSION_DENIED',
-    reason: 'Rule checks exists(properties/propertyId) and exists(leases/leaseId).',
-  },
-  {
-    id: 8,
-    name: 'ID Poisoning',
-    collection: 'properties/' + 'a'.repeat(300),
-    operation: 'create',
-    expected: 'PERMISSION_DENIED',
-    reason: 'isValidId enforces length 1..128 and ^[a-zA-Z0-9_\\-]+$.',
-  },
-  {
-    id: 9,
-    name: 'Spoofed Timestamp',
-    collection: 'leases/lease_1',
-    operation: 'create',
-    expected: 'PERMISSION_DENIED',
-    reason: 'createdAt and updatedAt must equal request.time.',
-  },
-  {
-    id: 10,
-    name: 'PII Leak Across Tenants',
-    collection: 'users/tenant_b',
-    operation: 'get',
-    expected: 'PERMISSION_DENIED',
-    reason: 'users/{uid} get restricted to self or verified staff.',
-  },
-  {
-    id: 11,
-    name: 'Notification Value Poisoning',
-    collection: 'notifications/notif_1',
-    operation: 'update',
-    expected: 'PERMISSION_DENIED',
-    reason: 'read must be boolean and affectedKeys restricted to [read, updatedAt].',
-  },
-  {
-    id: 12,
-    name: 'Fake Payment for Another Tenant',
-    collection: 'payments/pay_fake',
-    operation: 'create',
-    expected: 'PERMISSION_DENIED',
-    reason: 'incoming().tenantUid must equal request.auth.uid and match charge tenantUid.',
-  },
-];
+import { after, before, beforeEach, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import {
+  assertFails,
+  assertSucceeds,
+  initializeTestEnvironment,
+  type RulesTestEnvironment,
+} from '@firebase/rules-unit-testing';
+import {
+  Timestamp,
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import {
+  deleteObject,
+  getBytes,
+  ref as storageRef,
+  uploadBytes,
+} from 'firebase/storage';
+
+const PROJECT_ID = 'dwelling-rules-test';
+const TINY_JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
+const TINY_DATA_URL = 'data:image/jpeg;base64,/9j/4AAQSkZJRg==';
+const SIX_MB_JPEG = new Uint8Array(6 * 1024 * 1024);
+
+let testEnv: RulesTestEnvironment;
+
+function makeUser(overrides: Record<string, unknown> = {}) {
+  const now = Timestamp.now();
+  return {
+    uid: 'user_default',
+    fullName: 'Test User',
+    email: 'test@example.com',
+    phone: '09170000000',
+    role: 'tenant',
+    status: 'active',
+    inviteCode: '',
+    assignedPropertyIds: [],
+    tenantPropertyIds: [],
+    createdAt: now,
+    updatedAt: now,
+    ...overrides,
+  };
+}
+
+function makeProperty(overrides: Record<string, unknown> = {}) {
+  const now = Timestamp.now();
+  return {
+    id: 'prop_a',
+    name: 'Maplewood A',
+    address: '100 Main St',
+    description: 'Building A',
+    totalUnits: 10,
+    currency: 'PHP',
+    paymentInstructions: 'GCash 0917-000-0000',
+    imagePath: '/src/assets/images/apartment_interior_1797812833961.webp',
+    ownerId: 'owner_uid',
+    managerIds: ['mgr_a'],
+    createdAt: now,
+    updatedAt: now,
+    ...overrides,
+  };
+}
+
+function makeLease(overrides: Record<string, unknown> = {}) {
+  const now = Timestamp.now();
+  return {
+    id: 'lease_a',
+    propertyId: 'prop_a',
+    propertyName: 'Maplewood A',
+    unitLabel: 'Unit 101',
+    tenantUid: 'tenant_a',
+    tenantEmail: 'tenanta@example.com',
+    tenantName: 'Tenant A',
+    tenantPhone: '09171111111',
+    monthlyRent: 10000,
+    dueDayOfMonth: 5,
+    leaseStartDate: '2026-01-01',
+    leaseEndDate: '',
+    depositAmount: 10000,
+    status: 'active',
+    currency: 'PHP',
+    createdByUid: 'owner_uid',
+    createdAt: now,
+    updatedAt: now,
+    ...overrides,
+  };
+}
+
+function makeCharge(overrides: Record<string, unknown> = {}) {
+  const now = Timestamp.now();
+  return {
+    id: 'chg_a',
+    propertyId: 'prop_a',
+    propertyName: 'Maplewood A',
+    leaseId: 'lease_a',
+    unitLabel: 'Unit 101',
+    tenantUid: 'tenant_a',
+    tenantName: 'Tenant A',
+    tenantEmail: 'tenanta@example.com',
+    title: 'December 2026 Rent',
+    category: 'rent',
+    amount: 10000,
+    currency: 'PHP',
+    dueDate: '2026-12-05',
+    notes: '',
+    status: 'unpaid',
+    latestPaymentId: '',
+    createdByUid: 'owner_uid',
+    createdAt: now,
+    updatedAt: now,
+    ...overrides,
+  };
+}
+
+function makePayment(overrides: Record<string, unknown> = {}) {
+  return {
+    id: 'pay_a',
+    chargeId: 'chg_a',
+    chargeTitle: 'December 2026 Rent',
+    leaseId: 'lease_a',
+    propertyId: 'prop_a',
+    propertyName: 'Maplewood A',
+    unitLabel: 'Unit 101',
+    tenantUid: 'tenant_a',
+    tenantName: 'Tenant A',
+    amount: 10000,
+    currency: 'PHP',
+    method: 'bank_transfer',
+    referenceNumber: 'REF-1001',
+    paidDate: '2026-12-04',
+    tenantNote: '',
+    proofUrl: '',
+    proofFileName: 'receipt.jpg',
+    proofMimeType: 'image/jpeg',
+    hasInlineProof: false,
+    status: 'pending',
+    reviewedByUid: '',
+    reviewedByName: '',
+    rejectionReason: '',
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+    ...overrides,
+  };
+}
+
+async function seedBaseData() {
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    const now = Timestamp.now();
+
+    await setDoc(doc(db, 'users', 'owner_uid'), makeUser({
+      uid: 'owner_uid',
+      fullName: 'Owner',
+      email: 'ronmangalindan25@gmail.com',
+      role: 'owner',
+      assignedPropertyIds: ['prop_a', 'prop_b'],
+    }));
+    await setDoc(doc(db, 'users', 'admin_uid'), makeUser({
+      uid: 'admin_uid',
+      fullName: 'Admin',
+      email: 'admin@example.com',
+      role: 'admin',
+      assignedPropertyIds: ['prop_a', 'prop_b'],
+    }));
+    await setDoc(doc(db, 'users', 'mgr_a'), makeUser({
+      uid: 'mgr_a',
+      fullName: 'Manager A',
+      email: 'mgra@example.com',
+      role: 'manager',
+      assignedPropertyIds: ['prop_a'],
+    }));
+    await setDoc(doc(db, 'users', 'mgr_b'), makeUser({
+      uid: 'mgr_b',
+      fullName: 'Manager B',
+      email: 'mgrb@example.com',
+      role: 'manager',
+      assignedPropertyIds: ['prop_b'],
+    }));
+    await setDoc(doc(db, 'users', 'tenant_a'), makeUser({
+      uid: 'tenant_a',
+      fullName: 'Tenant A',
+      email: 'tenanta@example.com',
+      role: 'tenant',
+      tenantPropertyIds: ['prop_a'],
+    }));
+    await setDoc(doc(db, 'users', 'tenant_b'), makeUser({
+      uid: 'tenant_b',
+      fullName: 'Tenant B',
+      email: 'tenantb@example.com',
+      role: 'tenant',
+      tenantPropertyIds: ['prop_b'],
+    }));
+
+    await setDoc(doc(db, 'properties', 'prop_a'), makeProperty({
+      id: 'prop_a',
+      name: 'Maplewood A',
+      ownerId: 'owner_uid',
+      managerIds: ['mgr_a'],
+    }));
+    await setDoc(doc(db, 'properties', 'prop_b'), makeProperty({
+      id: 'prop_b',
+      name: 'Cedar B',
+      ownerId: 'owner_uid',
+      managerIds: ['mgr_b'],
+    }));
+
+    await setDoc(doc(db, 'properties', 'prop_a', 'tenantAccess', 'tenant_a'), {
+      propertyId: 'prop_a',
+      tenantUid: 'tenant_a',
+      leaseId: 'lease_a',
+      createdAt: now,
+      updatedAt: now,
+    });
+    await setDoc(doc(db, 'properties', 'prop_b', 'tenantAccess', 'tenant_b'), {
+      propertyId: 'prop_b',
+      tenantUid: 'tenant_b',
+      leaseId: 'lease_b',
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    await setDoc(doc(db, 'leases', 'lease_a'), makeLease({
+      id: 'lease_a',
+      propertyId: 'prop_a',
+      tenantUid: 'tenant_a',
+      tenantEmail: 'tenanta@example.com',
+    }));
+    await setDoc(doc(db, 'leases', 'lease_b'), makeLease({
+      id: 'lease_b',
+      propertyId: 'prop_b',
+      propertyName: 'Cedar B',
+      tenantUid: 'tenant_b',
+      tenantEmail: 'tenantb@example.com',
+      tenantName: 'Tenant B',
+    }));
+
+    await setDoc(doc(db, 'charges', 'chg_a'), makeCharge({
+      id: 'chg_a',
+      propertyId: 'prop_a',
+      leaseId: 'lease_a',
+      tenantUid: 'tenant_a',
+      tenantEmail: 'tenanta@example.com',
+    }));
+    await setDoc(doc(db, 'charges', 'chg_a_paid'), makeCharge({
+      id: 'chg_a_paid',
+      propertyId: 'prop_a',
+      leaseId: 'lease_a',
+      tenantUid: 'tenant_a',
+      tenantEmail: 'tenanta@example.com',
+      status: 'paid',
+    }));
+    await setDoc(doc(db, 'charges', 'chg_b'), makeCharge({
+      id: 'chg_b',
+      propertyId: 'prop_b',
+      propertyName: 'Cedar B',
+      leaseId: 'lease_b',
+      tenantUid: 'tenant_b',
+      tenantEmail: 'tenantb@example.com',
+      tenantName: 'Tenant B',
+    }));
+
+    await setDoc(doc(db, 'payments', 'pay_existing_a'), {
+      ...makePayment({ id: 'pay_existing_a', hasInlineProof: true }),
+      createdAt: now,
+      updatedAt: now,
+    });
+    await setDoc(doc(db, 'payments', 'pay_accepted_a'), {
+      ...makePayment({
+        id: 'pay_accepted_a',
+        chargeId: 'chg_a_paid',
+        status: 'accepted',
+        reviewedByUid: 'mgr_a',
+        reviewedByName: 'Manager A',
+      }),
+      createdAt: now,
+      updatedAt: now,
+    });
+    await setDoc(doc(db, 'payments', 'pay_existing_b'), {
+      ...makePayment({
+        id: 'pay_existing_b',
+        chargeId: 'chg_b',
+        leaseId: 'lease_b',
+        propertyId: 'prop_b',
+        propertyName: 'Cedar B',
+        tenantUid: 'tenant_b',
+        tenantName: 'Tenant B',
+        hasInlineProof: true,
+      }),
+      createdAt: now,
+      updatedAt: now,
+    });
+    await setDoc(doc(db, 'proofAssets', 'pay_existing_a'), {
+      paymentId: 'pay_existing_a',
+      tenantUid: 'tenant_a',
+      propertyId: 'prop_a',
+      mimeType: 'image/jpeg',
+      dataUrl: TINY_DATA_URL,
+      createdAt: now,
+    });
+    await setDoc(doc(db, 'proofAssets', 'pay_existing_b'), {
+      paymentId: 'pay_existing_b',
+      tenantUid: 'tenant_b',
+      propertyId: 'prop_b',
+      mimeType: 'image/jpeg',
+      dataUrl: TINY_DATA_URL,
+      createdAt: now,
+    });
+
+    await setDoc(doc(db, 'staffInvites', 'INV-ADMIN1'), {
+      inviteCode: 'INV-ADMIN1',
+      email: 'newadmin@example.com',
+      fullName: 'New Admin',
+      role: 'admin',
+      propertyIds: ['prop_a'],
+      used: false,
+      usedByUid: '',
+      createdByUid: 'owner_uid',
+      createdAt: now,
+      updatedAt: now,
+    });
+    await setDoc(doc(db, 'staffInvites', 'INV-MGR123'), {
+      inviteCode: 'INV-MGR123',
+      email: 'newmgr@example.com',
+      fullName: 'New Manager',
+      role: 'manager',
+      propertyIds: ['prop_a'],
+      used: false,
+      usedByUid: '',
+      createdByUid: 'admin_uid',
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    await setDoc(doc(db, 'utilitySchedules', 'sched_a'), {
+      id: 'sched_a',
+      propertyId: 'prop_a',
+      propertyName: 'Maplewood A',
+      category: 'electricity',
+      splitBasis: 'unit',
+      defaultTotalAmount: 3000,
+      dueDayOfMonth: 15,
+      enabled: true,
+      autoApplyOnOpen: false,
+      lastAppliedMonth: '',
+      notes: '',
+      updatedByUid: 'owner_uid',
+      createdAt: now,
+      updatedAt: now,
+    });
+    await setDoc(doc(db, 'utilitySchedules', 'sched_b'), {
+      id: 'sched_b',
+      propertyId: 'prop_b',
+      propertyName: 'Cedar B',
+      category: 'electricity',
+      splitBasis: 'unit',
+      defaultTotalAmount: 4000,
+      dueDayOfMonth: 15,
+      enabled: true,
+      autoApplyOnOpen: false,
+      lastAppliedMonth: '',
+      notes: '',
+      updatedByUid: 'owner_uid',
+      createdAt: now,
+      updatedAt: now,
+    });
+  });
+}
+
+describe('Dwelling Phase 2 Security Rules', () => {
+  before(async () => {
+    testEnv = await initializeTestEnvironment({
+      projectId: PROJECT_ID,
+      firestore: {
+        rules: fs.readFileSync('firestore.rules', 'utf8'),
+      },
+      storage: {
+        rules: fs.readFileSync('storage.rules', 'utf8'),
+      },
+    });
+  });
+
+  after(async () => {
+    await testEnv.cleanup();
+  });
+
+  beforeEach(async () => {
+    await testEnv.clearFirestore();
+    await testEnv.clearStorage();
+    await seedBaseData();
+  });
+
+  describe('1. Manager property-scoped access', () => {
+    it('allows assigned manager to read/update assigned property and scoped records', async () => {
+      const db = testEnv.authenticatedContext('mgr_a', { email: 'mgra@example.com', email_verified: true }).firestore();
+
+      await assertSucceeds(getDoc(doc(db, 'properties', 'prop_a')));
+      await assertSucceeds(getDocs(query(collection(db, 'properties'), where('managerIds', 'array-contains', 'mgr_a'))));
+      await assertSucceeds(updateDoc(doc(db, 'properties', 'prop_a'), { name: 'Maplewood A1', updatedAt: serverTimestamp() }));
+
+      await assertSucceeds(getDocs(query(collection(db, 'leases'), where('propertyId', 'in', ['prop_a']))));
+      await assertSucceeds(getDocs(query(collection(db, 'charges'), where('propertyId', 'in', ['prop_a']))));
+      await assertSucceeds(getDocs(query(collection(db, 'payments'), where('propertyId', 'in', ['prop_a']))));
+      await assertSucceeds(getDocs(query(collection(db, 'utilitySchedules'), where('propertyId', 'in', ['prop_a']))));
+      await assertSucceeds(getDoc(doc(db, 'proofAssets', 'pay_existing_a')));
+      await assertSucceeds(getDoc(doc(db, 'users', 'tenant_a')));
+      await assertSucceeds(getDoc(doc(db, 'users', 'owner_uid')));
+    });
+
+    it('denies manager access to unassigned properties, unscoped lists, and unrelated users', async () => {
+      const db = testEnv.authenticatedContext('mgr_a', { email: 'mgra@example.com', email_verified: true }).firestore();
+
+      await assertFails(getDoc(doc(db, 'properties', 'prop_b')));
+      await assertFails(getDocs(collection(db, 'properties')));
+      await assertFails(updateDoc(doc(db, 'properties', 'prop_b'), { name: 'Hacked', updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(db, 'properties', 'prop_a'), { managerIds: ['mgr_a', 'mgr_b'], updatedAt: serverTimestamp() }));
+
+      await assertFails(getDocs(collection(db, 'leases')));
+      await assertFails(getDocs(collection(db, 'charges')));
+      await assertFails(getDocs(collection(db, 'payments')));
+      await assertFails(getDocs(collection(db, 'utilitySchedules')));
+      await assertFails(getDocs(collection(db, 'users')));
+
+      await assertFails(getDoc(doc(db, 'leases', 'lease_b')));
+      await assertFails(getDoc(doc(db, 'charges', 'chg_b')));
+      await assertFails(getDoc(doc(db, 'payments', 'pay_existing_b')));
+      await assertFails(getDoc(doc(db, 'proofAssets', 'pay_existing_b')));
+      await assertFails(getDoc(doc(db, 'utilitySchedules', 'sched_b')));
+      await assertFails(getDoc(doc(db, 'users', 'tenant_b')));
+      await assertFails(getDoc(doc(db, 'users', 'mgr_b')));
+
+      // Cannot create a property directly
+      await assertFails(setDoc(doc(db, 'properties', 'prop_new'), {
+        ...makeProperty({ id: 'prop_new', ownerId: 'mgr_a', managerIds: ['mgr_a'] }),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }));
+    });
+  });
+
+  describe('2. Owner-only admin/owner roles and staff invites', () => {
+    it('allows owner to grant admin role and create admin invites', async () => {
+      const db = testEnv.authenticatedContext('owner_uid', { email: 'ronmangalindan25@gmail.com', email_verified: true }).firestore();
+
+      await assertSucceeds(updateDoc(doc(db, 'users', 'mgr_a'), { role: 'admin', updatedAt: serverTimestamp() }));
+      await assertSucceeds(setDoc(doc(db, 'staffInvites', 'INV-OWN123'), {
+        inviteCode: 'INV-OWN123',
+        email: 'coowner@example.com',
+        fullName: 'Co Owner',
+        role: 'owner',
+        propertyIds: ['prop_a'],
+        used: false,
+        usedByUid: '',
+        createdByUid: 'owner_uid',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }));
+      await assertSucceeds(getDocs(collection(db, 'staffInvites')));
+    });
+
+    it('denies admins from granting/modifying owner or admin roles or invites', async () => {
+      const db = testEnv.authenticatedContext('admin_uid', { email: 'admin@example.com', email_verified: true }).firestore();
+
+      // Allowed: manage manager role & manager invites
+      await assertSucceeds(updateDoc(doc(db, 'users', 'tenant_a'), { role: 'manager', updatedAt: serverTimestamp() }));
+      await assertSucceeds(getDocs(query(collection(db, 'staffInvites'), where('role', '==', 'manager'))));
+
+      // Denied: escalate to admin or owner
+      await assertFails(updateDoc(doc(db, 'users', 'mgr_a'), { role: 'admin', updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(db, 'users', 'mgr_a'), { role: 'owner', updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(db, 'users', 'owner_uid'), { role: 'tenant', updatedAt: serverTimestamp() }));
+      await assertFails(deleteDoc(doc(db, 'users', 'owner_uid')));
+
+      // Denied: create, read, or list admin/owner invites
+      await assertFails(getDocs(collection(db, 'staffInvites')));
+      await assertFails(getDoc(doc(db, 'staffInvites', 'INV-ADMIN1')));
+      await assertFails(setDoc(doc(db, 'staffInvites', 'INV-BADADM'), {
+        inviteCode: 'INV-BADADM',
+        email: 'x@example.com',
+        fullName: 'Bad Admin',
+        role: 'admin',
+        propertyIds: ['prop_a'],
+        used: false,
+        usedByUid: '',
+        createdByUid: 'admin_uid',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }));
+    });
+
+    it('locks role and propertyIds when claiming a valid staff invite', async () => {
+      const db = testEnv.authenticatedContext('new_mgr_uid', { email: 'newmgr@example.com', email_verified: true }).firestore();
+
+      // Tampering with assignedPropertyIds must fail
+      const badBatch = writeBatch(db);
+      badBatch.update(doc(db, 'staffInvites', 'INV-MGR123'), {
+        used: true,
+        usedByUid: 'new_mgr_uid',
+        updatedAt: serverTimestamp(),
+      });
+      badBatch.set(doc(db, 'users', 'new_mgr_uid'), {
+        ...makeUser({
+          uid: 'new_mgr_uid',
+          email: 'newmgr@example.com',
+          role: 'manager',
+          inviteCode: 'INV-MGR123',
+          assignedPropertyIds: ['prop_a', 'prop_b'],
+        }),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      await assertFails(badBatch.commit());
+
+      // Exact matching invite succeeds
+      const goodBatch = writeBatch(db);
+      goodBatch.update(doc(db, 'staffInvites', 'INV-MGR123'), {
+        used: true,
+        usedByUid: 'new_mgr_uid',
+        updatedAt: serverTimestamp(),
+      });
+      goodBatch.set(doc(db, 'users', 'new_mgr_uid'), {
+        ...makeUser({
+          uid: 'new_mgr_uid',
+          email: 'newmgr@example.com',
+          role: 'manager',
+          inviteCode: 'INV-MGR123',
+          assignedPropertyIds: ['prop_a'],
+        }),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      await assertSucceeds(goodBatch.commit());
+    });
+  });
+
+  describe('3. Tenant payment matches charge & <= amount due', () => {
+    it('allows tenant to submit valid payment, proofAsset, and pending_verification charge atomically', async () => {
+      const db = testEnv.authenticatedContext('tenant_a', { email: 'tenanta@example.com', email_verified: true }).firestore();
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'payments', 'pay_good_a'), makePayment({
+        id: 'pay_good_a',
+        amount: 5000,
+        hasInlineProof: true,
+      }));
+      batch.set(doc(db, 'proofAssets', 'pay_good_a'), {
+        paymentId: 'pay_good_a',
+        tenantUid: 'tenant_a',
+        propertyId: 'prop_a',
+        mimeType: 'image/jpeg',
+        dataUrl: TINY_DATA_URL,
+        createdAt: serverTimestamp(),
+      });
+      batch.update(doc(db, 'charges', 'chg_a'), {
+        status: 'pending_verification',
+        latestPaymentId: 'pay_good_a',
+        updatedAt: serverTimestamp(),
+      });
+      await assertSucceeds(batch.commit());
+    });
+
+    it('denies mismatched lease/property/tenant/currency, overpayment, and paid charge', async () => {
+      const db = testEnv.authenticatedContext('tenant_a', { email: 'tenanta@example.com', email_verified: true }).firestore();
+
+      await assertFails(setDoc(doc(db, 'payments', 'pay_bad_lease'), makePayment({ id: 'pay_bad_lease', leaseId: 'lease_b' })));
+      await assertFails(setDoc(doc(db, 'payments', 'pay_bad_prop'), makePayment({ id: 'pay_bad_prop', propertyId: 'prop_b' })));
+      await assertFails(setDoc(doc(db, 'payments', 'pay_bad_curr'), makePayment({ id: 'pay_bad_curr', currency: 'USD' })));
+      await assertFails(setDoc(doc(db, 'payments', 'pay_bad_user'), makePayment({ id: 'pay_bad_user', tenantUid: 'tenant_b' })));
+      await assertFails(setDoc(doc(db, 'payments', 'pay_over'), makePayment({ id: 'pay_over', amount: 10001 })));
+      await assertFails(setDoc(doc(db, 'payments', 'pay_on_paid'), makePayment({ id: 'pay_on_paid', chargeId: 'chg_a_paid' })));
+      await assertFails(setDoc(doc(db, 'payments', 'pay_self_ok'), makePayment({ id: 'pay_self_ok', status: 'accepted' })));
+    });
+  });
+
+  describe('4. Tenant property reads strictly scoped to leases', () => {
+    it('allows tenant to read leased property and denies unrelated property or forged tenantAccess', async () => {
+      const db = testEnv.authenticatedContext('tenant_a', { email: 'tenanta@example.com', email_verified: true }).firestore();
+
+      await assertSucceeds(getDoc(doc(db, 'properties', 'prop_a')));
+      await assertFails(getDoc(doc(db, 'properties', 'prop_b')));
+      await assertFails(getDocs(collection(db, 'properties')));
+
+      // Cannot forge tenantAccess for prop_b using lease_a or lease_b
+      await assertFails(setDoc(doc(db, 'properties', 'prop_b', 'tenantAccess', 'tenant_a'), {
+        propertyId: 'prop_b',
+        tenantUid: 'tenant_a',
+        leaseId: 'lease_a',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }));
+      await assertFails(setDoc(doc(db, 'properties', 'prop_b', 'tenantAccess', 'tenant_a'), {
+        propertyId: 'prop_b',
+        tenantUid: 'tenant_a',
+        leaseId: 'lease_b',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }));
+    });
+  });
+
+  describe('5. Proof upload belongs to tenant own payment', () => {
+    it('denies proofAssets targeting another tenant payment, missing payment, or overwrite', async () => {
+      const db = testEnv.authenticatedContext('tenant_a', { email: 'tenanta@example.com', email_verified: true }).firestore();
+
+      await assertFails(setDoc(doc(db, 'proofAssets', 'pay_existing_b'), {
+        paymentId: 'pay_existing_b',
+        tenantUid: 'tenant_a',
+        propertyId: 'prop_b',
+        mimeType: 'image/jpeg',
+        dataUrl: TINY_DATA_URL,
+        createdAt: serverTimestamp(),
+      }));
+      await assertFails(setDoc(doc(db, 'proofAssets', 'pay_missing'), {
+        paymentId: 'pay_missing',
+        tenantUid: 'tenant_a',
+        propertyId: 'prop_a',
+        mimeType: 'image/jpeg',
+        dataUrl: TINY_DATA_URL,
+        createdAt: serverTimestamp(),
+      }));
+      await assertFails(updateDoc(doc(db, 'proofAssets', 'pay_existing_a'), {
+        dataUrl: TINY_DATA_URL,
+      }));
+    });
+  });
+
+  describe('6. Cloud Storage receipt rules', () => {
+    it('allows owning tenant image upload and read by tenant, owner, and assigned manager only', async () => {
+      const tenantA = testEnv.authenticatedContext('tenant_a', { email: 'tenanta@example.com', email_verified: true });
+      const owner = testEnv.authenticatedContext('owner_uid', { email: 'ronmangalindan25@gmail.com', email_verified: true });
+      const mgrA = testEnv.authenticatedContext('mgr_a', { email: 'mgra@example.com', email_verified: true });
+      const mgrB = testEnv.authenticatedContext('mgr_b', { email: 'mgrb@example.com', email_verified: true });
+      const tenantB = testEnv.authenticatedContext('tenant_b', { email: 'tenantb@example.com', email_verified: true });
+
+      const path = 'proofs/tenant_a/prop_a/pay_st_1/receipt.jpg';
+      await assertSucceeds(uploadBytes(storageRef(tenantA.storage(), path), TINY_JPEG, { contentType: 'image/jpeg' }));
+      await assertSucceeds(getBytes(storageRef(tenantA.storage(), path)));
+      await assertSucceeds(getBytes(storageRef(owner.storage(), path)));
+      await assertSucceeds(getBytes(storageRef(mgrA.storage(), path)));
+
+      // Unassigned manager and other tenant denied
+      await assertFails(getBytes(storageRef(mgrB.storage(), path)));
+      await assertFails(getBytes(storageRef(tenantB.storage(), path)));
+
+      // Invalid uploads denied
+      await assertFails(uploadBytes(storageRef(tenantA.storage(), 'proofs/tenant_b/prop_b/pay_x/receipt.jpg'), TINY_JPEG, { contentType: 'image/jpeg' }));
+      await assertFails(uploadBytes(storageRef(tenantA.storage(), 'proofs/tenant_a/prop_a/pay_pdf/receipt.pdf'), TINY_JPEG, { contentType: 'application/pdf' }));
+      await assertFails(uploadBytes(storageRef(tenantA.storage(), 'proofs/tenant_a/prop_a/pay_big/receipt.jpg'), SIX_MB_JPEG, { contentType: 'image/jpeg' }));
+
+      // Tenant cannot delete; owner can delete
+      await assertFails(deleteObject(storageRef(tenantA.storage(), path)));
+      await assertSucceeds(deleteObject(storageRef(owner.storage(), path)));
+    });
+  });
+
+  describe('7. Baseline hardening checks', () => {
+    it('blocks unverified email spoofing, self-role escalation, ghost fields, bad IDs, spoofed timestamps, and terminal tampering', async () => {
+      // Unverified owner email cannot create property
+      const spoofDb = testEnv.authenticatedContext('spoof_uid', { email: 'ronmangalindan25@gmail.com', email_verified: false }).firestore();
+      await assertFails(setDoc(doc(spoofDb, 'properties', 'prop_spoof'), {
+        ...makeProperty({ id: 'prop_spoof', ownerId: 'spoof_uid' }),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }));
+
+      // Tenant cannot self-assign owner on signup
+      const attDb = testEnv.authenticatedContext('attacker', { email: 'att@example.com', email_verified: true }).firestore();
+      await assertFails(setDoc(doc(attDb, 'users', 'attacker'), {
+        ...makeUser({ uid: 'attacker', email: 'att@example.com', role: 'owner' }),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }));
+
+      // Shadow ghost field & spoofed timestamp
+      const tenantDb = testEnv.authenticatedContext('tenant_a', { email: 'tenanta@example.com', email_verified: true }).firestore();
+      await assertFails(setDoc(doc(tenantDb, 'payments', 'pay_ghost'), { ...makePayment({ id: 'pay_ghost' }), isVerified: true }));
+      await assertFails(setDoc(doc(tenantDb, 'payments', 'pay_old_ts'), {
+        ...makePayment({ id: 'pay_old_ts' }),
+        createdAt: Timestamp.fromMillis(1000),
+      }));
+
+      // Invalid ID poisoning & terminal payment tampering by manager
+      const mgrDb = testEnv.authenticatedContext('mgr_a', { email: 'mgra@example.com', email_verified: true }).firestore();
+      const longId = 'a'.repeat(200);
+      await assertFails(setDoc(doc(mgrDb, 'charges', longId), {
+        ...makeCharge({ id: longId }),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }));
+      await assertFails(updateDoc(doc(mgrDb, 'payments', 'pay_accepted_a'), {
+        status: 'pending',
+        updatedAt: serverTimestamp(),
+      }));
+
+      // Manager cannot delete paid charge
+      await assertFails(deleteDoc(doc(mgrDb, 'charges', 'chg_a_paid')));
+      assert.ok(true);
+    });
+  });
+});

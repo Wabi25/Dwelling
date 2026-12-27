@@ -8,6 +8,7 @@ import {
   onSnapshot,
   query,
   serverTimestamp,
+  setDoc,
   updateDoc,
   where,
   writeBatch,
@@ -42,7 +43,9 @@ import {
   formatRoleLabel,
   getDaysUntilDue,
   getEffectiveChargeStatus,
+  isManagerRole,
   isOwnerOrAdminRole,
+  isOwnerRole,
   isStaffRole,
   normalizeEmail,
   resolvePropertyImagePath,
@@ -162,6 +165,7 @@ export default function App() {
   const firstChatSnapshot = useRef(true);
   const activeTabRef = useRef<AppTab>('home');
   const linkedRecordIds = useRef<Set<string>>(new Set());
+  const tenantAccessBackfillIds = useRef<Set<string>>(new Set());
   const migratedPropertyImageIds = useRef<Set<string>>(new Set());
   const autoAppliedScheduleIds = useRef<Set<string>>(new Set());
   const notifPrefsRef = useRef<NotificationPrefs>(notifPrefs);
@@ -275,6 +279,7 @@ export default function App() {
       seenChatIds.current.clear();
       firstChatSnapshot.current = true;
       linkedRecordIds.current.clear();
+      tenantAccessBackfillIds.current.clear();
       autoAppliedScheduleIds.current.clear();
     }
   }, [profile]);
@@ -315,13 +320,53 @@ export default function App() {
   const role = profile?.role;
   const email = profile?.email ? normalizeEmail(profile.email) : '';
   const isStaff = isStaffRole(role);
+  const isOwner = isOwnerRole(role);
+  const isAdmin = isOwnerOrAdminRole(role) && !isOwner;
   const isOwnerOrAdmin = isOwnerOrAdminRole(role);
+  const isManager = isManagerRole(role);
+  const assignedPropsKey = useMemo(
+    () => Array.from(new Set((profile?.assignedPropertyIds || []).filter(Boolean))).slice(0, 20).sort().join(','),
+    [profile?.assignedPropertyIds],
+  );
+
+  // Keep own user profile synced (picks up live role / property assignment updates)
+  useEffect(() => {
+    if (!uid) return;
+    const unsub = onSnapshot(
+      doc(db, 'users', uid),
+      (snap) => {
+        if (!snap.exists()) return;
+        const fresh = snap.data() as UserProfile;
+        setProfile((prev) => {
+          if (!prev) return fresh;
+          const prevAssigned = (prev.assignedPropertyIds || []).join(',');
+          const nextAssigned = (fresh.assignedPropertyIds || []).join(',');
+          const prevTenant = (prev.tenantPropertyIds || []).join(',');
+          const nextTenant = (fresh.tenantPropertyIds || []).join(',');
+          if (
+            prev.role === fresh.role &&
+            prev.status === fresh.status &&
+            prev.fullName === fresh.fullName &&
+            prev.phone === fresh.phone &&
+            prevAssigned === nextAssigned &&
+            prevTenant === nextTenant
+          ) {
+            return prev;
+          }
+          return fresh;
+        });
+      },
+      (error) => handleFirestoreError(error, OperationType.GET, `users/${uid}`),
+    );
+    return unsub;
+  }, [uid]);
 
   // Scoped Firestore listeners
   useEffect(() => {
     if (!uid || !email || !role) return;
 
     const unsubs: Array<() => void> = [];
+    const assignedIds = assignedPropsKey ? assignedPropsKey.split(',').filter(Boolean).slice(0, 20) : [];
 
     // 1. Notifications listener (always scoped to recipientUid)
     const notifQ = query(
@@ -370,10 +415,14 @@ export default function App() {
     );
 
     if (isStaff) {
-      // Staff sees full managed portfolio
+      // Properties: owners/admins see all; managers see only assigned properties
+      const propsQ = isOwnerOrAdmin
+        ? query(collection(db, 'properties'), limit(50))
+        : query(collection(db, 'properties'), where('managerIds', 'array-contains', uid), limit(50));
+
       unsubs.push(
         onSnapshot(
-          query(collection(db, 'properties'), limit(50)),
+          propsQ,
           (snap) => {
             const nextProperties = snap.docs.map((d) => {
               const raw = d.data() as Property;
@@ -398,35 +447,70 @@ export default function App() {
           (error) => handleFirestoreError(error, OperationType.LIST, 'properties'),
         ),
       );
-      unsubs.push(
-        onSnapshot(
-          query(collection(db, 'leases'), limit(100)),
-          (snap) => setLeases(snap.docs.map((d) => d.data() as Lease)),
-          (error) => handleFirestoreError(error, OperationType.LIST, 'leases'),
-        ),
-      );
-      unsubs.push(
-        onSnapshot(
-          query(collection(db, 'charges'), limit(150)),
-          (snap) => setCharges(snap.docs.map((d) => d.data() as Charge)),
-          (error) => handleFirestoreError(error, OperationType.LIST, 'charges'),
-        ),
-      );
-      unsubs.push(
-        onSnapshot(
-          query(collection(db, 'payments'), limit(100)),
-          (snap) => setPayments(snap.docs.map((d) => d.data() as Payment)),
-          (error) => handleFirestoreError(error, OperationType.LIST, 'payments'),
-        ),
-      );
-      unsubs.push(
-        onSnapshot(
-          query(collection(db, 'users'), limit(100)),
-          (snap) => setAllUsers(snap.docs.map((d) => d.data() as UserProfile)),
-          (error) => handleFirestoreError(error, OperationType.LIST, 'users'),
-        ),
-      );
+
+      // Leases, charges, payments, utilitySchedules: scoped by assignedPropertyIds for managers
+      if (isOwnerOrAdmin || assignedIds.length > 0) {
+        const leasesQ = isOwnerOrAdmin
+          ? query(collection(db, 'leases'), limit(100))
+          : query(collection(db, 'leases'), where('propertyId', 'in', assignedIds), limit(100));
+        const chargesQ = isOwnerOrAdmin
+          ? query(collection(db, 'charges'), limit(150))
+          : query(collection(db, 'charges'), where('propertyId', 'in', assignedIds), limit(150));
+        const paymentsQ = isOwnerOrAdmin
+          ? query(collection(db, 'payments'), limit(100))
+          : query(collection(db, 'payments'), where('propertyId', 'in', assignedIds), limit(100));
+        const schedQ = isOwnerOrAdmin
+          ? query(collection(db, 'utilitySchedules'), limit(40))
+          : query(collection(db, 'utilitySchedules'), where('propertyId', 'in', assignedIds), limit(40));
+
+        unsubs.push(
+          onSnapshot(
+            leasesQ,
+            (snap) => setLeases(snap.docs.map((d) => d.data() as Lease)),
+            (error) => handleFirestoreError(error, OperationType.LIST, 'leases'),
+          ),
+        );
+        unsubs.push(
+          onSnapshot(
+            chargesQ,
+            (snap) => setCharges(snap.docs.map((d) => d.data() as Charge)),
+            (error) => handleFirestoreError(error, OperationType.LIST, 'charges'),
+          ),
+        );
+        unsubs.push(
+          onSnapshot(
+            paymentsQ,
+            (snap) => setPayments(snap.docs.map((d) => d.data() as Payment)),
+            (error) => handleFirestoreError(error, OperationType.LIST, 'payments'),
+          ),
+        );
+        unsubs.push(
+          onSnapshot(
+            schedQ,
+            (snap) => setUtilitySchedules(snap.docs.map((d) => d.data() as UtilitySchedule)),
+            (error) => handleFirestoreError(error, OperationType.LIST, 'utilitySchedules'),
+          ),
+        );
+      } else {
+        setLeases([]);
+        setCharges([]);
+        setPayments([]);
+        setUtilitySchedules([]);
+      }
+
+      // Users list: strictly owner/admin (managers load co-staff via individual getDoc below)
       if (isOwnerOrAdmin) {
+        unsubs.push(
+          onSnapshot(
+            query(collection(db, 'users'), limit(100)),
+            (snap) => setAllUsers(snap.docs.map((d) => d.data() as UserProfile)),
+            (error) => handleFirestoreError(error, OperationType.LIST, 'users'),
+          ),
+        );
+      }
+
+      // Staff invites: owners see all; admins see only manager invites
+      if (isOwner) {
         unsubs.push(
           onSnapshot(
             query(collection(db, 'staffInvites'), limit(50)),
@@ -434,7 +518,18 @@ export default function App() {
             (error) => handleFirestoreError(error, OperationType.LIST, 'staffInvites'),
           ),
         );
+      } else if (isAdmin) {
+        unsubs.push(
+          onSnapshot(
+            query(collection(db, 'staffInvites'), where('role', '==', 'manager'), limit(50)),
+            (snap) => setStaffInvites(snap.docs.map((d) => d.data() as StaffInvite)),
+            (error) => handleFirestoreError(error, OperationType.LIST, 'staffInvites'),
+          ),
+        );
+      } else {
+        setStaffInvites([]);
       }
+
       unsubs.push(
         onSnapshot(
           query(collection(db, 'staffMessages'), limit(80)),
@@ -472,13 +567,6 @@ export default function App() {
           (error) => handleFirestoreError(error, OperationType.LIST, 'staffMessages'),
         ),
       );
-      unsubs.push(
-        onSnapshot(
-          query(collection(db, 'utilitySchedules'), limit(40)),
-          (snap) => setUtilitySchedules(snap.docs.map((d) => d.data() as UtilitySchedule)),
-          (error) => handleFirestoreError(error, OperationType.LIST, 'utilitySchedules'),
-        ),
-      );
     } else {
       // Tenant listeners strictly scoped to own email/uid
       unsubs.push(
@@ -510,9 +598,51 @@ export default function App() {
     return () => {
       for (const u of unsubs) u();
     };
-  }, [uid, email, role, isStaff, isOwnerOrAdmin]);
+  }, [uid, email, role, isStaff, isOwner, isAdmin, isOwnerOrAdmin, assignedPropsKey]);
 
-  // Tenant helper: fetch properties referenced by tenant's leases (single getDoc per unique propertyId)
+  // Manager helper: load related co-staff profiles via individual getDoc (no users list query)
+  const managerTeamUidsKey = useMemo(() => {
+    if (!isManager) return '';
+    const ids = new Set<string>();
+    for (const p of properties) {
+      if (p.ownerId) ids.add(p.ownerId);
+      for (const mUid of p.managerIds || []) {
+        if (mUid) ids.add(mUid);
+      }
+    }
+    if (uid) ids.delete(uid);
+    return Array.from(ids).sort().join(',');
+  }, [isManager, properties, uid]);
+
+  useEffect(() => {
+    if (!isManager || !profile) return;
+    const targetIds = managerTeamUidsKey ? managerTeamUidsKey.split(',').filter(Boolean) : [];
+    if (targetIds.length === 0) {
+      setAllUsers([profile]);
+      return;
+    }
+    let cancelled = false;
+    Promise.all(
+      targetIds.map(async (memberUid) => {
+        try {
+          const snap = await getDoc(doc(db, 'users', memberUid));
+          return snap.exists() ? (snap.data() as UserProfile) : null;
+        } catch {
+          return null;
+        }
+      }),
+    ).then((results) => {
+      if (!cancelled) {
+        const members = results.filter((u): u is UserProfile => u !== null);
+        setAllUsers([profile, ...members]);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isManager, profile, managerTeamUidsKey]);
+
+  // Tenant helper: fetch properties referenced by tenant's leases (backfilling tenantAccess for legacy linked leases)
   const tenantPropertyIdsKey = useMemo(() => {
     if (isStaff) return '';
     return Array.from(new Set(leases.map((l) => l.propertyId))).sort().join(',');
@@ -533,6 +663,29 @@ export default function App() {
               }
             : null;
         } catch {
+          // Legacy linked leases created before Phase 2 may lack a tenantAccess marker
+          const matchingLease = leases.find((l) => l.propertyId === pid && l.tenantUid === uid);
+          if (matchingLease && !tenantAccessBackfillIds.current.has(pid)) {
+            tenantAccessBackfillIds.current.add(pid);
+            try {
+              await setDoc(doc(db, 'properties', pid, 'tenantAccess', uid), {
+                propertyId: pid,
+                tenantUid: uid,
+                leaseId: matchingLease.id,
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              });
+              const retrySnap = await getDoc(doc(db, 'properties', pid));
+              return retrySnap.exists()
+                ? {
+                    ...(retrySnap.data() as Property),
+                    imagePath: resolvePropertyImagePath((retrySnap.data() as Property).imagePath),
+                  }
+                : null;
+            } catch {
+              return null;
+            }
+          }
           return null;
         }
       }),
@@ -544,9 +697,9 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [isStaff, tenantPropertyIdsKey, uid]);
+  }, [isStaff, tenantPropertyIdsKey, uid, leases]);
 
-  // Tenant helper: automatically link pre-created leases and charges matching verified email
+  // Tenant helper: automatically link pre-created leases, charges, and tenantAccess matching verified email
   useEffect(() => {
     if (isStaff || !uid || !email) return;
     const unlinkedLeases = leases.filter(
@@ -563,6 +716,13 @@ export default function App() {
       batch.update(doc(db, 'leases', l.id), {
         tenantUid: uid,
         status: 'active',
+        updatedAt: serverTimestamp(),
+      });
+      batch.set(doc(db, 'properties', l.propertyId, 'tenantAccess', uid), {
+        propertyId: l.propertyId,
+        tenantUid: uid,
+        leaseId: l.id,
+        createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
     }
@@ -971,6 +1131,7 @@ export default function App() {
               charges={charges}
               payments={payments}
               utilitySchedules={utilitySchedules}
+              canAddProperty={isOwnerOrAdmin}
               onNavigate={setActiveTab}
               onAddProperty={() => {
                 setEditingProperty(null);
@@ -1014,6 +1175,7 @@ export default function App() {
             <PropertiesView
               properties={properties}
               leases={leases}
+              canAddProperty={isOwnerOrAdmin}
               canDeleteProperty={isOwnerOrAdmin}
               onAddProperty={() => {
                 setEditingProperty(null);
@@ -1115,6 +1277,7 @@ export default function App() {
             <AccountView
               currentUser={profile}
               allUsers={allUsers}
+              properties={properties}
               staffInvites={staffInvites}
               updateInfo={updateInfo}
               checkingUpdate={checkingUpdate}
@@ -1128,6 +1291,7 @@ export default function App() {
               onUserRoleUpdated={(_uid: string, nextRole: UserRole) => {
                 showToast(`Account role updated to ${formatRoleLabel(nextRole)}.`);
               }}
+              onAssignmentsUpdated={(msg) => showToast(msg)}
               onSignOut={() => void handleSignOut()}
             />
           )}
