@@ -5,29 +5,20 @@ export const RECEIPT_FOOTER_TEXT =
   'Acknowledgment receipt only. Not an official BIR invoice.';
 
 /**
- * Extracts at least 8 uppercase alphanumeric characters from the random part
- * of a property ID (stripping the leading "prop_" prefix).
- * Falls back to the cleaned full suffix if a legacy ID has fewer than 8 chars.
+ * Returns the full uppercase random portion of paymentId (stripping the leading
+ * "pay_" prefix when present and preserving any remaining characters so every
+ * payment ID maps uniquely to its receipt number without a shared counter).
  */
-export function getPropertyReceiptCode(propertyId: string): string {
-  const afterPrefix = propertyId.startsWith('prop_') ? propertyId.slice(5) : propertyId;
-  const clean = afterPrefix.replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
-  if (clean.length >= 8) return clean.slice(0, 8);
-  return clean.length > 0 ? clean : 'PROPERTY';
+export function getPaymentReceiptSuffix(paymentId: string): string {
+  const afterPrefix =
+    paymentId.length > 4 && paymentId.startsWith('pay_')
+      ? paymentId.slice(4)
+      : paymentId;
+  return afterPrefix.toUpperCase();
 }
 
-export function formatReceiptSequence(seq: number): string {
-  const n = Math.max(1, Math.floor(seq));
-  return String(n).padStart(4, '0');
-}
-
-export function buildReceiptCounterId(propertyId: string, year: number): string {
-  return `${propertyId}_${Math.floor(year)}`;
-}
-
-export function buildReceiptNumber(propertyId: string, year: number, seq: number): string {
-  const code = getPropertyReceiptCode(propertyId);
-  return `RCP-${code}-${Math.floor(year)}-${formatReceiptSequence(seq)}`;
+export function buildReceiptNumber(paymentId: string, year: number): string {
+  return `RCP-${Math.floor(year)}-${getPaymentReceiptSuffix(paymentId)}`;
 }
 
 /**

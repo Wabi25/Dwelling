@@ -144,7 +144,7 @@
         "reviewedByUid": { "type": "string", "maxLength": 128 },
         "reviewedByName": { "type": "string", "maxLength": 100 },
         "rejectionReason": { "type": "string", "maxLength": 400 },
-        "receiptNumber": { "type": "string", "maxLength": 64, "description": "Optional immutable receipt number mirroring /receipts/{paymentId} when accepted" },
+        "receiptNumber": { "type": "string", "maxLength": 140, "description": "Optional immutable receipt number mirroring /receipts/{paymentId} when accepted" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -262,10 +262,9 @@
       "type": "object",
       "properties": {
         "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "receiptNumber": { "type": "string", "minLength": 10, "maxLength": 64 },
+        "receiptNumber": { "type": "string", "minLength": 10, "maxLength": 140 },
         "paymentId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "year": { "type": "number" },
-        "sequenceNumber": { "type": "number" },
         "chargeId": { "type": "string", "minLength": 1, "maxLength": 128 },
         "leaseId": { "type": "string", "minLength": 1, "maxLength": 128 },
         "propertyId": { "type": "string", "minLength": 1, "maxLength": 128 },
@@ -289,21 +288,7 @@
         "notes": { "type": "string", "maxLength": 400 },
         "createdAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["id", "receiptNumber", "paymentId", "year", "sequenceNumber", "chargeId", "leaseId", "propertyId", "propertyName", "unitLabel", "tenantUid", "tenantName", "billTitle", "amount", "appliedAmount", "creditAdded", "remainingBalance", "currency", "method", "referenceNumber", "paidDate", "issuedDate", "reviewedByUid", "reviewedByName", "isManual", "notes", "createdAt"]
-    },
-    "ReceiptCounter": {
-      "title": "ReceiptCounter",
-      "description": "Per-property annual sequential counter for payment receipt numbering. Increment requires creating the matching receipt in the same transaction.",
-      "type": "object",
-      "properties": {
-        "propertyId": { "type": "string", "minLength": 1, "maxLength": 128 },
-        "year": { "type": "number" },
-        "lastNumber": { "type": "number" },
-        "lastPaymentId": { "type": "string", "minLength": 1, "maxLength": 128 },
-        "lastReceiptNumber": { "type": "string", "minLength": 10, "maxLength": 64 },
-        "updatedAt": { "type": "string", "format": "date-time" }
-      },
-      "required": ["propertyId", "year", "lastNumber", "lastPaymentId", "lastReceiptNumber", "updatedAt"]
+      "required": ["id", "receiptNumber", "paymentId", "year", "chargeId", "leaseId", "propertyId", "propertyName", "unitLabel", "tenantUid", "tenantName", "billTitle", "amount", "appliedAmount", "creditAdded", "remainingBalance", "currency", "method", "referenceNumber", "paidDate", "issuedDate", "reviewedByUid", "reviewedByName", "isManual", "notes", "createdAt"]
     }
   },
   "firestore": {
@@ -358,10 +343,6 @@
     "/receipts/{paymentId}": {
       "schema": { "$ref": "#/entities/PaymentReceipt" },
       "description": "Permanent, immutable acknowledgment receipts readable only by owner/admin, assigned managers, or the owning tenant. Update and delete are denied."
-    },
-    "/receiptCounters/{counterId}": {
-      "schema": { "$ref": "#/entities/ReceiptCounter" },
-      "description": "Per-property annual sequential receipt counter scoped to assigned staff. List and delete are denied."
     }
   }
 }

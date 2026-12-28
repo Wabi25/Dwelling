@@ -62,7 +62,7 @@ export const SCHEMA_LIMITS = {
   chatTextMax: 1000,
   inlineProofMaxChars: 220000,
   monthKeyRegex: /^\d{4}-\d{2}$/,
-  receiptNumberMax: 64,
+  receiptNumberMax: 140,
 };
 
 export interface UserProfile {
@@ -198,7 +198,6 @@ export interface PaymentReceipt {
   receiptNumber: string;
   paymentId: string;
   year: number;
-  sequenceNumber: number;
   chargeId: string;
   leaseId: string;
   propertyId: string;
@@ -221,15 +220,6 @@ export interface PaymentReceipt {
   isManual: boolean;
   notes: string;
   createdAt?: Timestamp | null;
-}
-
-export interface ReceiptCounter {
-  propertyId: string;
-  year: number;
-  lastNumber: number;
-  lastPaymentId: string;
-  lastReceiptNumber: string;
-  updatedAt?: Timestamp | null;
 }
 
 export interface PortfolioTotals {

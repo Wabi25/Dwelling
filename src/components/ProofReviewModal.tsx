@@ -25,7 +25,6 @@ import {
 import { applyAvailableCreditToLeaseBills } from '../utils/credit';
 import { isNativeFileShareAvailable } from '../utils/nativeShare';
 import {
-  buildReceiptCounterId,
   buildReceiptNumber,
   legacyPaymentToReceiptModel,
   RECEIPT_FOOTER_TEXT,
@@ -173,9 +172,6 @@ export const ProofReviewModal: React.FC<ProofReviewModalProps> = ({
 
         const issuedDate = todayISO();
         const receiptYear = Number(issuedDate.slice(0, 4));
-        const counterId = buildReceiptCounterId(liveCharge.propertyId, receiptYear);
-        const counterRef = doc(db, 'receiptCounters', counterId);
-        const counterSnap = decision === 'accepted' ? await tx.get(counterRef) : null;
 
         let appliedAmount = 0;
         let creditAmount = 0;
@@ -191,33 +187,13 @@ export const ProofReviewModal: React.FC<ProofReviewModalProps> = ({
           nextBalance = Math.max(0, roundMoney(liveCharge.amount - nextAmountPaid));
           nextChargeStatus = nextBalance <= 0 ? 'paid' : nextAmountPaid > 0 ? 'partially_paid' : 'unpaid';
 
-          const prevSeq =
-            counterSnap && counterSnap.exists()
-              ? Math.floor(Number(counterSnap.data()?.lastNumber ?? 0))
-              : 0;
-          const nextSeq = prevSeq + 1;
-          receiptNumber = buildReceiptNumber(liveCharge.propertyId, receiptYear, nextSeq);
-
-          const counterPayload = {
-            propertyId: liveCharge.propertyId,
-            year: receiptYear,
-            lastNumber: nextSeq,
-            lastPaymentId: livePayment.id,
-            lastReceiptNumber: receiptNumber,
-            updatedAt: serverTimestamp(),
-          };
-          if (counterSnap && counterSnap.exists()) {
-            tx.update(counterRef, counterPayload);
-          } else {
-            tx.set(counterRef, counterPayload);
-          }
+          receiptNumber = buildReceiptNumber(livePayment.id, receiptYear);
 
           tx.set(doc(db, 'receipts', livePayment.id), {
             id: livePayment.id,
             receiptNumber,
             paymentId: livePayment.id,
             year: receiptYear,
-            sequenceNumber: nextSeq,
             chargeId: livePayment.chargeId,
             leaseId: livePayment.leaseId,
             propertyId: liveCharge.propertyId,

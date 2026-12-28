@@ -1428,13 +1428,18 @@ describe('Dwelling Phase 2 Security Rules', () => {
     });
   });
 
-  describe('10. Phase 5 PDF payment receipts & counters', () => {
+  describe('10. Phase 5 PDF payment receipts (counter-free)', () => {
     const PROP_1 = 'prop_9f3c2a1b4d8e7f';
     const PROP_2 = 'prop_2a7e8b1c9d4f6a';
-    const CODE_1 = '9F3C2A1B';
-    const CODE_2 = '2A7E8B1C';
+    const PAY_1 = 'pay_9a8b7c6d5e4f3a';
+    const PAY_2 = 'pay_1b2c3d4e5f6a7b';
+    const PAY_MANUAL = 'pay_7f6e5d4c3b2a19';
+    const PAY_P2 = 'pay_4c3d2e1f0a9b8c';
     const YEAR = 2026;
     const ISSUED = '2026-12-27';
+
+    const receiptNumFor = (paymentId: string, year = YEAR) =>
+      `RCP-${year}-${(paymentId.startsWith('pay_') ? paymentId.slice(4) : paymentId).toUpperCase()}`;
 
     async function seedReceiptFixtures() {
       await testEnv.withSecurityRulesDisabled(async (ctx) => {
@@ -1483,7 +1488,7 @@ describe('Dwelling Phase 2 Security Rules', () => {
           amountPaid: 0,
           balance: 10000,
           status: 'pending_verification',
-          latestPaymentId: 'pay_p1_1',
+          latestPaymentId: PAY_1,
         }));
         await setDoc(doc(db, 'charges', 'chg_p1_2'), makeCharge({
           id: 'chg_p1_2',
@@ -1495,7 +1500,7 @@ describe('Dwelling Phase 2 Security Rules', () => {
           amountPaid: 0,
           balance: 5000,
           status: 'pending_verification',
-          latestPaymentId: 'pay_p1_2',
+          latestPaymentId: PAY_2,
         }));
         await setDoc(doc(db, 'charges', 'chg_p1_manual'), makeCharge({
           id: 'chg_p1_manual',
@@ -1522,10 +1527,10 @@ describe('Dwelling Phase 2 Security Rules', () => {
           amountPaid: 0,
           balance: 8000,
           status: 'pending_verification',
-          latestPaymentId: 'pay_p2_1',
+          latestPaymentId: PAY_P2,
         }));
-        await setDoc(doc(db, 'payments', 'pay_p1_1'), makePayment({
-          id: 'pay_p1_1',
+        await setDoc(doc(db, 'payments', PAY_1), makePayment({
+          id: PAY_1,
           chargeId: 'chg_p1_1',
           chargeTitle: 'December Rent 1',
           leaseId: 'lease_p1',
@@ -1536,8 +1541,8 @@ describe('Dwelling Phase 2 Security Rules', () => {
           createdAt: Timestamp.now(),
           updatedAt: Timestamp.now(),
         }));
-        await setDoc(doc(db, 'payments', 'pay_p1_2'), makePayment({
-          id: 'pay_p1_2',
+        await setDoc(doc(db, 'payments', PAY_2), makePayment({
+          id: PAY_2,
           chargeId: 'chg_p1_2',
           chargeTitle: 'December Rent 2',
           leaseId: 'lease_p1',
@@ -1548,8 +1553,8 @@ describe('Dwelling Phase 2 Security Rules', () => {
           createdAt: Timestamp.now(),
           updatedAt: Timestamp.now(),
         }));
-        await setDoc(doc(db, 'payments', 'pay_p2_1'), makePayment({
-          id: 'pay_p2_1',
+        await setDoc(doc(db, 'payments', PAY_P2), makePayment({
+          id: PAY_P2,
           chargeId: 'chg_p2_1',
           chargeTitle: 'December Rent B',
           leaseId: 'lease_p2',
@@ -1567,11 +1572,10 @@ describe('Dwelling Phase 2 Security Rules', () => {
 
     function makeReceiptDoc(overrides: Record<string, unknown> = {}) {
       return {
-        id: 'pay_p1_1',
-        receiptNumber: `RCP-${CODE_1}-${YEAR}-0001`,
-        paymentId: 'pay_p1_1',
+        id: PAY_1,
+        receiptNumber: receiptNumFor(PAY_1),
+        paymentId: PAY_1,
         year: YEAR,
-        sequenceNumber: 1,
         chargeId: 'chg_p1_1',
         leaseId: 'lease_p1',
         propertyId: PROP_1,
@@ -1606,7 +1610,6 @@ describe('Dwelling Phase 2 Security Rules', () => {
         leaseId: string;
         propertyId: string;
         propertyName: string;
-        code: string;
         tenantUid: string;
         tenantName: string;
         billTitle: string;
@@ -1620,37 +1623,21 @@ describe('Dwelling Phase 2 Security Rules', () => {
         const payRef = doc(db, 'payments', opts.paymentId);
         const chgRef = doc(db, 'charges', opts.chargeId);
         const leaseRef = doc(db, 'leases', opts.leaseId);
-        const counterRef = doc(db, 'receiptCounters', `${opts.propertyId}_${YEAR}`);
-        const [paySnap, chgSnap, leaseSnap, counterSnap] = await Promise.all([
+        const [paySnap, chgSnap, leaseSnap] = await Promise.all([
           tx.get(payRef),
           tx.get(chgRef),
           tx.get(leaseRef),
-          tx.get(counterRef),
         ]);
         if (!paySnap.exists() || paySnap.data().status !== 'pending') {
           throw new Error('Payment already reviewed');
         }
-        const prevSeq = counterSnap.exists() ? Number(counterSnap.data().lastNumber) : 0;
-        const nextSeq = prevSeq + 1;
-        const seqStr = String(nextSeq).padStart(4, '0');
-        const receiptNumber = `RCP-${opts.code}-${YEAR}-${seqStr}`;
+        const receiptNumber = receiptNumFor(opts.paymentId);
         const paid = Number(chgSnap.data()?.amountPaid ?? 0);
         const balance = Math.max(0, opts.chargeAmount - paid);
         const applied = Math.min(opts.amount, balance);
         const credit = Math.max(0, opts.amount - balance);
         const nextPaid = paid + applied;
         const nextBal = Math.max(0, opts.chargeAmount - nextPaid);
-
-        const counterPayload = {
-          propertyId: opts.propertyId,
-          year: YEAR,
-          lastNumber: nextSeq,
-          lastPaymentId: opts.paymentId,
-          lastReceiptNumber: receiptNumber,
-          updatedAt: serverTimestamp(),
-        };
-        if (counterSnap.exists()) tx.update(counterRef, counterPayload);
-        else tx.set(counterRef, counterPayload);
 
         tx.update(payRef, {
           status: 'accepted',
@@ -1678,7 +1665,6 @@ describe('Dwelling Phase 2 Security Rules', () => {
           id: opts.paymentId,
           receiptNumber,
           paymentId: opts.paymentId,
-          sequenceNumber: nextSeq,
           chargeId: opts.chargeId,
           leaseId: opts.leaseId,
           propertyId: opts.propertyId,
@@ -1697,21 +1683,20 @@ describe('Dwelling Phase 2 Security Rules', () => {
       });
     }
 
-    it('issues sequential receipts per property with 8-char code for proof accept and manual payment, and isolates two properties', async () => {
+    it('issues RCP-{YYYY}-{paymentIdSuffix} receipts for proof accept and manual payment with tenant and manager isolation', async () => {
       await seedReceiptFixtures();
       const mgrADb = testEnv.authenticatedContext('mgr_a', { email: 'mgra@example.com', email_verified: true }).firestore();
       const mgrBDb = testEnv.authenticatedContext('mgr_b', { email: 'mgrb@example.com', email_verified: true }).firestore();
       const tenantADb = testEnv.authenticatedContext('tenant_a', { email: 'tenanta@example.com', email_verified: true }).firestore();
       const tenantBDb = testEnv.authenticatedContext('tenant_b', { email: 'tenantb@example.com', email_verified: true }).firestore();
 
-      // Property 1 proof acceptance with overpayment -> 0001
+      // Property 1 proof acceptance with overpayment
       const r1 = await assertSucceeds(acceptWithReceiptTx(mgrADb, {
-        paymentId: 'pay_p1_1',
+        paymentId: PAY_1,
         chargeId: 'chg_p1_1',
         leaseId: 'lease_p1',
         propertyId: PROP_1,
         propertyName: 'Pinewood Residences',
-        code: CODE_1,
         tenantUid: 'tenant_a',
         tenantName: 'Tenant A',
         billTitle: 'December Rent 1',
@@ -1720,24 +1705,13 @@ describe('Dwelling Phase 2 Security Rules', () => {
         reviewerUid: 'mgr_a',
         reviewerName: 'Manager A',
       }));
-      assert.equal(r1, `RCP-${CODE_1}-${YEAR}-0001`);
+      assert.equal(r1, receiptNumFor(PAY_1));
 
-      // Property 1 manual payment -> 0002
-      const r2 = await assertSucceeds(runTransaction(mgrADb, async (tx) => {
-        const counterRef = doc(mgrADb, 'receiptCounters', `${PROP_1}_${YEAR}`);
-        const counterSnap = await tx.get(counterRef);
-        const nextSeq = Number(counterSnap.data()!.lastNumber) + 1;
-        const receiptNumber = `RCP-${CODE_1}-${YEAR}-${String(nextSeq).padStart(4, '0')}`;
-        tx.update(counterRef, {
-          propertyId: PROP_1,
-          year: YEAR,
-          lastNumber: nextSeq,
-          lastPaymentId: 'pay_p1_manual',
-          lastReceiptNumber: receiptNumber,
-          updatedAt: serverTimestamp(),
-        });
-        tx.set(doc(mgrADb, 'payments', 'pay_p1_manual'), makePayment({
-          id: 'pay_p1_manual',
+      // Property 1 manual payment create with matching receipt
+      const manualNum = receiptNumFor(PAY_MANUAL);
+      await assertSucceeds(runTransaction(mgrADb, async (tx) => {
+        tx.set(doc(mgrADb, 'payments', PAY_MANUAL), makePayment({
+          id: PAY_MANUAL,
           chargeId: 'chg_p1_manual',
           chargeTitle: 'Parking Fee',
           leaseId: 'lease_p1',
@@ -1752,20 +1726,19 @@ describe('Dwelling Phase 2 Security Rules', () => {
           rejectionReason: '',
           proofUrl: '',
           hasInlineProof: false,
-          receiptNumber,
+          receiptNumber: manualNum,
         }));
         tx.update(doc(mgrADb, 'charges', 'chg_p1_manual'), {
           status: 'paid',
           amountPaid: 2500,
           balance: 0,
-          latestPaymentId: 'pay_p1_manual',
+          latestPaymentId: PAY_MANUAL,
           updatedAt: serverTimestamp(),
         });
-        tx.set(doc(mgrADb, 'receipts', 'pay_p1_manual'), makeReceiptDoc({
-          id: 'pay_p1_manual',
-          receiptNumber,
-          paymentId: 'pay_p1_manual',
-          sequenceNumber: nextSeq,
+        tx.set(doc(mgrADb, 'receipts', PAY_MANUAL), makeReceiptDoc({
+          id: PAY_MANUAL,
+          receiptNumber: manualNum,
+          paymentId: PAY_MANUAL,
           chargeId: 'chg_p1_manual',
           billTitle: 'Parking Fee',
           amount: 2500,
@@ -1774,18 +1747,15 @@ describe('Dwelling Phase 2 Security Rules', () => {
           remainingBalance: 0,
           isManual: true,
         }));
-        return receiptNumber;
       }));
-      assert.equal(r2, `RCP-${CODE_1}-${YEAR}-0002`);
 
-      // Property 2 starts its own independent sequence at 0001
+      // Property 2 proof acceptance
       const rB = await assertSucceeds(acceptWithReceiptTx(mgrBDb, {
-        paymentId: 'pay_p2_1',
+        paymentId: PAY_P2,
         chargeId: 'chg_p2_1',
         leaseId: 'lease_p2',
         propertyId: PROP_2,
         propertyName: 'Cedar Park Flats',
-        code: CODE_2,
         tenantUid: 'tenant_b',
         tenantName: 'Tenant B',
         billTitle: 'December Rent B',
@@ -1794,23 +1764,21 @@ describe('Dwelling Phase 2 Security Rules', () => {
         reviewerUid: 'mgr_b',
         reviewerName: 'Manager B',
       }));
-      assert.equal(rB, `RCP-${CODE_2}-${YEAR}-0001`);
+      assert.equal(rB, receiptNumFor(PAY_P2));
 
-      // Tenant isolation: tenant_a reads own receipt only; tenant_b reads own only
-      await assertSucceeds(getDoc(doc(tenantADb, 'receipts', 'pay_p1_1')));
+      // Tenant isolation: tenant_a reads own receipts only; denied tenant_b's receipt
+      await assertSucceeds(getDoc(doc(tenantADb, 'receipts', PAY_1)));
       await assertSucceeds(getDocs(query(collection(tenantADb, 'receipts'), where('tenantUid', '==', 'tenant_a'))));
-      await assertFails(getDoc(doc(tenantADb, 'receipts', 'pay_p2_1')));
-      await assertFails(getDoc(doc(tenantBDb, 'receipts', 'pay_p1_1')));
-      await assertFails(getDoc(doc(tenantADb, 'receiptCounters', `${PROP_1}_${YEAR}`)));
+      await assertFails(getDoc(doc(tenantADb, 'receipts', PAY_P2)));
+      await assertFails(getDoc(doc(tenantBDb, 'receipts', PAY_1)));
 
-      // Manager isolation: mgr_a cannot read PROP_2 receipt or counter, and cannot list counters
-      await assertFails(getDoc(doc(mgrADb, 'receipts', 'pay_p2_1')));
-      await assertFails(getDoc(doc(mgrADb, 'receiptCounters', `${PROP_2}_${YEAR}`)));
-      await assertFails(getDocs(collection(mgrADb, 'receiptCounters')));
-      await assertFails(getDoc(doc(mgrADb, 'receiptCounters', `${PROP_2}_2027`)));
+      // Manager isolation: mgr_a cannot read PROP_2 receipts or list all receipts unfiltered
+      await assertFails(getDoc(doc(mgrADb, 'receipts', PAY_P2)));
+      await assertFails(getDocs(collection(mgrADb, 'receipts')));
+      await assertSucceeds(getDocs(query(collection(mgrADb, 'receipts'), where('propertyId', '==', PROP_1))));
     });
 
-    it('handles two staff accepting different payments and the same payment concurrently without duplicate numbers', async () => {
+    it('handles two staff accepting different payments and the same payment concurrently without lock contention or duplicates', async () => {
       await seedReceiptFixtures();
       const mgrADb = testEnv.authenticatedContext('mgr_a', { email: 'mgra@example.com', email_verified: true }).firestore();
       const ownerDb = testEnv.authenticatedContext('owner_uid', { email: 'ronmangalindan25@gmail.com', email_verified: true }).firestore();
@@ -1818,12 +1786,11 @@ describe('Dwelling Phase 2 Security Rules', () => {
       // Two staff concurrently accept two different pending payments on the same property
       const [num1, num2] = await Promise.all([
         acceptWithReceiptTx(mgrADb, {
-          paymentId: 'pay_p1_1',
+          paymentId: PAY_1,
           chargeId: 'chg_p1_1',
           leaseId: 'lease_p1',
           propertyId: PROP_1,
           propertyName: 'Pinewood Residences',
-          code: CODE_1,
           tenantUid: 'tenant_a',
           tenantName: 'Tenant A',
           billTitle: 'December Rent 1',
@@ -1833,12 +1800,11 @@ describe('Dwelling Phase 2 Security Rules', () => {
           reviewerName: 'Manager A',
         }),
         acceptWithReceiptTx(ownerDb, {
-          paymentId: 'pay_p1_2',
+          paymentId: PAY_2,
           chargeId: 'chg_p1_2',
           leaseId: 'lease_p1',
           propertyId: PROP_1,
           propertyName: 'Pinewood Residences',
-          code: CODE_1,
           tenantUid: 'tenant_a',
           tenantName: 'Tenant A',
           billTitle: 'December Rent 2',
@@ -1849,20 +1815,18 @@ describe('Dwelling Phase 2 Security Rules', () => {
         }),
       ]);
 
-      const issuedNumbers = new Set([num1, num2]);
-      assert.equal(issuedNumbers.size, 2);
-      assert.ok(issuedNumbers.has(`RCP-${CODE_1}-${YEAR}-0001`));
-      assert.ok(issuedNumbers.has(`RCP-${CODE_1}-${YEAR}-0002`));
+      assert.equal(num1, receiptNumFor(PAY_1));
+      assert.equal(num2, receiptNumFor(PAY_2));
+      assert.notEqual(num1, num2);
 
       // Two staff concurrently accepting the SAME pending payment on PROP_2 -> exactly one succeeds
       const race = await Promise.allSettled([
         acceptWithReceiptTx(ownerDb, {
-          paymentId: 'pay_p2_1',
+          paymentId: PAY_P2,
           chargeId: 'chg_p2_1',
           leaseId: 'lease_p2',
           propertyId: PROP_2,
           propertyName: 'Cedar Park Flats',
-          code: CODE_2,
           tenantUid: 'tenant_b',
           tenantName: 'Tenant B',
           billTitle: 'December Rent B',
@@ -1874,12 +1838,11 @@ describe('Dwelling Phase 2 Security Rules', () => {
         acceptWithReceiptTx(
           testEnv.authenticatedContext('mgr_b', { email: 'mgrb@example.com', email_verified: true }).firestore(),
           {
-            paymentId: 'pay_p2_1',
+            paymentId: PAY_P2,
             chargeId: 'chg_p2_1',
             leaseId: 'lease_p2',
             propertyId: PROP_2,
             propertyName: 'Cedar Park Flats',
-            code: CODE_2,
             tenantUid: 'tenant_b',
             tenantName: 'Tenant B',
             billTitle: 'December Rent B',
@@ -1894,7 +1857,7 @@ describe('Dwelling Phase 2 Security Rules', () => {
       assert.equal(race.filter((x) => x.status === 'rejected').length, 1);
     });
 
-    it('enforces payment receiptNumber lockstep, counter integrity, amount validation, and permanent retention', async () => {
+    it('blocks forged amounts, wrong receipt numbers, lockstep mismatches, unassigned writes, edits, and deletions', async () => {
       await seedReceiptFixtures();
       const mgrADb = testEnv.authenticatedContext('mgr_a', { email: 'mgra@example.com', email_verified: true }).firestore();
       const ownerDb = testEnv.authenticatedContext('owner_uid', { email: 'ronmangalindan25@gmail.com', email_verified: true }).firestore();
@@ -1907,12 +1870,12 @@ describe('Dwelling Phase 2 Security Rules', () => {
         leaseId: 'lease_p1',
         propertyId: PROP_1,
         amount: 1000,
-        receiptNumber: `RCP-${CODE_1}-${YEAR}-0099`,
+        receiptNumber: receiptNumFor('pay_tenant_fake_rcp'),
       })));
 
       // Denied: manual payment create with receiptNumber and NO receipt created
-      await assertFails(setDoc(doc(mgrADb, 'payments', 'pay_manual_no_rcp'), makePayment({
-        id: 'pay_manual_no_rcp',
+      await assertFails(setDoc(doc(mgrADb, 'payments', PAY_MANUAL), makePayment({
+        id: PAY_MANUAL,
         chargeId: 'chg_p1_manual',
         leaseId: 'lease_p1',
         propertyId: PROP_1,
@@ -1924,61 +1887,43 @@ describe('Dwelling Phase 2 Security Rules', () => {
         reviewedByName: 'Manager A',
         proofUrl: '',
         hasInlineProof: false,
-        receiptNumber: `RCP-${CODE_1}-${YEAR}-0001`,
+        receiptNumber: receiptNumFor(PAY_MANUAL),
       })));
 
       // Denied: accepting a payment with receiptNumber and NO receipt created
-      await assertFails(updateDoc(doc(mgrADb, 'payments', 'pay_p1_1'), {
+      await assertFails(updateDoc(doc(mgrADb, 'payments', PAY_1), {
         status: 'accepted',
         appliedAmount: 10000,
         creditAmount: 2000,
         reviewedByUid: 'mgr_a',
         reviewedByName: 'Manager A',
         rejectionReason: '',
-        receiptNumber: `RCP-${CODE_1}-${YEAR}-0001`,
+        receiptNumber: receiptNumFor(PAY_1),
         updatedAt: serverTimestamp(),
       }));
 
       // Denied: rejecting a payment with receiptNumber set
-      await assertFails(updateDoc(doc(mgrADb, 'payments', 'pay_p1_1'), {
+      await assertFails(updateDoc(doc(mgrADb, 'payments', PAY_1), {
         status: 'rejected',
         appliedAmount: 0,
         creditAmount: 0,
         reviewedByUid: 'mgr_a',
         reviewedByName: 'Manager A',
         rejectionReason: 'Blurry image',
-        receiptNumber: `RCP-${CODE_1}-${YEAR}-0001`,
+        receiptNumber: receiptNumFor(PAY_1),
         updatedAt: serverTimestamp(),
       }));
 
-      // Denied: bumping counter without creating a receipt
-      await assertFails(setDoc(doc(mgrADb, 'receiptCounters', `${PROP_1}_${YEAR}`), {
-        propertyId: PROP_1,
-        year: YEAR,
-        lastNumber: 1,
-        lastPaymentId: 'pay_p1_1',
-        lastReceiptNumber: `RCP-${CODE_1}-${YEAR}-0001`,
-        updatedAt: serverTimestamp(),
-      }));
-
-      // Denied: receipt with wrong remainingBalance or creditAdded vs post-tx charge/payment
+      // Denied: forged remainingBalance or creditAdded vs post-tx charge/payment
       const badBalBatch = writeBatch(mgrADb);
-      badBalBatch.set(doc(mgrADb, 'receiptCounters', `${PROP_1}_${YEAR}`), {
-        propertyId: PROP_1,
-        year: YEAR,
-        lastNumber: 1,
-        lastPaymentId: 'pay_p1_1',
-        lastReceiptNumber: `RCP-${CODE_1}-${YEAR}-0001`,
-        updatedAt: serverTimestamp(),
-      });
-      badBalBatch.update(doc(mgrADb, 'payments', 'pay_p1_1'), {
+      badBalBatch.update(doc(mgrADb, 'payments', PAY_1), {
         status: 'accepted',
         appliedAmount: 10000,
         creditAmount: 2000,
         reviewedByUid: 'mgr_a',
         reviewedByName: 'Manager A',
         rejectionReason: '',
-        receiptNumber: `RCP-${CODE_1}-${YEAR}-0001`,
+        receiptNumber: receiptNumFor(PAY_1),
         updatedAt: serverTimestamp(),
       });
       badBalBatch.update(doc(mgrADb, 'charges', 'chg_p1_1'), {
@@ -1987,48 +1932,77 @@ describe('Dwelling Phase 2 Security Rules', () => {
         balance: 0,
         updatedAt: serverTimestamp(),
       });
-      badBalBatch.set(doc(mgrADb, 'receipts', 'pay_p1_1'), makeReceiptDoc({
-        remainingBalance: 999, // Wrong!
+      badBalBatch.set(doc(mgrADb, 'receipts', PAY_1), makeReceiptDoc({
+        remainingBalance: 999,
       }));
       await assertFails(badBalBatch.commit());
 
-      // Denied: mismatched payment.receiptNumber vs receipt.receiptNumber
-      const badNumBatch = writeBatch(mgrADb);
-      badNumBatch.set(doc(mgrADb, 'receiptCounters', `${PROP_1}_${YEAR}`), {
-        propertyId: PROP_1,
-        year: YEAR,
-        lastNumber: 1,
-        lastPaymentId: 'pay_p1_1',
-        lastReceiptNumber: `RCP-${CODE_1}-${YEAR}-0001`,
-        updatedAt: serverTimestamp(),
-      });
-      badNumBatch.update(doc(mgrADb, 'payments', 'pay_p1_1'), {
+      // Denied: wrong receiptNumber format (does not match RCP-{YYYY}-{paymentIdSuffix})
+      const wrongNumBatch = writeBatch(mgrADb);
+      wrongNumBatch.update(doc(mgrADb, 'payments', PAY_1), {
         status: 'accepted',
         appliedAmount: 10000,
         creditAmount: 2000,
         reviewedByUid: 'mgr_a',
         reviewedByName: 'Manager A',
         rejectionReason: '',
-        receiptNumber: `RCP-${CODE_1}-${YEAR}-9999`, // Mismatch!
+        receiptNumber: 'RCP-2026-WRONGNUMBER',
         updatedAt: serverTimestamp(),
       });
-      badNumBatch.update(doc(mgrADb, 'charges', 'chg_p1_1'), {
+      wrongNumBatch.update(doc(mgrADb, 'charges', 'chg_p1_1'), {
         status: 'paid',
         amountPaid: 10000,
         balance: 0,
         updatedAt: serverTimestamp(),
       });
-      badNumBatch.set(doc(mgrADb, 'receipts', 'pay_p1_1'), makeReceiptDoc());
-      await assertFails(badNumBatch.commit());
+      wrongNumBatch.set(doc(mgrADb, 'receipts', PAY_1), makeReceiptDoc({
+        receiptNumber: 'RCP-2026-WRONGNUMBER',
+      }));
+      await assertFails(wrongNumBatch.commit());
 
-      // Valid acceptance creates receipt 0001
+      // Denied: manager A creating receipt for unassigned property PROP_2
+      const crossBatch = writeBatch(mgrADb);
+      crossBatch.update(doc(mgrADb, 'payments', PAY_P2), {
+        status: 'accepted',
+        appliedAmount: 8000,
+        creditAmount: 0,
+        reviewedByUid: 'mgr_a',
+        reviewedByName: 'Manager A',
+        rejectionReason: '',
+        receiptNumber: receiptNumFor(PAY_P2),
+        updatedAt: serverTimestamp(),
+      });
+      crossBatch.update(doc(mgrADb, 'charges', 'chg_p2_1'), {
+        status: 'paid',
+        amountPaid: 8000,
+        balance: 0,
+        updatedAt: serverTimestamp(),
+      });
+      crossBatch.set(doc(mgrADb, 'receipts', PAY_P2), makeReceiptDoc({
+        id: PAY_P2,
+        receiptNumber: receiptNumFor(PAY_P2),
+        paymentId: PAY_P2,
+        chargeId: 'chg_p2_1',
+        leaseId: 'lease_p2',
+        propertyId: PROP_2,
+        propertyName: 'Cedar Park Flats',
+        tenantUid: 'tenant_b',
+        tenantName: 'Tenant B',
+        billTitle: 'December Rent B',
+        amount: 8000,
+        appliedAmount: 8000,
+        creditAdded: 0,
+        remainingBalance: 0,
+      }));
+      await assertFails(crossBatch.commit());
+
+      // Valid acceptance creates permanent receipt
       await assertSucceeds(acceptWithReceiptTx(mgrADb, {
-        paymentId: 'pay_p1_1',
+        paymentId: PAY_1,
         chargeId: 'chg_p1_1',
         leaseId: 'lease_p1',
         propertyId: PROP_1,
         propertyName: 'Pinewood Residences',
-        code: CODE_1,
         tenantUid: 'tenant_a',
         tenantName: 'Tenant A',
         billTitle: 'December Rent 1',
@@ -2038,32 +2012,15 @@ describe('Dwelling Phase 2 Security Rules', () => {
         reviewerName: 'Manager A',
       }));
 
-      // Denied: bumping counter pointing at an ALREADY existing receipt
-      await assertFails(updateDoc(doc(mgrADb, 'receiptCounters', `${PROP_1}_${YEAR}`), {
-        lastNumber: 2,
-        lastPaymentId: 'pay_p1_1',
-        lastReceiptNumber: `RCP-${CODE_1}-${YEAR}-0002`,
-        updatedAt: serverTimestamp(),
-      }));
-
-      // Denied: skipping counter sequence (1 -> 3)
-      await assertFails(updateDoc(doc(mgrADb, 'receiptCounters', `${PROP_1}_${YEAR}`), {
-        lastNumber: 3,
-        lastPaymentId: 'pay_p1_2',
-        lastReceiptNumber: `RCP-${CODE_1}-${YEAR}-0003`,
-        updatedAt: serverTimestamp(),
-      }));
-
-      // Denied: updating or deleting receipt or counter (even by owner)
-      await assertFails(updateDoc(doc(ownerDb, 'receipts', 'pay_p1_1'), { notes: 'Tampered' }));
-      await assertFails(deleteDoc(doc(ownerDb, 'receipts', 'pay_p1_1')));
-      await assertFails(deleteDoc(doc(ownerDb, 'receiptCounters', `${PROP_1}_${YEAR}`)));
+      // Denied: updating or deleting receipt (even by owner)
+      await assertFails(updateDoc(doc(ownerDb, 'receipts', PAY_1), { notes: 'Tampered' }));
+      await assertFails(deleteDoc(doc(ownerDb, 'receipts', PAY_1)));
 
       // Deleting charge and property preserves the receipt and keeps it readable by owner & tenant
       await assertSucceeds(deleteDoc(doc(ownerDb, 'charges', 'chg_p1_1')));
       await assertSucceeds(deleteDoc(doc(ownerDb, 'properties', PROP_1)));
-      await assertSucceeds(getDoc(doc(ownerDb, 'receipts', 'pay_p1_1')));
-      await assertSucceeds(getDoc(doc(tenantADb, 'receipts', 'pay_p1_1')));
+      await assertSucceeds(getDoc(doc(ownerDb, 'receipts', PAY_1)));
+      await assertSucceeds(getDoc(doc(tenantADb, 'receipts', PAY_1)));
     });
   });
 });

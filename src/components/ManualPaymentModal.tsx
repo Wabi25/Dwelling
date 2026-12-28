@@ -22,7 +22,7 @@ import {
   todayISO,
 } from '../utils/format';
 import { applyAvailableCreditToLeaseBills } from '../utils/credit';
-import { buildReceiptCounterId, buildReceiptNumber } from '../utils/receipts';
+import { buildReceiptNumber } from '../utils/receipts';
 import { BottomSheet } from './BottomSheet';
 
 interface ManualPaymentModalProps {
@@ -94,12 +94,10 @@ export const ManualPaymentModal: React.FC<ManualPaymentModalProps> = ({
         const receiptYear = Number(issuedDate.slice(0, 4));
         const chgRef = doc(db, 'charges', charge.id);
         const leaseRef = doc(db, 'leases', charge.leaseId);
-        const counterRef = doc(db, 'receiptCounters', buildReceiptCounterId(charge.propertyId, receiptYear));
 
-        const [chgSnap, leaseSnap, counterSnap] = await Promise.all([
+        const [chgSnap, leaseSnap] = await Promise.all([
           tx.get(chgRef),
           tx.get(leaseRef),
-          tx.get(counterRef),
         ]);
 
         if (!chgSnap.exists()) {
@@ -117,11 +115,7 @@ export const ManualPaymentModal: React.FC<ManualPaymentModalProps> = ({
         const nextStatus: Charge['status'] =
           nextBalance <= 0 ? 'paid' : nextAmountPaid > 0 ? 'partially_paid' : 'unpaid';
 
-        const prevSeq = counterSnap.exists()
-          ? Math.floor(Number(counterSnap.data()?.lastNumber ?? 0))
-          : 0;
-        const nextSeq = prevSeq + 1;
-        const receiptNumber = buildReceiptNumber(liveCharge.propertyId, receiptYear, nextSeq);
+        const receiptNumber = buildReceiptNumber(paymentId, receiptYear);
 
         const paymentData: Payment = {
           id: paymentId,
@@ -159,20 +153,6 @@ export const ManualPaymentModal: React.FC<ManualPaymentModalProps> = ({
             )
           : liveCharge.notes;
 
-        const counterPayload = {
-          propertyId: liveCharge.propertyId,
-          year: receiptYear,
-          lastNumber: nextSeq,
-          lastPaymentId: paymentId,
-          lastReceiptNumber: receiptNumber,
-          updatedAt: serverTimestamp(),
-        };
-        if (counterSnap.exists()) {
-          tx.update(counterRef, counterPayload);
-        } else {
-          tx.set(counterRef, counterPayload);
-        }
-
         tx.set(doc(db, 'payments', paymentId), {
           ...paymentData,
           createdAt: serverTimestamp(),
@@ -184,7 +164,6 @@ export const ManualPaymentModal: React.FC<ManualPaymentModalProps> = ({
           receiptNumber,
           paymentId,
           year: receiptYear,
-          sequenceNumber: nextSeq,
           chargeId: liveCharge.id,
           leaseId: liveCharge.leaseId,
           propertyId: liveCharge.propertyId,

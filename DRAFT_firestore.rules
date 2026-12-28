@@ -65,29 +65,13 @@ service cloud.firestore {
       return /databases/$(database)/documents/receipts/$(paymentId);
     }
 
-    function receiptCounterDocPath(propertyId, year) {
-      return /databases/$(database)/documents/receiptCounters/$(propertyId + '_' + string(year));
-    }
-
     function isApproxEqual(a, b) {
       return a is number && b is number && a >= b - 0.02 && a <= b + 0.02;
     }
 
-    function propertyReceiptCode(propertyId) {
-      let afterPrefix = propertyId.matches('^prop_.*') ? propertyId[5:propertyId.size()] : propertyId;
-      let clean = afterPrefix.replace('[^a-zA-Z0-9]', '').upper();
-      return clean.size() >= 8 ? clean[0:8] : (clean.size() > 0 ? clean : 'PROPERTY');
-    }
-
-    function formatReceiptSeq(seq) {
-      let s = string(seq);
-      return seq < 10 ? '000' + s
-        : (seq < 100 ? '00' + s
-        : (seq < 1000 ? '0' + s : s));
-    }
-
-    function expectedReceiptNumber(propertyId, year, seq) {
-      return 'RCP-' + propertyReceiptCode(propertyId) + '-' + string(year) + '-' + formatReceiptSeq(seq);
+    function expectedReceiptNumber(paymentId, year) {
+      return 'RCP-' + string(year) + '-' +
+        ((paymentId.size() > 4 && paymentId[0:4] == 'pay_') ? paymentId[4:paymentId.size()] : paymentId).upper();
     }
 
     function activeRole() {
@@ -363,7 +347,7 @@ service cloud.firestore {
         data.reviewedByUid is string && data.reviewedByUid.size() <= 128 &&
         data.reviewedByName is string && data.reviewedByName.size() <= 100 &&
         data.rejectionReason is string && data.rejectionReason.size() <= 400 &&
-        (!('receiptNumber' in data) || (data.receiptNumber is string && data.receiptNumber.size() <= 64));
+        (!('receiptNumber' in data) || (data.receiptNumber is string && data.receiptNumber.size() <= 140));
     }
 
     function isValidProofAsset(data) {
@@ -438,47 +422,6 @@ service cloud.firestore {
         data.source in ['auto_new_bill', 'auto_split_bill', 'auto_utility_bill', 'manual_apply'] &&
         isValidDateString(data.appliedDate) &&
         data.appliedByName is string && data.appliedByName.size() >= 1 && data.appliedByName.size() <= 100;
-    }
-
-    function isValidReceipt(data) {
-      let k = data.keys();
-      return k.hasAll(['id', 'receiptNumber', 'paymentId', 'year', 'sequenceNumber', 'chargeId', 'leaseId', 'propertyId', 'propertyName', 'unitLabel', 'tenantUid', 'tenantName', 'billTitle', 'amount', 'appliedAmount', 'creditAdded', 'remainingBalance', 'currency', 'method', 'referenceNumber', 'paidDate', 'issuedDate', 'reviewedByUid', 'reviewedByName', 'isManual', 'notes', 'createdAt']) &&
-        k.hasOnly(['id', 'receiptNumber', 'paymentId', 'year', 'sequenceNumber', 'chargeId', 'leaseId', 'propertyId', 'propertyName', 'unitLabel', 'tenantUid', 'tenantName', 'billTitle', 'amount', 'appliedAmount', 'creditAdded', 'remainingBalance', 'currency', 'method', 'referenceNumber', 'paidDate', 'issuedDate', 'reviewedByUid', 'reviewedByName', 'isManual', 'notes', 'createdAt']) &&
-        data.receiptNumber is string && data.receiptNumber.size() >= 10 && data.receiptNumber.size() <= 64 &&
-        data.year is int && data.year >= 2020 && data.year <= 2100 &&
-        data.sequenceNumber is int && data.sequenceNumber >= 1 && data.sequenceNumber <= 999999 &&
-        isValidId(data.chargeId) &&
-        isValidId(data.leaseId) &&
-        data.propertyName is string && data.propertyName.size() >= 1 && data.propertyName.size() <= 120 &&
-        data.unitLabel is string && data.unitLabel.size() >= 1 && data.unitLabel.size() <= 40 &&
-        data.tenantUid is string && data.tenantUid.size() <= 128 &&
-        data.tenantName is string && data.tenantName.size() >= 1 && data.tenantName.size() <= 100 &&
-        data.billTitle is string && data.billTitle.size() >= 1 && data.billTitle.size() <= 120 &&
-        data.amount is number && data.amount > 0 && data.amount <= 100000000 &&
-        data.appliedAmount is number && data.appliedAmount >= 0 && data.appliedAmount <= data.amount &&
-        data.creditAdded is number && data.creditAdded >= 0 && data.creditAdded <= data.amount &&
-        data.remainingBalance is number && data.remainingBalance >= 0 && data.remainingBalance <= 100000000 &&
-        isValidCurrency(data.currency) &&
-        data.method in ['bank_transfer', 'ewallet', 'cash', 'check', 'card', 'other'] &&
-        data.referenceNumber is string && data.referenceNumber.size() <= 100 &&
-        isValidDateString(data.paidDate) &&
-        isValidDateString(data.issuedDate) &&
-        data.issuedDate[0:4] == string(data.year) &&
-        data.reviewedByName is string && data.reviewedByName.size() >= 1 && data.reviewedByName.size() <= 100 &&
-        data.isManual is bool &&
-        data.notes is string && data.notes.size() <= 400;
-    }
-
-    function isValidReceiptCounter(data) {
-      let k = data.keys();
-      return k.hasAll(['propertyId', 'year', 'lastNumber', 'lastPaymentId', 'lastReceiptNumber', 'updatedAt']) &&
-        k.hasOnly(['propertyId', 'year', 'lastNumber', 'lastPaymentId', 'lastReceiptNumber', 'updatedAt']) &&
-        isValidId(data.propertyId) &&
-        data.year is int && data.year >= 2020 && data.year <= 2100 &&
-        data.lastNumber is int && data.lastNumber >= 1 && data.lastNumber <= 999999 &&
-        isValidId(data.lastPaymentId) &&
-        data.lastReceiptNumber is string && data.lastReceiptNumber.size() >= 10 && data.lastReceiptNumber.size() <= 64 &&
-        data.updatedAt is timestamp;
     }
 
     // ---------- Relational Helpers ----------
@@ -644,7 +587,7 @@ service cloud.firestore {
       let r = getAfter(receiptDocPath(paymentId));
       return receiptNumber is string &&
         receiptNumber.size() >= 10 &&
-        receiptNumber.size() <= 64 &&
+        receiptNumber.size() <= 140 &&
         r != null &&
         r.data.paymentId == paymentId &&
         r.data.receiptNumber == receiptNumber;
@@ -715,26 +658,16 @@ service cloud.firestore {
           (d.appliedAmount + d.creditAmount >= e.amount - 0.02 && d.appliedAmount + d.creditAmount <= e.amount + 0.02));
     }
 
-    function canCreateReceipt(paymentId) {
-      let d = incoming();
+    function matchesReceiptRefs(paymentId, d) {
       let role = activeRole();
       let pay = getAfter(paymentDocPath(paymentId));
       let chg = getAfter(chargeDocPath(d.chargeId));
-      let counter = getAfter(receiptCounterDocPath(d.propertyId, d.year));
       let expectedBal = chg != null
         ? (('balance' in chg.data)
             ? chg.data.balance
             : (chg.data.amount - (('amountPaid' in chg.data) ? chg.data.amountPaid : 0)))
         : -1;
-      return isValidId(paymentId) &&
-        isVerified() &&
-        d.id == paymentId &&
-        d.paymentId == paymentId &&
-        d.reviewedByUid == request.auth.uid &&
-        d.createdAt == request.time &&
-        isValidId(d.propertyId) &&
-        isStaffForPropertyWithRole(role, d.propertyId) &&
-        isValidReceipt(d) &&
+      return isStaffForPropertyWithRole(role, d.propertyId) &&
         pay != null &&
         pay.data.status == 'accepted' &&
         pay.data.chargeId == d.chargeId &&
@@ -752,68 +685,41 @@ service cloud.firestore {
         chg.data.leaseId == d.leaseId &&
         chg.data.currency == d.currency &&
         expectedBal >= 0 &&
-        isApproxEqual(d.remainingBalance, expectedBal) &&
-        counter != null &&
-        counter.data.propertyId == d.propertyId &&
-        counter.data.year == d.year &&
-        counter.data.lastNumber == d.sequenceNumber &&
-        counter.data.lastPaymentId == paymentId &&
-        counter.data.lastReceiptNumber == d.receiptNumber &&
-        d.receiptNumber == expectedReceiptNumber(d.propertyId, d.year, d.sequenceNumber);
+        isApproxEqual(d.remainingBalance, expectedBal);
     }
 
-    function canGetReceiptCounter(counterId) {
-      let role = activeRole();
-      let e = resource;
-      return isVerified() &&
-        counterId is string &&
-        counterId.size() >= 6 &&
-        counterId.size() <= 133 &&
-        counterId.matches('^[a-zA-Z0-9_\\-]+_\\d{4}$') &&
-        isStaffForPropertyWithRole(
-          role,
-          e != null ? e.data.propertyId : counterId[0:counterId.size() - 5]
-        );
-    }
-
-    function receiptCreatedForCounter(paymentId, propertyId, year, seq, receiptNumber) {
-      let r = getAfter(receiptDocPath(paymentId));
-      return !exists(receiptDocPath(paymentId)) &&
-        r != null &&
-        r.data.propertyId == propertyId &&
-        r.data.year == year &&
-        r.data.sequenceNumber == seq &&
-        r.data.receiptNumber == receiptNumber;
-    }
-
-    function canCreateReceiptCounter(counterId) {
+    function canCreateReceipt(paymentId) {
       let d = incoming();
-      let role = activeRole();
-      return isVerified() &&
-        isValidReceiptCounter(d) &&
-        d.updatedAt == request.time &&
-        counterId == d.propertyId + '_' + string(d.year) &&
-        isStaffForPropertyWithRole(role, d.propertyId) &&
-        d.lastNumber == 1 &&
-        d.lastReceiptNumber == expectedReceiptNumber(d.propertyId, d.year, 1) &&
-        receiptCreatedForCounter(d.lastPaymentId, d.propertyId, d.year, 1, d.lastReceiptNumber);
-    }
-
-    function canUpdateReceiptCounter(counterId) {
-      let d = incoming();
-      let e = existing();
-      let role = activeRole();
-      return isVerified() &&
-        isValidReceiptCounter(d) &&
-        d.updatedAt == request.time &&
-        counterId == e.propertyId + '_' + string(e.year) &&
-        d.propertyId == e.propertyId &&
-        d.year == e.year &&
-        d.lastNumber == e.lastNumber + 1 &&
-        d.lastPaymentId != e.lastPaymentId &&
-        isStaffForPropertyWithRole(role, e.propertyId) &&
-        d.lastReceiptNumber == expectedReceiptNumber(e.propertyId, e.year, d.lastNumber) &&
-        receiptCreatedForCounter(d.lastPaymentId, e.propertyId, e.year, d.lastNumber, d.lastReceiptNumber);
+      let k = d.keys();
+      return isValidId(paymentId) &&
+        isVerified() &&
+        k.hasAll(['id', 'receiptNumber', 'paymentId', 'year', 'chargeId', 'leaseId', 'propertyId', 'propertyName', 'unitLabel', 'tenantUid', 'tenantName', 'billTitle', 'amount', 'appliedAmount', 'creditAdded', 'remainingBalance', 'currency', 'method', 'referenceNumber', 'paidDate', 'issuedDate', 'reviewedByUid', 'reviewedByName', 'isManual', 'notes', 'createdAt']) &&
+        k.hasOnly(['id', 'receiptNumber', 'paymentId', 'year', 'chargeId', 'leaseId', 'propertyId', 'propertyName', 'unitLabel', 'tenantUid', 'tenantName', 'billTitle', 'amount', 'appliedAmount', 'creditAdded', 'remainingBalance', 'currency', 'method', 'referenceNumber', 'paidDate', 'issuedDate', 'reviewedByUid', 'reviewedByName', 'isManual', 'notes', 'createdAt']) &&
+        d.id == paymentId &&
+        d.paymentId == paymentId &&
+        d.reviewedByUid == request.auth.uid &&
+        d.createdAt == request.time &&
+        d.year is int && d.year >= 2020 && d.year <= 2100 &&
+        isValidDateString(d.issuedDate) &&
+        d.issuedDate[0:4] == string(d.year) &&
+        d.receiptNumber is string && d.receiptNumber.size() >= 10 && d.receiptNumber.size() <= 140 &&
+        d.receiptNumber == expectedReceiptNumber(paymentId, d.year) &&
+        isValidId(d.chargeId) &&
+        isValidDateString(d.paidDate) &&
+        d.propertyName is string && d.propertyName.size() >= 1 && d.propertyName.size() <= 120 &&
+        d.unitLabel is string && d.unitLabel.size() >= 1 && d.unitLabel.size() <= 40 &&
+        d.tenantName is string && d.tenantName.size() >= 1 && d.tenantName.size() <= 100 &&
+        d.billTitle is string && d.billTitle.size() >= 1 && d.billTitle.size() <= 120 &&
+        d.amount is number && d.amount > 0 && d.amount <= 100000000 &&
+        d.appliedAmount is number && d.appliedAmount >= 0 && d.appliedAmount <= d.amount &&
+        d.creditAdded is number && d.creditAdded >= 0 && d.creditAdded <= d.amount &&
+        d.remainingBalance is number && d.remainingBalance >= 0 && d.remainingBalance <= 100000000 &&
+        d.method in ['bank_transfer', 'ewallet', 'cash', 'check', 'card', 'other'] &&
+        d.referenceNumber is string && d.referenceNumber.size() <= 100 &&
+        d.reviewedByName is string && d.reviewedByName.size() >= 1 && d.reviewedByName.size() <= 100 &&
+        d.isManual is bool &&
+        d.notes is string && d.notes.size() <= 400 &&
+        matchesReceiptRefs(paymentId, d);
     }
 
     function canCreateCreditDeduction(deductionId) {
@@ -1272,14 +1178,6 @@ service cloud.firestore {
 
       // Receipts are permanent and immutable (cannot be updated or deleted).
       allow update: if false;
-      allow delete: if false;
-    }
-
-    match /receiptCounters/{counterId} {
-      allow get: if canGetReceiptCounter(counterId);
-      allow list: if false;
-      allow create: if canCreateReceiptCounter(counterId);
-      allow update: if canUpdateReceiptCounter(counterId);
       allow delete: if false;
     }
   }
