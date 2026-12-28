@@ -2,7 +2,7 @@
 
 Dwelling is an apartment management app for property owners, managers and tenants. It handles units and leases, rent and utility billing, and proof of payment in one place. It runs as a web app (PWA) and as an Android app.
 
-> **Status:** in active development, working toward version 2.0.0. PDF payment receipts are still being finished. Older APKs on the Releases page may not work with the current database rules.
+> **Status:** version 2.0.0 release. Older APKs on the Releases page may not work with the current database rules.
 
 ## Who it is for
 
@@ -19,7 +19,7 @@ Dwelling is an apartment management app for property owners, managers and tenant
 - Rent, water, electricity and other charges, including split utility bills
 - Partial payments, running balances and advance credit
 - Proof of payment upload and staff review
-- PDF statements and CSV export
+- PDF statements, PDF payment receipts and CSV export (shareable on Android)
 - Due-date reminders on Android (updated when the tenant opens the app)
 - In-app notifications, staff chat and dark mode
 

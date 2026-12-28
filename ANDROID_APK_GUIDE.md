@@ -37,10 +37,10 @@ Go to your GitHub repository **Settings → Secrets and variables → Actions �
 - **Manual build:** Open the **Actions** tab → **Build Signed Android APK** → **Run workflow**. Download `Dwelling-v<version>-run.<run_number>-apk` from the finished run.
 - **Public Releases link for tenants & admins:** Push a lowercase `v*` semver tag (matching `package.json` version):
   ```bash
-  git tag v1.1.0
-  git push origin v1.1.0
+  git tag v2.0.0
+  git push origin v2.0.0
   ```
-  GitHub validates the tag format, builds **`Dwelling-v1.1.0.apk`** with matching in-app version `1.1.0` and a strictly increasing `versionCode`, enforces `android:allowBackup="false"`, verifies `@capacitor/local-notifications` is listed in `assets/capacitor.plugins.json`, and attaches the APK under the **Releases** tab.
+  GitHub validates the tag format, builds **`Dwelling-v2.0.0.apk`** with matching in-app version `2.0.0` and a strictly increasing `versionCode`, enforces `android:allowBackup="false"`, verifies `@capacitor/local-notifications` is listed in `assets/capacitor.plugins.json`, and attaches the APK under the **Releases** tab.
 
 ## 5. Enable Android Google Sign-In (Optional)
 If tenants/admins use **Continue with Google** inside the native Android APK, add your release keystore's SHA-1 fingerprint inside **Firebase Console → Project settings → Your Android app** (`app.dwelling.apartments`). Email & Password login works directly without SHA-1 setup once enabled in **Authentication → Sign-in method**.

@@ -172,10 +172,47 @@ jobs:
           name: Dwelling-v${{ env.APP_VER }}-apk
           path: ${{ env.APK_NAME }}
 
+      - name: Extract release notes from CHANGELOG.md
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TARGET_VER: ${{ env.APP_VER }}
+          TARGET_APK: ${{ env.APK_NAME }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const ver = process.env.TARGET_VER;
+            const apk = process.env.TARGET_APK;
+            const esc = ver.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            let notes = "";
+            if (fs.existsSync("CHANGELOG.md")) {
+              const lines = fs.readFileSync("CHANGELOG.md", "utf8").replace(/\r\n/g, "\n").split("\n");
+              const startRe = new RegExp(`^##\\s+\\[?${esc}\\]?(?:\\s|$)`);
+              const start = lines.findIndex((l) => startRe.test(l));
+              if (start !== -1) {
+                let end = lines.length;
+                for (let i = start + 1; i < lines.length; i++) {
+                  if (/^##\s+/.test(lines[i])) {
+                    end = i;
+                    break;
+                  }
+                }
+                notes = lines.slice(start + 1, end).join("\n").trim();
+              }
+            }
+            if (!notes) {
+              console.warn(`::warning::No CHANGELOG.md entry found for version ${ver}; using default release body.`);
+            }
+            const header = `Download \`${apk}\` below to install on Android.`;
+            const body = notes ? `${header}\n\n${notes}\n` : `${header}\n`;
+            fs.writeFileSync("release_notes.md", body, "utf8");
+          '
+          echo "Generated release_notes.md:"
+          cat release_notes.md
+
       - name: Publish GitHub Release (on version tags)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: ${{ env.APK_NAME }}
           name: Dwelling ${{ github.ref_name }}
-          body: Download `${{ env.APK_NAME }}` below to install on Android.
+          body_path: release_notes.md
