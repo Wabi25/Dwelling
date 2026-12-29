@@ -2,6 +2,12 @@
 
 All notable changes to Dwelling are documented here in plain language.
 
+## [2.0.1]
+
+- Fixed the in-app update downloading the wrong APK.
+- Stronger staff invite codes.
+- Fixed old screens possibly showing after an app update.
+
 ## [2.0.0]
 
 - **Tighter access by role and assigned property:** Owners control who can hold the owner or admin role (including through staff invites). Managers can only access their assigned properties and the leases, bills, payments, proofs, schedules and users tied to them. Tenants can only view their own properties, bills, proofs and receipts. Receipt images are stored in Firestore (`proofAssets`), and all Firebase Storage access is denied.
