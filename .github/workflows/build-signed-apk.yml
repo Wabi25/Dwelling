@@ -70,7 +70,7 @@ jobs:
           else
             npm install --legacy-peer-deps
           fi
-          VITE_APP_VERSION="${APP_VER}" npm run build
+          VITE_ANDROID_BUILD=true VITE_APP_VERSION="${APP_VER}" npm run build
 
       - name: Initialize Capacitor Android project
         run: |
