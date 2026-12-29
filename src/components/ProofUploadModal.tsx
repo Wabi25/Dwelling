@@ -133,14 +133,6 @@ export const ProofUploadModal: React.FC<ProofUploadModalProps> = ({
         setSubmitting(false);
         return;
       }
-      if (liveCharge.splitFromChargeId) {
-        const origSnap = await getDoc(doc(db, 'charges', liveCharge.splitFromChargeId));
-        if (origSnap.exists()) {
-          setError('The original bill is still open while the equal split finishes. Payments are blocked until the split completes.');
-          setSubmitting(false);
-          return;
-        }
-      }
       let proofUrl = '';
       let proofFileName = '';
       let proofMimeType = '';
@@ -239,6 +231,12 @@ export const ProofUploadModal: React.FC<ProofUploadModalProps> = ({
       onClose();
     } catch (err) {
       if (err instanceof Error && err.message.includes('Missing or insufficient permissions')) {
+        if (charge.splitFromChargeId) {
+          setError(
+            'Payment could not be submitted. If this is a split bill, the original bill may still be finishing its split. Please try again shortly or contact property staff.',
+          );
+          return;
+        }
         handleFirestoreError(err, OperationType.CREATE, 'payments');
       }
       setError(err instanceof Error ? err.message : 'Could not submit payment proof.');

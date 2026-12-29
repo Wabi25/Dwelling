@@ -124,6 +124,18 @@ export function buildCreditDeductionIdForNewCharge(chargeId: string): string {
   return `cr_${chargeId}`.slice(0, 128);
 }
 
+export function buildCreditReversalId(deductionId: string): string {
+  return `rev_${deductionId}`.slice(0, 128);
+}
+
+export function generateSplitAttemptId(): string {
+  const rand =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID().replace(/-/g, '').slice(0, 10)
+      : Math.random().toString(36).slice(2, 12);
+  return `a_${rand}`;
+}
+
 export function formatCreditSourceLabel(source: CreditDeductionSource): string {
   switch (source) {
     case 'auto_new_bill':
@@ -156,13 +168,25 @@ export function buildRentChargeId(leaseId: string, monthKey: string): string {
   return `rent_${safeLease}_${safeMonth}`.slice(0, 128);
 }
 
-export function buildSplitShareChargeId(originalChargeId: string, leaseId: string): string {
+export function buildSplitShareChargeId(
+  originalChargeId: string,
+  leaseId: string,
+  attemptId?: string,
+): string {
+  const cleanAttempt = (attemptId || '').replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 14);
+  if (cleanAttempt) {
+    // Keep shareId <= 121 chars so cr_${shareId} (<=124) and rev_cr_${shareId} (<=128) always fit
+    const safeOrig = originalChargeId.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 48);
+    const safeLease = leaseId.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 48);
+    return `split_${safeOrig}_${cleanAttempt}_${safeLease}`.slice(0, 121);
+  }
   const safeOrig = originalChargeId.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 58);
   const safeLease = leaseId.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 58);
   return `split_${safeOrig}_${safeLease}`.slice(0, 128);
 }
 
 export interface EqualSplitPlan {
+  attemptId?: string;
   leaseIds: string[];
   amounts: number[];
   notifyTenants: boolean;
@@ -178,7 +202,12 @@ export function parseSplitPlan(raw?: string | null): EqualSplitPlan | null {
     const amounts = parsed.amounts.map((n) => Number(n));
     if (leaseIds.length !== parsed.leaseIds.length) return null;
     if (amounts.some((n) => !Number.isFinite(n) || n <= 0)) return null;
+    const attemptId =
+      typeof parsed.attemptId === 'string' && parsed.attemptId.trim()
+        ? parsed.attemptId.trim()
+        : undefined;
     return {
+      ...(attemptId ? { attemptId } : {}),
       leaseIds,
       amounts,
       notifyTenants: parsed.notifyTenants !== false,

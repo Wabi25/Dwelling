@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { collection, doc, getDocs, query, where, writeBatch } from 'firebase/firestore';
+import { collection, doc, getDoc, getDocs, query, where, writeBatch } from 'firebase/firestore';
 import { Trash2 } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import type { Charge, Payment } from '../types';
@@ -45,8 +45,10 @@ export const DeleteChargeModal: React.FC<DeleteChargeModalProps> = ({
       c.status === 'pending_verification' ||
       getChargeAmountPaid(c) > 0 ||
       getChargeCreditApplied(c) > 0 ||
-      pendingPaymentChargeIds.has(c.id),
+      pendingPaymentChargeIds.has(c.id) ||
+      Boolean(c.splitPlanJson && c.splitPlanJson.trim()),
   );
+  const blockedSplitCharges = chargesToDelete.filter((c) => Boolean(c.splitPlanJson && c.splitPlanJson.trim()));
   const blockedByIntegrity = blockedCharges.length > 0;
   const totalAmount = chargesToDelete.reduce((sum, c) => sum + c.amount, 0);
   const primaryCurrency = chargesToDelete[0].currency || 'PHP';
@@ -59,11 +61,40 @@ export const DeleteChargeModal: React.FC<DeleteChargeModalProps> = ({
     setDeleting(true);
 
     try {
+      // Re-check live charge docs (blocks unfinished splits or newly paid/credited bills)
+      const propIds = Array.from(new Set(chargesToDelete.map((c) => c.propertyId)));
+      const liveSnaps = await Promise.all(
+        chargesToDelete.map((c) => getDoc(doc(db, 'charges', c.id))),
+      );
+      for (const liveSnap of liveSnaps) {
+        if (!liveSnap.exists()) continue;
+        const live = liveSnap.data() as Charge;
+        if (live.splitPlanJson && live.splitPlanJson.trim()) {
+          setError(
+            'This bill has an unfinished equal split and cannot be deleted. Finish the split first.',
+          );
+          setDeleting(false);
+          return;
+        }
+        if (
+          live.status === 'paid' ||
+          live.status === 'partially_paid' ||
+          live.status === 'pending_verification' ||
+          getChargeAmountPaid(live) > 0 ||
+          getChargeCreditApplied(live) > 0
+        ) {
+          setError(
+            'One or more selected bills now have a payment, applied advance credit, or pending verification and cannot be deleted.',
+          );
+          setDeleting(false);
+          return;
+        }
+      }
+
       // Re-check Firestore for any payment or pending proof not in the loaded page
       const paymentMap = new Map<string, Payment>();
       for (const p of linkedPayments) paymentMap.set(p.id, p);
 
-      const propIds = Array.from(new Set(chargesToDelete.map((c) => c.propertyId)));
       for (const propId of propIds) {
         const cIds = chargesToDelete.filter((c) => c.propertyId === propId).map((c) => c.id);
         for (let i = 0; i < cIds.length; i += 30) {
@@ -144,9 +175,13 @@ export const DeleteChargeModal: React.FC<DeleteChargeModalProps> = ({
 
         {blockedByIntegrity && (
           <div className="rounded-xl bg-amber-50 border border-amber-200 px-3.5 py-2.5 text-sm text-amber-900">
-            {blockedCharges.length === 1
-              ? 'This bill cannot be deleted because it has a payment, applied advance credit, or a pending payment awaiting review. Reversals are not yet supported.'
-              : `${blockedCharges.length} selected bills have a payment, applied advance credit, or a pending payment awaiting review. Deselect them before deleting.`}
+            {blockedSplitCharges.length > 0
+              ? blockedSplitCharges.length === 1
+                ? 'This bill has an unfinished equal split and cannot be deleted. Finish the split first so shares are not left orphaned.'
+                : `${blockedSplitCharges.length} selected bills have an unfinished equal split and cannot be deleted. Deselect them or finish the split first.`
+              : blockedCharges.length === 1
+                ? 'This bill cannot be deleted because it has a payment, applied advance credit, or a pending payment awaiting review. Reversals are not yet supported.'
+                : `${blockedCharges.length} selected bills have a payment, applied advance credit, or a pending payment awaiting review. Deselect them before deleting.`}
           </div>
         )}
 

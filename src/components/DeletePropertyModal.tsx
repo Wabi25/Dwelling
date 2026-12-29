@@ -45,9 +45,30 @@ export const DeletePropertyModal: React.FC<DeletePropertyModalProps> = ({
         getDocs(collection(db, 'properties', property.id, 'tenantAccess')),
       ]);
 
-      const refsToDelete = [
+      const regularChargeRefs: ReturnType<typeof doc>[] = [];
+      const splitPlanChargeRefs: ReturnType<typeof doc>[] = [];
+      for (const cDoc of chargesSnap.docs) {
+        const data = cDoc.data() as Charge;
+        const isSplitOrig = Boolean(data.splitPlanJson && data.splitPlanJson.trim());
+        const isSplitShare = Boolean(data.splitFromChargeId && data.splitFromChargeId.trim());
+        if (isSplitOrig || isSplitShare) {
+          splitPlanChargeRefs.push(cDoc.ref);
+        } else {
+          regularChargeRefs.push(cDoc.ref);
+        }
+      }
+
+      if (splitPlanChargeRefs.length > 499) {
+        setError(
+          'This property has too many unfinished split bills to delete in one batch. Finish or cancel the splits and try again.',
+        );
+        setDeleting(false);
+        return;
+      }
+
+      const earlierRefs = [
         ...leasesSnap.docs.map((d) => d.ref),
-        ...chargesSnap.docs.map((d) => d.ref),
+        ...regularChargeRefs,
         ...paymentsSnap.docs.map((d) => d.ref),
         ...tenantAccessSnap.docs.map((d) => d.ref),
       ];
@@ -56,23 +77,29 @@ export const DeletePropertyModal: React.FC<DeletePropertyModalProps> = ({
       for (const pDoc of paymentsSnap.docs) {
         const data = pDoc.data() as Payment;
         if (data.hasInlineProof) {
-          refsToDelete.push(doc(db, 'proofAssets', pDoc.id));
+          earlierRefs.push(doc(db, 'proofAssets', pDoc.id));
         }
       }
 
-      // Include the property document itself last
-      refsToDelete.push(doc(db, 'properties', property.id));
-
-      // Commit in safe Firestore batch chunks (max 500 ops per batch)
+      // Commit non-split records in safe Firestore batch chunks (max 500 ops per batch)
       const CHUNK_SIZE = 400;
-      for (let i = 0; i < refsToDelete.length; i += CHUNK_SIZE) {
+      for (let i = 0; i < earlierRefs.length; i += CHUNK_SIZE) {
         const batch = writeBatch(db);
-        const chunk = refsToDelete.slice(i, i + CHUNK_SIZE);
+        const chunk = earlierRefs.slice(i, i + CHUNK_SIZE);
         for (const ref of chunk) {
           batch.delete(ref);
         }
         await batch.commit();
       }
+
+      // Delete any charges with splitPlanJson in the exact same final batch as the
+      // property doc so rules see !existsAfter(properties/{propertyId}) for each one.
+      const finalBatch = writeBatch(db);
+      for (const ref of splitPlanChargeRefs) {
+        finalBatch.delete(ref);
+      }
+      finalBatch.delete(doc(db, 'properties', property.id));
+      await finalBatch.commit();
 
       onDeleted(property);
       onClose();

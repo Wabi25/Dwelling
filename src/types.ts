@@ -132,6 +132,7 @@ export interface Lease {
   creditBalance?: number;
   lastCreditPaymentId?: string;
   lastCreditDeductionId?: string;
+  lastCreditReversalId?: string;
   status: 'active' | 'ended' | 'pending_link';
   currency: string;
   createdByUid: string;
@@ -162,6 +163,11 @@ export interface Charge {
   latestCreditDeductionId?: string;
   splitFromChargeId?: string;
   splitPlanJson?: string;
+  splitAttemptId?: string;
+  splitState?: SplitState;
+  splitTotalShares?: number;
+  splitCreatedCount?: number;
+  splitLastShareId?: string;
   createdByUid: string;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
@@ -290,6 +296,25 @@ export interface CreditDeduction {
   appliedDate: string;
   appliedByUid: string;
   appliedByName: string;
+  createdAt?: Timestamp | null;
+}
+
+export type SplitState = '' | 'splitting' | 'cancelling';
+
+export interface CreditReversal {
+  id: string;
+  propertyId: string;
+  leaseId: string;
+  originalChargeId: string;
+  shareChargeId: string;
+  creditDeductionId: string;
+  tenantUid: string;
+  amount: number;
+  currency: string;
+  reason: string;
+  reversedDate: string;
+  reversedByUid: string;
+  reversedByName: string;
   createdAt?: Timestamp | null;
 }
 

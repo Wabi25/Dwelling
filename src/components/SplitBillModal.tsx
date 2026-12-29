@@ -1,14 +1,16 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   collection,
+  deleteField,
   doc,
+  getDoc,
   getDocs,
   query,
   runTransaction,
   serverTimestamp,
   where,
 } from 'firebase/firestore';
-import { AlertTriangle, Plus, Split, Trash2, Users } from 'lucide-react';
+import { AlertTriangle, Plus, Split, Trash2, Users, XCircle } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import {
   SCHEMA_LIMITS,
@@ -16,16 +18,19 @@ import {
   type ChargeCategory,
   type Lease,
   type Payment,
+  type SplitState,
   type UserProfile,
 } from '../types';
 import {
   CHARGE_CATEGORIES,
   buildCreditDeductionIdForNewCharge,
+  buildCreditReversalId,
   buildSplitShareChargeId,
   clampStr,
   formatCurrency,
   formatShortDate,
   generateSafeId,
+  generateSplitAttemptId,
   getChargeAmountPaid,
   getChargeCreditApplied,
   getDaysUntilDue,
@@ -45,6 +50,7 @@ interface SplitBillModalProps {
   leases: Lease[];
   payments?: Payment[];
   onSplitComplete: (createdCount: number, originalTitle: string, totalCreditApplied?: number) => void;
+  onSplitCancelled?: (removedCount: number, originalTitle: string, restoredCredit: number) => void;
 }
 
 interface SplitItemDraft {
@@ -72,6 +78,13 @@ function isSplittableStatus(status: Charge['status']): boolean {
   return status === 'unpaid' || status === 'overdue' || status === 'rejected';
 }
 
+interface CancelPreviewState {
+  existingShareCount: number;
+  creditTotal: number;
+  shareSummaries: { unitLabel: string; tenantName: string; creditApplied: number }[];
+  blockedReason: string | null;
+}
+
 export const SplitBillModal: React.FC<SplitBillModalProps> = ({
   open,
   onClose,
@@ -80,6 +93,7 @@ export const SplitBillModal: React.FC<SplitBillModalProps> = ({
   leases,
   payments = [],
   onSplitComplete,
+  onSplitCancelled,
 }) => {
   const [mode, setMode] = useState<'items' | 'tenants'>('items');
   const [items, setItems] = useState<SplitItemDraft[]>([]);
@@ -89,6 +103,10 @@ export const SplitBillModal: React.FC<SplitBillModalProps> = ({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [persistedPlan, setPersistedPlan] = useState<EqualSplitPlan | null>(null);
+  const [splitState, setSplitState] = useState<SplitState>('');
+  const [cancelConfirmOpen, setCancelConfirmOpen] = useState(false);
+  const [cancelPreview, setCancelPreview] = useState<CancelPreviewState | null>(null);
+  const [loadingCancelPreview, setLoadingCancelPreview] = useState(false);
   const [creditRetry, setCreditRetry] = useState<CreditRetryState | null>(null);
 
   const activeLeases = useMemo(
@@ -102,11 +120,16 @@ export const SplitBillModal: React.FC<SplitBillModalProps> = ({
   );
 
   const activeLockedPlan = persistedPlan || initialLockedPlan;
+  const isCancelling = splitState === 'cancelling' || charge?.splitState === 'cancelling';
 
   useEffect(() => {
     if (!open || !charge) return;
     const plan = parseSplitPlan(charge.splitPlanJson);
     setPersistedPlan(plan);
+    setSplitState(charge.splitState || (plan ? 'splitting' : ''));
+    setCancelConfirmOpen(false);
+    setCancelPreview(null);
+    setLoadingCancelPreview(false);
     setCreditRetry(null);
     setError(null);
     setRequireExactSum(true);
@@ -309,10 +332,295 @@ export const SplitBillModal: React.FC<SplitBillModalProps> = ({
     }
   };
 
+  const getAttemptIdForPlan = (plan: EqualSplitPlan): string | undefined =>
+    plan.attemptId || (charge.splitAttemptId ? charge.splitAttemptId : undefined);
+
+  const checkCancelEligibility = async (plan: EqualSplitPlan): Promise<CancelPreviewState> => {
+    const attemptId = getAttemptIdForPlan(plan);
+    const plannedShareIds = plan.leaseIds.map((lid) =>
+      buildSplitShareChargeId(charge.id, lid, attemptId),
+    );
+
+    let blockedReason: string | null = null;
+    for (let i = 0; i < plannedShareIds.length; i += 30) {
+      const slice = plannedShareIds.slice(i, i + 30);
+      const paySnap = await getDocs(
+        query(
+          collection(db, 'payments'),
+          where('propertyId', '==', charge.propertyId),
+          where('chargeId', 'in', slice),
+        ),
+      );
+      const blockingPay = paySnap.docs.find((d) => {
+        const p = d.data() as Payment;
+        return p.status === 'pending' || p.status === 'accepted';
+      });
+      if (blockingPay) {
+        blockedReason =
+          'One or more split shares already have a pending or accepted payment and cannot be cancelled.';
+        break;
+      }
+    }
+
+    const shareSnaps = await Promise.all(
+      plannedShareIds.map((sid) => getDoc(doc(db, 'charges', sid))),
+    );
+    const shareSummaries: { unitLabel: string; tenantName: string; creditApplied: number }[] = [];
+    let creditTotal = 0;
+
+    for (const snap of shareSnaps) {
+      if (!snap.exists()) continue;
+      const s = snap.data() as Charge;
+      const paid = getChargeAmountPaid(s);
+      const cred = getChargeCreditApplied(s);
+      if (s.status === 'pending_verification' || paid > cred + 0.02) {
+        blockedReason =
+          blockedReason ||
+          `Share for ${s.unitLabel} (${s.tenantName}) already has a payment or pending verification and cannot be cancelled.`;
+      }
+      creditTotal = roundMoney(creditTotal + cred);
+      shareSummaries.push({
+        unitLabel: s.unitLabel,
+        tenantName: s.tenantName,
+        creditApplied: cred,
+      });
+    }
+
+    return {
+      existingShareCount: shareSummaries.length,
+      creditTotal,
+      shareSummaries,
+      blockedReason,
+    };
+  };
+
+  const handleOpenCancelConfirm = async () => {
+    if (!activeLockedPlan) return;
+    setError(null);
+    setLoadingCancelPreview(true);
+    setCancelConfirmOpen(true);
+    try {
+      const preview = await checkCancelEligibility(activeLockedPlan);
+      setCancelPreview(preview);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not inspect split shares.');
+      setCancelConfirmOpen(false);
+    } finally {
+      setLoadingCancelPreview(false);
+    }
+  };
+
+  const handleCancelSplit = async () => {
+    if (!activeLockedPlan) return;
+    setError(null);
+    setSaving(true);
+    try {
+      // Re-check payments and non-credit payments on planned shares
+      const preview = await checkCancelEligibility(activeLockedPlan);
+      setCancelPreview(preview);
+      if (preview.blockedReason) {
+        setError(preview.blockedReason);
+        setSaving(false);
+        return;
+      }
+
+      // Step 1: Save 'cancelling' state on the original bill first (irreversible; blocks new shares on all devices)
+      await runTransaction(db, async (tx) => {
+        const origRef = doc(db, 'charges', charge.id);
+        const origSnap = await tx.get(origRef);
+        if (!origSnap.exists()) {
+          throw new Error('The original bill no longer exists.');
+        }
+        const liveOrig = origSnap.data() as Charge;
+        if (!liveOrig.splitPlanJson || !liveOrig.splitPlanJson.trim()) {
+          throw new Error('This bill no longer has an active split to cancel.');
+        }
+        if (liveOrig.splitState === 'cancelling') {
+          return;
+        }
+        tx.update(origRef, {
+          splitState: 'cancelling',
+          updatedAt: serverTimestamp(),
+        });
+      });
+      setSplitState('cancelling');
+
+      // Step 2: Remove each share and restore any applied auto_split_bill credit in 1 tx per share
+      const attemptId = getAttemptIdForPlan(activeLockedPlan);
+      const reversedDate = todayISO();
+      let removedCount = 0;
+      let restoredCredit = 0;
+      const failed: { label: string; message: string }[] = [];
+
+      for (const targetLeaseId of activeLockedPlan.leaseIds) {
+        const targetLease = leases.find((l) => l.id === targetLeaseId) || null;
+        const shareId = buildSplitShareChargeId(charge.id, targetLeaseId, attemptId);
+        const fallbackLabel = targetLease
+          ? `${targetLease.unitLabel} (${targetLease.tenantName})`
+          : targetLeaseId;
+
+        try {
+          const txRes = await runTransaction(db, async (tx) => {
+            const origRef = doc(db, 'charges', charge.id);
+            const shareRef = doc(db, 'charges', shareId);
+            const [origSnap, shareSnap] = await Promise.all([
+              tx.get(origRef),
+              tx.get(shareRef),
+            ]);
+
+            if (!shareSnap.exists()) {
+              return { removed: false, restored: 0 };
+            }
+            if (!origSnap.exists()) {
+              throw new Error('Original bill no longer exists.');
+            }
+            const liveOrig = origSnap.data() as Charge;
+            const liveShare = shareSnap.data() as Charge;
+            const cred = getChargeCreditApplied(liveShare);
+            const paid = getChargeAmountPaid(liveShare);
+            if (liveShare.status === 'pending_verification' || paid > cred + 0.02) {
+              throw new Error('Share has a payment or pending verification.');
+            }
+
+            const prevCount =
+              typeof liveOrig.splitCreatedCount === 'number' ? liveOrig.splitCreatedCount : 0;
+            if (prevCount <= 0) {
+              throw new Error('Split share counter is already zero; manual review required.');
+            }
+
+            if (cred > 0) {
+              const dedId =
+                liveShare.latestCreditDeductionId || buildCreditDeductionIdForNewCharge(shareId);
+              const revId = buildCreditReversalId(dedId);
+              const leaseRef = doc(db, 'leases', liveShare.leaseId);
+              const dedRef = doc(db, 'creditDeductions', dedId);
+              const revRef = doc(db, 'creditReversals', revId);
+              const [leaseSnap, dedSnap, revSnap] = await Promise.all([
+                tx.get(leaseRef),
+                tx.get(dedRef),
+                tx.get(revRef),
+              ]);
+              if (revSnap.exists()) {
+                throw new Error('Advance credit for this share was already reversed.');
+              }
+              if (!dedSnap.exists()) {
+                throw new Error('Matching credit deduction record was not found.');
+              }
+              if (!leaseSnap.exists()) {
+                throw new Error('Matching lease record was not found.');
+              }
+              const liveCredit = Math.max(
+                0,
+                roundMoney(Number((leaseSnap.data() as Lease).creditBalance || 0)),
+              );
+              tx.set(revRef, {
+                id: revId,
+                propertyId: liveShare.propertyId,
+                leaseId: liveShare.leaseId,
+                originalChargeId: charge.id,
+                shareChargeId: shareId,
+                creditDeductionId: dedId,
+                tenantUid: liveShare.tenantUid || '',
+                amount: cred,
+                currency: liveShare.currency,
+                reason: clampStr(
+                  `Cancelled unfinished equal split of ${charge.title}`,
+                  SCHEMA_LIMITS.notesMax,
+                ),
+                reversedDate,
+                reversedByUid: currentUser.uid,
+                reversedByName: currentUser.fullName,
+                createdAt: serverTimestamp(),
+              });
+              tx.update(leaseRef, {
+                creditBalance: roundMoney(liveCredit + cred),
+                lastCreditReversalId: revId,
+                updatedAt: serverTimestamp(),
+              });
+            }
+
+            tx.delete(shareRef);
+            tx.update(origRef, {
+              splitCreatedCount: prevCount - 1,
+              splitLastShareId: shareId,
+              updatedAt: serverTimestamp(),
+            });
+
+            return { removed: true, restored: cred };
+          });
+
+          if (txRes.removed) {
+            removedCount += 1;
+            restoredCredit = roundMoney(restoredCredit + txRes.restored);
+          }
+        } catch (err) {
+          failed.push({
+            label: fallbackLabel,
+            message: err instanceof Error ? err.message : 'Transaction failed.',
+          });
+        }
+      }
+
+      if (failed.length > 0) {
+        const names = failed.map((f) => f.label).join(', ');
+        setError(
+          `Split is locked in cancelling state (removed: ${removedCount}, credit restored: ${formatCurrency(restoredCredit, charge.currency)}). Failed for: ${names}. Click "Finish Cancelling Split" to retry.`,
+        );
+        setSaving(false);
+        return;
+      }
+
+      // Step 3: Unlock the original bill only once splitCreatedCount == 0
+      await runTransaction(db, async (tx) => {
+        const origRef = doc(db, 'charges', charge.id);
+        const origSnap = await tx.get(origRef);
+        if (!origSnap.exists()) return;
+        const liveOrig = origSnap.data() as Charge;
+        if (!liveOrig.splitPlanJson || !liveOrig.splitPlanJson.trim()) return;
+        const remainingCount =
+          typeof liveOrig.splitCreatedCount === 'number' ? liveOrig.splitCreatedCount : 0;
+        if (remainingCount !== 0) {
+          throw new Error(
+            `${remainingCount} share(s) still remain. Finish removing all shares before unlocking.`,
+          );
+        }
+        tx.update(origRef, {
+          splitPlanJson: '',
+          splitState: '',
+          splitAttemptId: '',
+          splitTotalShares: deleteField(),
+          splitCreatedCount: 0,
+          splitLastShareId: '',
+          updatedAt: serverTimestamp(),
+        });
+      });
+
+      setCancelConfirmOpen(false);
+      setCancelPreview(null);
+      setPersistedPlan(null);
+      setSplitState('');
+      if (onSplitCancelled) {
+        onSplitCancelled(removedCount, charge.title, restoredCredit);
+      }
+      onClose();
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('Missing or insufficient permissions')) {
+        handleFirestoreError(err, OperationType.UPDATE, `charges/${charge.id}`);
+      }
+      setError(err instanceof Error ? err.message : 'Could not finish cancelling split.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (creditRetry) {
       await handleRetryCredit();
+      return;
+    }
+    if (isCancelling) {
+      await handleCancelSplit();
       return;
     }
 
@@ -469,7 +777,11 @@ export const SplitBillModal: React.FC<SplitBillModalProps> = ({
         }
       } else {
         // Equal split mode across units/tenants with persisted splitPlanJson lock + 1 tx per share
+        const attemptId = activeLockedPlan
+          ? getAttemptIdForPlan(activeLockedPlan)
+          : generateSplitAttemptId();
         const plan: EqualSplitPlan = activeLockedPlan || {
+          attemptId,
           leaseIds: equalShares.map((s) => s.leaseId),
           amounts: equalShares.map((s) => s.amount),
           notifyTenants,
@@ -502,6 +814,10 @@ export const SplitBillModal: React.FC<SplitBillModalProps> = ({
             const liveOrig = origSnap.data() as Charge;
             assertOriginalSplittable(liveOrig);
 
+            if (liveOrig.splitState === 'cancelling') {
+              throw new Error('SPLIT_CANCELLING');
+            }
+
             const existingPlan = parseSplitPlan(liveOrig.splitPlanJson);
             if (existingPlan) {
               return existingPlan;
@@ -509,23 +825,31 @@ export const SplitBillModal: React.FC<SplitBillModalProps> = ({
 
             tx.update(origRef, {
               splitPlanJson: planJson,
+              splitAttemptId: attemptId || '',
+              splitState: 'splitting',
+              splitTotalShares: plan.leaseIds.length,
+              splitCreatedCount: 0,
+              splitLastShareId: '',
               updatedAt: serverTimestamp(),
             });
             return plan;
           });
           setPersistedPlan(lockedPlanResult);
+          setSplitState('splitting');
           setSelectedLeaseIds(lockedPlanResult.leaseIds);
           setNotifyTenants(lockedPlanResult.notifyTenants);
         }
 
         const activePlan = activeLockedPlan || plan;
+        const activeAttemptId = activePlan.attemptId || (charge.splitAttemptId ? charge.splitAttemptId : attemptId);
         const totalShares = activePlan.leaseIds.length;
         let createdCount = 0;
         let skippedExisting = 0;
         let totalCreditApplied = 0;
+        let sawCancelling = false;
         const failed: { label: string; message: string }[] = [];
 
-        // Step 2: Create each share in its own transaction with fixed split_ ID and splitFromChargeId lock
+        // Step 2: Create each share in its own transaction with fixed split_ ID (including attemptId) and splitFromChargeId lock
         for (let idx = 0; idx < activePlan.leaseIds.length; idx += 1) {
           const targetLeaseId = activePlan.leaseIds[idx];
           const shareAmount = activePlan.amounts[idx];
@@ -535,7 +859,7 @@ export const SplitBillModal: React.FC<SplitBillModalProps> = ({
             continue;
           }
 
-          const shareId = buildSplitShareChargeId(charge.id, targetLease.id);
+          const shareId = buildSplitShareChargeId(charge.id, targetLease.id, activeAttemptId);
           const days = getDaysUntilDue(charge.dueDate);
           const baseStatus: 'unpaid' | 'overdue' = days !== null && days < 0 ? 'overdue' : 'unpaid';
           const curr = targetLease.currency || charge.currency;
@@ -546,15 +870,40 @@ export const SplitBillModal: React.FC<SplitBillModalProps> = ({
 
           try {
             const txRes = await runTransaction(db, async (tx) => {
+              const origRef = doc(db, 'charges', charge.id);
               const shareRef = doc(db, 'charges', shareId);
               const leaseRef = doc(db, 'leases', targetLease.id);
-              const [shareSnap, leaseSnap] = await Promise.all([
+              const [origSnap, shareSnap, leaseSnap] = await Promise.all([
+                tx.get(origRef),
                 tx.get(shareRef),
                 tx.get(leaseRef),
               ]);
 
+              if (origSnap.exists()) {
+                const liveOrigCheck = origSnap.data() as Charge;
+                if (liveOrigCheck.splitState === 'cancelling') {
+                  throw new Error('SPLIT_CANCELLING');
+                }
+              }
+
               if (shareSnap.exists()) {
                 return { created: false, skipped: true, applied: 0 };
+              }
+
+              if (!origSnap.exists()) {
+                throw new Error('Original bill was already removed before this share was created.');
+              }
+              const liveOrig = origSnap.data() as Charge;
+              if (!liveOrig.splitPlanJson || !liveOrig.splitPlanJson.trim()) {
+                throw new Error('Original bill is missing its split lock.');
+              }
+              if (typeof liveOrig.splitTotalShares !== 'number') {
+                throw new Error('This split was started on an older app version without share tracking and cannot be resumed automatically.');
+              }
+              const prevCreatedCount =
+                typeof liveOrig.splitCreatedCount === 'number' ? liveOrig.splitCreatedCount : 0;
+              if (prevCreatedCount >= liveOrig.splitTotalShares) {
+                throw new Error('All planned shares have already been recorded on the original bill.');
               }
 
               const liveCredit = leaseSnap.exists()
@@ -593,6 +942,12 @@ export const SplitBillModal: React.FC<SplitBillModalProps> = ({
                 splitFromChargeId: charge.id,
                 createdByUid: currentUser.uid,
                 createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              });
+
+              tx.update(origRef, {
+                splitCreatedCount: prevCreatedCount + 1,
+                splitLastShareId: shareId,
                 updatedAt: serverTimestamp(),
               });
 
@@ -656,11 +1011,24 @@ export const SplitBillModal: React.FC<SplitBillModalProps> = ({
               totalCreditApplied = roundMoney(totalCreditApplied + txRes.applied);
             }
           } catch (err) {
+            if (err instanceof Error && err.message === 'SPLIT_CANCELLING') {
+              sawCancelling = true;
+              setSplitState('cancelling');
+              break;
+            }
             failed.push({
               label: `${targetLease.unitLabel} (${targetLease.tenantName})`,
               message: err instanceof Error ? err.message : 'Transaction failed.',
             });
           }
+        }
+
+        if (sawCancelling) {
+          setError(
+            'This split is being cancelled on another device. No new shares can be created. Click "Finish Cancelling Split" to finish unlocking the original bill.',
+          );
+          setSaving(false);
+          return;
         }
 
         if (failed.length > 0) {
@@ -679,6 +1047,18 @@ export const SplitBillModal: React.FC<SplitBillModalProps> = ({
           if (!origSnap.exists()) return;
           const liveOrig = origSnap.data() as Charge;
           assertOriginalSplittable(liveOrig);
+          if (liveOrig.splitState === 'cancelling') {
+            throw new Error('SPLIT_CANCELLING');
+          }
+          if (
+            typeof liveOrig.splitTotalShares !== 'number' ||
+            typeof liveOrig.splitCreatedCount !== 'number' ||
+            liveOrig.splitCreatedCount < liveOrig.splitTotalShares
+          ) {
+            throw new Error(
+              'The original bill cannot be removed yet because not all planned split shares have been recorded.',
+            );
+          }
           tx.delete(origRef);
         });
 
@@ -686,6 +1066,13 @@ export const SplitBillModal: React.FC<SplitBillModalProps> = ({
         onClose();
       }
     } catch (err) {
+      if (err instanceof Error && err.message === 'SPLIT_CANCELLING') {
+        setSplitState('cancelling');
+        setError(
+          'This split is being cancelled. New shares cannot be created. Click "Finish Cancelling Split" to unlock the original bill.',
+        );
+        return;
+      }
       if (err instanceof Error && err.message.includes('Missing or insufficient permissions')) {
         handleFirestoreError(err, OperationType.UPDATE, `charges/${charge.id}`);
       }
@@ -739,14 +1126,85 @@ export const SplitBillModal: React.FC<SplitBillModalProps> = ({
               </div>
             )}
 
-            {activeLockedPlan && (
+            {activeLockedPlan && isCancelling && (
+              <div className="rounded-xl bg-red-50 border border-red-200 px-3.5 py-3 text-xs text-red-900 flex items-start gap-2">
+                <XCircle className="w-4 h-4 text-[#B91C1C] shrink-0 mt-0.5" />
+                <span>
+                  <strong>Split cancellation in progress:</strong> no new shares can be created from any device.
+                  Finish cancelling to remove any remaining shares, restore applied advance credit, and unlock the original bill.
+                </span>
+              </div>
+            )}
+
+            {activeLockedPlan && !isCancelling && (
               <div className="rounded-xl bg-amber-50 border border-amber-200 px-3.5 py-3 text-xs text-amber-900 flex items-start gap-2">
                 <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
                 <span>
                   <strong>Original bill is still open:</strong> an equal split is already in progress.
                   Payments are blocked on both the original bill and its shares until every share finishes.
-                  Retrying uses the exact same tenants and amounts.
+                  Retrying uses the exact same tenants and amounts, or you can cancel the split.
                 </span>
+              </div>
+            )}
+
+            {activeLockedPlan && cancelConfirmOpen && !isCancelling && (
+              <div className="rounded-xl bg-red-50/80 border border-red-200 px-4 py-3.5 space-y-2.5 text-xs text-red-900">
+                <p className="font-semibold text-sm">Cancel Split &amp; Unlock Original Bill?</p>
+                {loadingCancelPreview ? (
+                  <p className="text-red-800">Checking existing shares and advance credit...</p>
+                ) : cancelPreview ? (
+                  <>
+                    {cancelPreview.blockedReason ? (
+                      <p className="font-medium text-red-800">{cancelPreview.blockedReason}</p>
+                    ) : (
+                      <>
+                        <p className="leading-relaxed">
+                          This marks the split as cancelling first (blocking new shares on all devices), removes{' '}
+                          <strong>{cancelPreview.existingShareCount}</strong> created{' '}
+                          {cancelPreview.existingShareCount === 1 ? 'share' : 'shares'}, restores{' '}
+                          <strong className="font-mono">
+                            {formatCurrency(cancelPreview.creditTotal, charge.currency)}
+                          </strong>{' '}
+                          in advance credit with a permanent audit record, and unlocks the original bill.
+                        </p>
+                        {cancelPreview.shareSummaries.length > 0 && (
+                          <div className="rounded-lg bg-white/80 border border-red-200/70 divide-y divide-red-100 max-h-36 overflow-y-auto">
+                            {cancelPreview.shareSummaries.map((s, idx) => (
+                              <div key={idx} className="px-3 py-2 flex items-center justify-between gap-2">
+                                <span className="truncate font-medium text-slate-900">
+                                  {s.unitLabel} · {s.tenantName}
+                                </span>
+                                <span className="font-mono text-[11px] text-slate-600 shrink-0">
+                                  {s.creditApplied > 0
+                                    ? `Restore ${formatCurrency(s.creditApplied, charge.currency)}`
+                                    : 'No credit'}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </>
+                    )}
+                    <div className="flex items-center justify-end gap-2 pt-1">
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => setCancelConfirmOpen(false)}
+                        className="min-h-[38px] px-3.5 rounded-lg border border-slate-200 bg-white text-slate-700 font-medium hover:bg-slate-50 cursor-pointer"
+                      >
+                        Keep Split
+                      </button>
+                      <button
+                        type="button"
+                        disabled={saving || !!cancelPreview.blockedReason}
+                        onClick={() => void handleCancelSplit()}
+                        className="min-h-[38px] px-3.5 rounded-lg bg-[#B91C1C] text-white font-medium hover:bg-red-800 disabled:opacity-60 cursor-pointer"
+                      >
+                        {saving ? 'Cancelling...' : 'Confirm Cancel Split'}
+                      </button>
+                    </div>
+                  </>
+                ) : null}
               </div>
             )}
 
@@ -992,24 +1450,40 @@ export const SplitBillModal: React.FC<SplitBillModalProps> = ({
             }}
             className="min-h-[44px] px-4 rounded-xl border border-slate-200 text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
           >
-            {creditRetry ? 'Close' : 'Cancel'}
+            {creditRetry ? 'Close' : activeLockedPlan ? 'Close' : 'Cancel'}
           </button>
+          {activeLockedPlan && !isCancelling && !cancelConfirmOpen && !creditRetry && (
+            <button
+              type="button"
+              disabled={saving || loadingCancelPreview}
+              onClick={() => void handleOpenCancelConfirm()}
+              className="min-h-[44px] px-4 rounded-xl border border-red-200 bg-red-50 text-sm font-medium text-[#B91C1C] hover:bg-red-100 disabled:opacity-60 cursor-pointer"
+            >
+              Cancel Split &amp; Unlock Bill
+            </button>
+          )}
           <button
             type="submit"
-            disabled={saving || (!creditRetry && !canModifyOriginal)}
-            className="min-h-[44px] px-5 rounded-xl bg-[#14532D] text-white text-sm font-medium hover:bg-[#166534] disabled:opacity-60 cursor-pointer"
+            disabled={saving || (!creditRetry && !isCancelling && !canModifyOriginal)}
+            className={`min-h-[44px] px-5 rounded-xl text-white text-sm font-medium disabled:opacity-60 cursor-pointer ${
+              isCancelling ? 'bg-[#B91C1C] hover:bg-red-800' : 'bg-[#14532D] hover:bg-[#166534]'
+            }`}
           >
             {saving
               ? creditRetry
                 ? 'Applying Credit...'
-                : 'Splitting...'
+                : isCancelling
+                  ? 'Cancelling Split...'
+                  : 'Splitting...'
               : creditRetry
                 ? 'Retry Applying Credit'
-                : activeLockedPlan
-                  ? `Retry Split (${activeLockedPlan.leaseIds.length} Units)`
-                  : mode === 'items'
-                    ? 'Replace with Split Bills'
-                    : `Split Across ${selectedLeaseIds.length} Units`}
+                : isCancelling
+                  ? 'Finish Cancelling Split'
+                  : activeLockedPlan
+                    ? `Retry Split (${activeLockedPlan.leaseIds.length} Units)`
+                    : mode === 'items'
+                      ? 'Replace with Split Bills'
+                      : `Split Across ${selectedLeaseIds.length} Units`}
           </button>
         </div>
       </form>

@@ -78,6 +78,7 @@
         "creditBalance": { "type": "number", "description": "Optional advance credit balance accumulated from accepted overpayments (default 0)" },
         "lastCreditPaymentId": { "type": "string", "maxLength": 128, "description": "Optional payment ID that last increased creditBalance in the same transaction" },
         "lastCreditDeductionId": { "type": "string", "maxLength": 128, "description": "Optional creditDeduction ID that last decreased creditBalance in the same transaction" },
+        "lastCreditReversalId": { "type": "string", "maxLength": 128, "description": "Optional creditReversal ID that last restored creditBalance during split cancellation" },
         "status": { "type": "string", "enum": ["active", "ended", "pending_link"] },
         "currency": { "type": "string", "minLength": 3, "maxLength": 3, "pattern": "^[A-Z]{3}$" },
         "createdByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
@@ -113,6 +114,11 @@
         "latestCreditDeductionId": { "type": "string", "maxLength": 128, "description": "Optional creditDeduction ID that last increased creditApplied in the same transaction" },
         "splitFromChargeId": { "type": "string", "maxLength": 128, "description": "Optional original charge ID for equal-split shares; blocks payment until original is deleted" },
         "splitPlanJson": { "type": "string", "maxLength": 4000, "description": "Optional JSON equal-split plan locking retries and blocking payments while split is incomplete" },
+        "splitAttemptId": { "type": "string", "maxLength": 64, "description": "Optional unique ID for the current equal-split attempt so a cancelled bill can be split again safely" },
+        "splitState": { "type": "string", "enum": ["", "splitting", "cancelling"], "description": "Optional equal-split lifecycle state; cancelling blocks new shares until all shares are removed" },
+        "splitTotalShares": { "type": "number", "description": "Optional total number of shares planned for an active equal split (2..200)" },
+        "splitCreatedCount": { "type": "number", "description": "Optional number of split share charges created atomically for an active equal split" },
+        "splitLastShareId": { "type": "string", "maxLength": 128, "description": "Optional ID of the share charge created when splitCreatedCount last incremented" },
         "createdByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -261,6 +267,28 @@
       },
       "required": ["id", "propertyId", "leaseId", "chargeId", "chargeTitle", "unitLabel", "tenantUid", "tenantName", "tenantEmail", "amount", "currency", "source", "appliedDate", "appliedByUid", "appliedByName", "createdAt"]
     },
+    "CreditReversal": {
+      "title": "CreditReversal",
+      "description": "Permanent, immutable ledger entry recording advance credit restored to a lease when an unfinished equal split is cancelled.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "propertyId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "leaseId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "originalChargeId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "shareChargeId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "creditDeductionId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "tenantUid": { "type": "string", "maxLength": 128 },
+        "amount": { "type": "number" },
+        "currency": { "type": "string", "minLength": 3, "maxLength": 3, "pattern": "^[A-Z]{3}$" },
+        "reason": { "type": "string", "minLength": 1, "maxLength": 400 },
+        "reversedDate": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "reversedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "reversedByName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "propertyId", "leaseId", "originalChargeId", "shareChargeId", "creditDeductionId", "tenantUid", "amount", "currency", "reason", "reversedDate", "reversedByUid", "reversedByName", "createdAt"]
+    },
     "PaymentReceipt": {
       "title": "PaymentReceipt",
       "description": "Permanent, immutable acknowledgment receipt snapshot created atomically when a payment is accepted or recorded manually.",
@@ -344,6 +372,10 @@
     "/creditDeductions/{deductionId}": {
       "schema": { "$ref": "#/entities/CreditDeduction" },
       "description": "Immutable ledger of advance credit deductions applied to charges for display in statements."
+    },
+    "/creditReversals/{reversalId}": {
+      "schema": { "$ref": "#/entities/CreditReversal" },
+      "description": "Permanent, immutable ledger of advance credit restored when cancelling an unfinished equal split."
     },
     "/receipts/{paymentId}": {
       "schema": { "$ref": "#/entities/PaymentReceipt" },

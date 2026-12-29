@@ -2314,6 +2314,16 @@ export default function App() {
               : '';
           showToast(`Split "${originalTitle}" into ${count} bills.${creditNote}`);
         }}
+        onSplitCancelled={(removedCount, originalTitle, restoredCredit) => {
+          bumpTotals();
+          const creditNote =
+            restoredCredit > 0
+              ? ` ${formatCurrency(restoredCredit, splittingCharge?.currency || 'PHP')} advance credit restored.`
+              : '';
+          showToast(
+            `Cancelled split for "${originalTitle}" (${removedCount} ${removedCount === 1 ? 'share' : 'shares'} removed).${creditNote}`,
+          );
+        }}
       />
 
       <DeleteChargeModal

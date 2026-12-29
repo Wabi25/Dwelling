@@ -20,6 +20,7 @@ import {
   Timestamp,
   collection,
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
   getDocs,
@@ -128,6 +129,45 @@ function makeCharge(overrides: Record<string, unknown> = {}) {
     createdByUid: 'owner_uid',
     createdAt: now,
     updatedAt: now,
+    ...overrides,
+  };
+}
+
+function receiptNumberFor(paymentId: string, year = 2026) {
+  const suffix = paymentId.startsWith('pay_') ? paymentId.slice(4) : paymentId;
+  return `RCP-${year}-${suffix.toUpperCase()}`;
+}
+
+function makeReceiptDoc(overrides: Record<string, unknown> = {}) {
+  const paymentId = String(overrides.paymentId ?? overrides.id ?? 'pay_a');
+  const year = Number(overrides.year ?? 2026);
+  return {
+    id: paymentId,
+    receiptNumber: receiptNumberFor(paymentId, year),
+    paymentId,
+    year,
+    chargeId: 'chg_a',
+    leaseId: 'lease_a',
+    propertyId: 'prop_a',
+    propertyName: 'Maplewood A',
+    unitLabel: 'Unit 101',
+    tenantUid: 'tenant_a',
+    tenantName: 'Tenant A',
+    billTitle: 'December 2026 Rent',
+    amount: 10000,
+    appliedAmount: 10000,
+    creditAdded: 0,
+    remainingBalance: 0,
+    currency: 'PHP',
+    method: 'bank_transfer',
+    referenceNumber: 'REF-1001',
+    paidDate: '2026-12-04',
+    issuedDate: '2026-12-27',
+    reviewedByUid: 'mgr_a',
+    reviewedByName: 'Manager A',
+    isManual: false,
+    notes: '',
+    createdAt: serverTimestamp(),
     ...overrides,
   };
 }
@@ -806,11 +846,13 @@ describe('Dwelling Phase 2 Security Rules', () => {
       }));
 
       // Staff accepts partial payment -> partially_paid
+      const rcp1 = receiptNumberFor('pay_part_1');
       const accept1 = writeBatch(mgrDb);
       accept1.update(doc(mgrDb, 'payments', 'pay_part_1'), {
         status: 'accepted',
         appliedAmount: 4000,
         creditAmount: 0,
+        receiptNumber: rcp1,
         reviewedByUid: 'mgr_a',
         reviewedByName: 'Manager A',
         rejectionReason: '',
@@ -823,6 +865,13 @@ describe('Dwelling Phase 2 Security Rules', () => {
         latestPaymentId: 'pay_part_1',
         updatedAt: serverTimestamp(),
       });
+      accept1.set(doc(mgrDb, 'receipts', 'pay_part_1'), makeReceiptDoc({
+        paymentId: 'pay_part_1',
+        amount: 4000,
+        appliedAmount: 4000,
+        creditAdded: 0,
+        remainingBalance: 6000,
+      }));
       await assertSucceeds(accept1.commit());
 
       // Manager cannot delete a partially_paid charge
@@ -843,11 +892,13 @@ describe('Dwelling Phase 2 Security Rules', () => {
       });
       await assertSucceeds(submit2.commit());
 
+      const rcp2 = receiptNumberFor('pay_part_2');
       const accept2 = writeBatch(mgrDb);
       accept2.update(doc(mgrDb, 'payments', 'pay_part_2'), {
         status: 'accepted',
         appliedAmount: 6000,
         creditAmount: 0,
+        receiptNumber: rcp2,
         reviewedByUid: 'mgr_a',
         reviewedByName: 'Manager A',
         rejectionReason: '',
@@ -860,6 +911,13 @@ describe('Dwelling Phase 2 Security Rules', () => {
         latestPaymentId: 'pay_part_2',
         updatedAt: serverTimestamp(),
       });
+      accept2.set(doc(mgrDb, 'receipts', 'pay_part_2'), makeReceiptDoc({
+        paymentId: 'pay_part_2',
+        amount: 6000,
+        appliedAmount: 6000,
+        creditAdded: 0,
+        remainingBalance: 0,
+      }));
       await assertSucceeds(accept2.commit());
     });
 
@@ -887,11 +945,13 @@ describe('Dwelling Phase 2 Security Rules', () => {
       }));
 
       // Staff accepts overpayment -> charge paid (balance 0), lease creditBalance updated to 2,000
+      const rcpOver = receiptNumberFor('pay_over_ok');
       const acceptOver = writeBatch(mgrDb);
       acceptOver.update(doc(mgrDb, 'payments', 'pay_over_ok'), {
         status: 'accepted',
         appliedAmount: 10000,
         creditAmount: 2000,
+        receiptNumber: rcpOver,
         reviewedByUid: 'mgr_a',
         reviewedByName: 'Manager A',
         rejectionReason: '',
@@ -909,6 +969,13 @@ describe('Dwelling Phase 2 Security Rules', () => {
         lastCreditPaymentId: 'pay_over_ok',
         updatedAt: serverTimestamp(),
       });
+      acceptOver.set(doc(mgrDb, 'receipts', 'pay_over_ok'), makeReceiptDoc({
+        paymentId: 'pay_over_ok',
+        amount: 12000,
+        appliedAmount: 10000,
+        creditAdded: 2000,
+        remainingBalance: 0,
+      }));
       await assertSucceeds(acceptOver.commit());
     });
 
@@ -916,12 +983,14 @@ describe('Dwelling Phase 2 Security Rules', () => {
       const mgrDb = testEnv.authenticatedContext('mgr_a', { email: 'mgra@example.com', email_verified: true }).firestore();
       const ownerDb = testEnv.authenticatedContext('owner_uid', { email: 'ronmangalindan25@gmail.com', email_verified: true }).firestore();
 
-      // Manager accepts the pending payment first (in lockstep with charge update)
+      // Manager accepts the pending payment first (in lockstep with charge update + receipt)
+      const rcpFirst = receiptNumberFor('pay_existing_a');
       const acceptFirst = writeBatch(mgrDb);
       acceptFirst.update(doc(mgrDb, 'payments', 'pay_existing_a'), {
         status: 'accepted',
         appliedAmount: 10000,
         creditAmount: 0,
+        receiptNumber: rcpFirst,
         reviewedByUid: 'mgr_a',
         reviewedByName: 'Manager A',
         rejectionReason: '',
@@ -934,6 +1003,13 @@ describe('Dwelling Phase 2 Security Rules', () => {
         latestPaymentId: 'pay_existing_a',
         updatedAt: serverTimestamp(),
       });
+      acceptFirst.set(doc(mgrDb, 'receipts', 'pay_existing_a'), makeReceiptDoc({
+        paymentId: 'pay_existing_a',
+        amount: 10000,
+        appliedAmount: 10000,
+        creditAdded: 0,
+        remainingBalance: 0,
+      }));
       await assertSucceeds(acceptFirst.commit());
 
       // Second staff review (owner) MUST be rejected because status is no longer pending
@@ -2239,6 +2315,7 @@ describe('Dwelling Phase 2 Security Rules', () => {
         amount: 12000,
         appliedAmount: 10000,
         creditAmount: 2000,
+        receiptNumber: receiptNumberFor('pay_deleted_with_rcp'),
         reviewedByUid: 'mgr_a',
         reviewedByName: 'Manager A',
         proofUrl: '',
@@ -2313,11 +2390,13 @@ describe('Dwelling Phase 2 Security Rules', () => {
       });
 
       // Accepting 6,000 on legacy bill missing `balance` settles it exactly (applied 6,000, credit 0)
+      const rcpLegacy1 = receiptNumberFor('pay_legacy_1');
       const acceptLegacy1 = writeBatch(mgrDb);
       acceptLegacy1.update(doc(mgrDb, 'payments', 'pay_legacy_1'), {
         status: 'accepted',
         appliedAmount: 6000,
         creditAmount: 0,
+        receiptNumber: rcpLegacy1,
         reviewedByUid: 'mgr_a',
         reviewedByName: 'Manager A',
         rejectionReason: '',
@@ -2330,14 +2409,24 @@ describe('Dwelling Phase 2 Security Rules', () => {
         latestPaymentId: 'pay_legacy_1',
         updatedAt: serverTimestamp(),
       });
+      acceptLegacy1.set(doc(mgrDb, 'receipts', 'pay_legacy_1'), makeReceiptDoc({
+        paymentId: 'pay_legacy_1',
+        chargeId: 'chg_legacy_nobal',
+        amount: 6000,
+        appliedAmount: 6000,
+        creditAdded: 0,
+        remainingBalance: 0,
+      }));
       await assertSucceeds(acceptLegacy1.commit());
 
       // Accepting 2,500 on legacy `paid` bill missing `balance`/`amountPaid` routes 100% to credit
+      const rcpLegacy2 = receiptNumberFor('pay_legacy_2');
       const acceptLegacy2 = writeBatch(mgrDb);
       acceptLegacy2.update(doc(mgrDb, 'payments', 'pay_legacy_2'), {
         status: 'accepted',
         appliedAmount: 0,
         creditAmount: 2500,
+        receiptNumber: rcpLegacy2,
         reviewedByUid: 'mgr_a',
         reviewedByName: 'Manager A',
         rejectionReason: '',
@@ -2355,6 +2444,14 @@ describe('Dwelling Phase 2 Security Rules', () => {
         lastCreditPaymentId: 'pay_legacy_2',
         updatedAt: serverTimestamp(),
       });
+      acceptLegacy2.set(doc(mgrDb, 'receipts', 'pay_legacy_2'), makeReceiptDoc({
+        paymentId: 'pay_legacy_2',
+        chargeId: 'chg_legacy_paid',
+        amount: 2500,
+        appliedAmount: 0,
+        creditAdded: 2500,
+        remainingBalance: 0,
+      }));
       await assertSucceeds(acceptLegacy2.commit());
     });
 
@@ -2390,11 +2487,13 @@ describe('Dwelling Phase 2 Security Rules', () => {
       });
 
       // Accept first pending payment -> bill becomes paid
+      const rcpDup1 = receiptNumberFor('pay_dup_1');
       const acceptFirst = writeBatch(mgrDb);
       acceptFirst.update(doc(mgrDb, 'payments', 'pay_dup_1'), {
         status: 'accepted',
         appliedAmount: 10000,
         creditAmount: 0,
+        receiptNumber: rcpDup1,
         reviewedByUid: 'mgr_a',
         reviewedByName: 'Manager A',
         rejectionReason: '',
@@ -2407,6 +2506,14 @@ describe('Dwelling Phase 2 Security Rules', () => {
         latestPaymentId: 'pay_dup_1',
         updatedAt: serverTimestamp(),
       });
+      acceptFirst.set(doc(mgrDb, 'receipts', 'pay_dup_1'), makeReceiptDoc({
+        paymentId: 'pay_dup_1',
+        chargeId: 'chg_two_pending',
+        amount: 10000,
+        appliedAmount: 10000,
+        creditAdded: 0,
+        remainingBalance: 0,
+      }));
       await assertSucceeds(acceptFirst.commit());
 
       // Rejecting second pending payment MUST keep status as 'paid' (not flip to 'rejected')
@@ -2445,19 +2552,137 @@ describe('Dwelling Phase 2 Security Rules', () => {
       await assertSucceeds(goodReject.commit());
     });
 
-    it('blocks payments on both original bill and split shares until the original bill is deleted', async () => {
+    it('requires a matching receipt when accepting a payment or creating a manual payment', async () => {
       const mgrDb = testEnv.authenticatedContext('mgr_a', { email: 'mgra@example.com', email_verified: true }).firestore();
-      const tenantDb = testEnv.authenticatedContext('tenant_a', { email: 'tenanta@example.com', email_verified: true }).firestore();
 
-      // Manager locks original bill with splitPlanJson (unpaid, 0 paid, 0 credit)
-      const planJson = JSON.stringify({ leaseIds: ['lease_a', 'lease_b'], amounts: [5000, 5000], notifyTenants: false });
+      // Denied: accepting pending payment with omitted receiptNumber
+      const acceptOmitted = writeBatch(mgrDb);
+      acceptOmitted.update(doc(mgrDb, 'payments', 'pay_existing_a'), {
+        status: 'accepted',
+        appliedAmount: 10000,
+        creditAmount: 0,
+        reviewedByUid: 'mgr_a',
+        reviewedByName: 'Manager A',
+        rejectionReason: '',
+        updatedAt: serverTimestamp(),
+      });
+      acceptOmitted.update(doc(mgrDb, 'charges', 'chg_a'), {
+        status: 'paid',
+        amountPaid: 10000,
+        balance: 0,
+        latestPaymentId: 'pay_existing_a',
+        updatedAt: serverTimestamp(),
+      });
+      await assertFails(acceptOmitted.commit());
+
+      // Denied: accepting pending payment with empty receiptNumber
+      const acceptEmpty = writeBatch(mgrDb);
+      acceptEmpty.update(doc(mgrDb, 'payments', 'pay_existing_a'), {
+        status: 'accepted',
+        appliedAmount: 10000,
+        creditAmount: 0,
+        receiptNumber: '',
+        reviewedByUid: 'mgr_a',
+        reviewedByName: 'Manager A',
+        rejectionReason: '',
+        updatedAt: serverTimestamp(),
+      });
+      acceptEmpty.update(doc(mgrDb, 'charges', 'chg_a'), {
+        status: 'paid',
+        amountPaid: 10000,
+        balance: 0,
+        latestPaymentId: 'pay_existing_a',
+        updatedAt: serverTimestamp(),
+      });
+      await assertFails(acceptEmpty.commit());
+
+      // Denied: creating a manual accepted payment with omitted receiptNumber
+      const manualOmitted = writeBatch(mgrDb);
+      manualOmitted.set(doc(mgrDb, 'payments', 'pay_manual_norcp'), makePayment({
+        id: 'pay_manual_norcp',
+        status: 'accepted',
+        amount: 10000,
+        appliedAmount: 10000,
+        creditAmount: 0,
+        reviewedByUid: 'mgr_a',
+        reviewedByName: 'Manager A',
+        proofUrl: '',
+        hasInlineProof: false,
+      }));
+      manualOmitted.update(doc(mgrDb, 'charges', 'chg_a'), {
+        status: 'paid',
+        amountPaid: 10000,
+        balance: 0,
+        latestPaymentId: 'pay_manual_norcp',
+        updatedAt: serverTimestamp(),
+      });
+      await assertFails(manualOmitted.commit());
+
+      // Denied: creating a manual accepted payment with empty receiptNumber
+      const manualEmpty = writeBatch(mgrDb);
+      manualEmpty.set(doc(mgrDb, 'payments', 'pay_manual_emptyrcp'), makePayment({
+        id: 'pay_manual_emptyrcp',
+        status: 'accepted',
+        amount: 10000,
+        appliedAmount: 10000,
+        creditAmount: 0,
+        receiptNumber: '',
+        reviewedByUid: 'mgr_a',
+        reviewedByName: 'Manager A',
+        proofUrl: '',
+        hasInlineProof: false,
+      }));
+      manualEmpty.update(doc(mgrDb, 'charges', 'chg_a'), {
+        status: 'paid',
+        amountPaid: 10000,
+        balance: 0,
+        latestPaymentId: 'pay_manual_emptyrcp',
+        updatedAt: serverTimestamp(),
+      });
+      await assertFails(manualEmpty.commit());
+    });
+
+    it('blocks unfinished-split deletion for all roles (except property deletion), blocks payments until split completes, and lets each tenant pay their share without reading the original bill', async () => {
+      const mgrDb = testEnv.authenticatedContext('mgr_a', { email: 'mgra@example.com', email_verified: true }).firestore();
+      const adminDb = testEnv.authenticatedContext('admin_uid', { email: 'admin@example.com', email_verified: true }).firestore();
+      const ownerDb = testEnv.authenticatedContext('owner_uid', { email: 'ronmangalindan25@gmail.com', email_verified: true }).firestore();
+      const tenantADb = testEnv.authenticatedContext('tenant_a', { email: 'tenanta@example.com', email_verified: true }).firestore();
+      const tenantBDb = testEnv.authenticatedContext('tenant_b', { email: 'tenantb@example.com', email_verified: true }).firestore();
+
+      // Seed a second lease on prop_a belonging to tenant_b so both shares belong to prop_a
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        await setDoc(doc(ctx.firestore(), 'leases', 'lease_a_tb'), makeLease({
+          id: 'lease_a_tb',
+          propertyId: 'prop_a',
+          unitLabel: 'Unit 102',
+          tenantUid: 'tenant_b',
+          tenantEmail: 'tenantb@example.com',
+          tenantName: 'Tenant B',
+          creditBalance: 0,
+        }));
+      });
+
+      // Manager locks original bill with splitPlanJson + share progress counters (0 of 2)
+      const planJson = JSON.stringify({ leaseIds: ['lease_a', 'lease_a_tb'], amounts: [5000, 5000], notifyTenants: false });
       await assertSucceeds(updateDoc(doc(mgrDb, 'charges', 'chg_a'), {
         splitPlanJson: planJson,
+        splitTotalShares: 2,
+        splitCreatedCount: 0,
+        splitLastShareId: '',
         updatedAt: serverTimestamp(),
       }));
 
+      // Denied: deleting unfinished split bill (single deleteDoc & multi-bill writeBatch) for manager, admin, AND owner
+      for (const db of [mgrDb, adminDb, ownerDb]) {
+        await assertFails(deleteDoc(doc(db, 'charges', 'chg_a')));
+        const multiDel = writeBatch(db);
+        multiDel.delete(doc(db, 'charges', 'chg_a'));
+        multiDel.delete(doc(db, 'charges', 'chg_b'));
+        await assertFails(multiDel.commit());
+      }
+
       // Denied: tenant proof on split-locked original bill
-      await assertFails(setDoc(doc(tenantDb, 'payments', 'pay_blocked_orig'), makePayment({
+      await assertFails(setDoc(doc(tenantADb, 'payments', 'pay_blocked_orig'), makePayment({
         id: 'pay_blocked_orig',
         chargeId: 'chg_a',
         amount: 10000,
@@ -2470,6 +2695,7 @@ describe('Dwelling Phase 2 Security Rules', () => {
         amount: 10000,
         appliedAmount: 10000,
         creditAmount: 0,
+        receiptNumber: receiptNumberFor('pay_manual_orig'),
         status: 'accepted',
         reviewedByUid: 'mgr_a',
         reviewedByName: 'Manager A',
@@ -2477,8 +2703,8 @@ describe('Dwelling Phase 2 Security Rules', () => {
         hasInlineProof: false,
       })));
 
-      // Manager creates share pointing back to chg_a
-      await assertSucceeds(setDoc(doc(mgrDb, 'charges', 'split_chg_a_lease_a'), {
+      // Denied: creating a share without incrementing splitCreatedCount on the original bill
+      await assertFails(setDoc(doc(mgrDb, 'charges', 'split_chg_a_lease_a'), {
         ...makeCharge({
           id: 'split_chg_a_lease_a',
           amount: 5000,
@@ -2491,20 +2717,159 @@ describe('Dwelling Phase 2 Security Rules', () => {
         updatedAt: serverTimestamp(),
       }));
 
-      // Denied: tenant proof on share while original bill still exists
-      await assertFails(setDoc(doc(tenantDb, 'payments', 'pay_blocked_share'), makePayment({
+      // Allowed: create share 1 atomically with orig splitCreatedCount 0 -> 1
+      await assertSucceeds(runTransaction(mgrDb, async (tx) => {
+        const origRef = doc(mgrDb, 'charges', 'chg_a');
+        const shareRef = doc(mgrDb, 'charges', 'split_chg_a_lease_a');
+        await tx.get(origRef);
+        tx.set(shareRef, {
+          ...makeCharge({
+            id: 'split_chg_a_lease_a',
+            leaseId: 'lease_a',
+            tenantUid: 'tenant_a',
+            tenantEmail: 'tenanta@example.com',
+            tenantName: 'Tenant A',
+            amount: 5000,
+            amountPaid: 0,
+            balance: 5000,
+            splitFromChargeId: 'chg_a',
+            createdByUid: 'mgr_a',
+          }),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        tx.update(origRef, {
+          splitCreatedCount: 1,
+          splitLastShareId: 'split_chg_a_lease_a',
+          updatedAt: serverTimestamp(),
+        });
+      }));
+
+      // Denied: tenant proof on share while original bill still exists (even after 1 share)
+      await assertFails(setDoc(doc(tenantADb, 'payments', 'pay_blocked_share'), makePayment({
         id: 'pay_blocked_share',
         chargeId: 'split_chg_a_lease_a',
         amount: 5000,
       })));
 
-      // Delete original bill -> share is now unlocked for payment!
+      // Denied: deleting original bill while splitCreatedCount (1) < splitTotalShares (2), even for owner
+      await assertFails(deleteDoc(doc(ownerDb, 'charges', 'chg_a')));
+
+      // Allowed: create share 2 for tenant_b atomically with orig splitCreatedCount 1 -> 2
+      await assertSucceeds(runTransaction(mgrDb, async (tx) => {
+        const origRef = doc(mgrDb, 'charges', 'chg_a');
+        const shareRef = doc(mgrDb, 'charges', 'split_chg_a_lease_a_tb');
+        await tx.get(origRef);
+        tx.set(shareRef, {
+          ...makeCharge({
+            id: 'split_chg_a_lease_a_tb',
+            leaseId: 'lease_a_tb',
+            unitLabel: 'Unit 102',
+            tenantUid: 'tenant_b',
+            tenantEmail: 'tenantb@example.com',
+            tenantName: 'Tenant B',
+            amount: 5000,
+            amountPaid: 0,
+            balance: 5000,
+            splitFromChargeId: 'chg_a',
+            createdByUid: 'mgr_a',
+          }),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        tx.update(origRef, {
+          splitCreatedCount: 2,
+          splitLastShareId: 'split_chg_a_lease_a_tb',
+          updatedAt: serverTimestamp(),
+        });
+      }));
+
+      // Allowed: delete original bill now that splitCreatedCount (2) == splitTotalShares (2)
       await assertSucceeds(deleteDoc(doc(mgrDb, 'charges', 'chg_a')));
-      await assertSucceeds(setDoc(doc(tenantDb, 'payments', 'pay_unlocked_share'), makePayment({
-        id: 'pay_unlocked_share',
-        chargeId: 'split_chg_a_lease_a',
-        amount: 5000,
-      })));
+
+      // Exact ProofUploadModal app flow for BOTH tenants:
+      // 1) Read ONLY own share (no read on deleted original chg_a)
+      // 2) Write payments + proofAssets + update own share status to pending_verification
+      for (const t of [
+        {
+          db: tenantADb,
+          uid: 'tenant_a',
+          shareId: 'split_chg_a_lease_a',
+          otherShareId: 'split_chg_a_lease_a_tb',
+          leaseId: 'lease_a',
+          payId: 'pay_share_ta',
+          unitLabel: 'Unit 101',
+          tenantName: 'Tenant A',
+        },
+        {
+          db: tenantBDb,
+          uid: 'tenant_b',
+          shareId: 'split_chg_a_lease_a_tb',
+          otherShareId: 'split_chg_a_lease_a',
+          leaseId: 'lease_a_tb',
+          payId: 'pay_share_tb',
+          unitLabel: 'Unit 102',
+          tenantName: 'Tenant B',
+        },
+      ]) {
+        // Isolation: cannot read deleted original bill or the other tenant's share
+        await assertFails(getDoc(doc(t.db, 'charges', 'chg_a')));
+        await assertFails(getDoc(doc(t.db, 'charges', t.otherShareId)));
+
+        // App flow: get own share -> writeBatch payment + proofAsset + charge status update
+        const ownSnap = await assertSucceeds(getDoc(doc(t.db, 'charges', t.shareId)));
+        assert.equal(ownSnap.exists(), true);
+
+        const batch = writeBatch(t.db);
+        batch.set(doc(t.db, 'payments', t.payId), makePayment({
+          id: t.payId,
+          chargeId: t.shareId,
+          leaseId: t.leaseId,
+          unitLabel: t.unitLabel,
+          tenantUid: t.uid,
+          tenantName: t.tenantName,
+          amount: 5000,
+          appliedAmount: 0,
+          creditAmount: 0,
+          hasInlineProof: true,
+        }));
+        batch.set(doc(t.db, 'proofAssets', t.payId), {
+          paymentId: t.payId,
+          tenantUid: t.uid,
+          propertyId: 'prop_a',
+          mimeType: 'image/jpeg',
+          dataUrl: TINY_DATA_URL,
+          createdAt: serverTimestamp(),
+        });
+        batch.update(doc(t.db, 'charges', t.shareId), {
+          status: 'pending_verification',
+          latestPaymentId: t.payId,
+          updatedAt: serverTimestamp(),
+        });
+        await assertSucceeds(batch.commit());
+      }
+
+      // Allowed: property deletion removes an unfinished splitPlanJson charge when deleted in the same final batch
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        await setDoc(doc(ctx.firestore(), 'charges', 'chg_prop_del_split'), makeCharge({
+          id: 'chg_prop_del_split',
+          propertyId: 'prop_b',
+          propertyName: 'Cedar B',
+          leaseId: 'lease_b',
+          tenantUid: 'tenant_b',
+          tenantEmail: 'tenantb@example.com',
+          tenantName: 'Tenant B',
+          splitPlanJson: planJson,
+          splitTotalShares: 2,
+          splitCreatedCount: 0,
+          splitLastShareId: '',
+        }));
+      });
+      await assertFails(deleteDoc(doc(ownerDb, 'charges', 'chg_prop_del_split')));
+      const delPropBatch = writeBatch(ownerDb);
+      delPropBatch.delete(doc(ownerDb, 'charges', 'chg_prop_del_split'));
+      delPropBatch.delete(doc(ownerDb, 'properties', 'prop_b'));
+      await assertSucceeds(delPropBatch.commit());
 
       // Denied: setting splitPlanJson on a bill with amountPaid > 0
       await testEnv.withSecurityRulesDisabled(async (ctx) => {
@@ -2518,6 +2883,9 @@ describe('Dwelling Phase 2 Security Rules', () => {
       });
       await assertFails(updateDoc(doc(mgrDb, 'charges', 'chg_paid_nosplit'), {
         splitPlanJson: planJson,
+        splitTotalShares: 2,
+        splitCreatedCount: 0,
+        splitLastShareId: '',
         updatedAt: serverTimestamp(),
       }));
     });
@@ -2629,7 +2997,7 @@ describe('Dwelling Phase 2 Security Rules', () => {
       }));
       assert.equal(retryCreated, false);
 
-      // Equal split across all 20 tenants using fixed split_ IDs, then delete original
+      // Equal split across all 20 tenants using fixed split_ IDs + split progress counters, then delete original
       const planJson = JSON.stringify({
         leaseIds,
         amounts: leaseIds.map(() => 500),
@@ -2637,14 +3005,19 @@ describe('Dwelling Phase 2 Security Rules', () => {
       });
       await assertSucceeds(updateDoc(doc(mgrDb, 'charges', 'chg_a'), {
         splitPlanJson: planJson,
+        splitTotalShares: leaseIds.length,
+        splitCreatedCount: 0,
+        splitLastShareId: '',
         updatedAt: serverTimestamp(),
       }));
       for (const lid of leaseIds) {
         const shareId = `split_chg_a_${lid}`;
         await assertSucceeds(runTransaction(mgrDb, async (tx) => {
+          const origRef = doc(mgrDb, 'charges', 'chg_a');
           const shareRef = doc(mgrDb, 'charges', shareId);
-          const snap = await tx.get(shareRef);
+          const [origSnap, snap] = await Promise.all([tx.get(origRef), tx.get(shareRef)]);
           if (snap.exists()) return;
+          const prevCount = Number(origSnap.data()?.splitCreatedCount ?? 0);
           tx.set(shareRef, {
             ...makeCharge({
               id: shareId,
@@ -2658,9 +3031,370 @@ describe('Dwelling Phase 2 Security Rules', () => {
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
+          tx.update(origRef, {
+            splitCreatedCount: prevCount + 1,
+            splitLastShareId: shareId,
+            updatedAt: serverTimestamp(),
+          });
         }));
       }
       await assertSucceeds(deleteDoc(doc(mgrDb, 'charges', 'chg_a')));
+    });
+
+    it('supports cancelling an unfinished split with credit reversal, retries half-finished cancels, allows re-splitting with a new attempt ID, and blocks share deletion outside cancel and double reversals', async () => {
+      const mgrDb = testEnv.authenticatedContext('mgr_a', { email: 'mgra@example.com', email_verified: true }).firestore();
+      const adminDb = testEnv.authenticatedContext('admin_uid', { email: 'admin@example.com', email_verified: true }).firestore();
+      const ownerDb = testEnv.authenticatedContext('owner_uid', { email: 'ronmangalindan25@gmail.com', email_verified: true }).firestore();
+      const tenantADb = testEnv.authenticatedContext('tenant_a', { email: 'tenanta@example.com', email_verified: true }).firestore();
+
+      // Seed lease_a with 1000 credit and a second lease lease_a2 on prop_a with 2000 credit
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        const db = ctx.firestore();
+        await updateDoc(doc(db, 'leases', 'lease_a'), { creditBalance: 1000 });
+        await setDoc(doc(db, 'leases', 'lease_a2'), makeLease({
+          id: 'lease_a2',
+          propertyId: 'prop_a',
+          unitLabel: 'Unit 102',
+          tenantUid: 'tenant_b',
+          tenantEmail: 'tenantb@example.com',
+          tenantName: 'Tenant B',
+          creditBalance: 2000,
+        }));
+      });
+
+      // Attempt 1: lock chg_a with splitAttemptId 'a_try1'
+      const attempt1 = 'a_try1';
+      const plan1Json = JSON.stringify({
+        attemptId: attempt1,
+        leaseIds: ['lease_a', 'lease_a2'],
+        amounts: [5000, 5000],
+        notifyTenants: false,
+      });
+      await assertSucceeds(updateDoc(doc(mgrDb, 'charges', 'chg_a'), {
+        splitPlanJson: plan1Json,
+        splitAttemptId: attempt1,
+        splitState: 'splitting',
+        splitTotalShares: 2,
+        splitCreatedCount: 0,
+        splitLastShareId: '',
+        updatedAt: serverTimestamp(),
+      }));
+
+      const share1A = `split_chg_a_${attempt1}_lease_a`;
+      const share1B = `split_chg_a_${attempt1}_lease_a2`;
+      const ded1A = `cr_${share1A}`;
+      const ded1B = `cr_${share1B}`;
+      const rev1A = `rev_${ded1A}`;
+      const rev1B = `rev_${ded1B}`;
+
+      // Create both attempt-1 shares with auto_split_bill credit deductions
+      const createShareWithCredit = async (
+        origId: string,
+        shareId: string,
+        leaseId: string,
+        tenantUid: string,
+        unitLabel: string,
+        creditToApply: number,
+        expectedPrevCredit: number,
+        expectedPrevCount: number,
+      ) => {
+        const dedId = `cr_${shareId}`;
+        await assertSucceeds(runTransaction(mgrDb, async (tx) => {
+          const origRef = doc(mgrDb, 'charges', origId);
+          const shareRef = doc(mgrDb, 'charges', shareId);
+          const leaseRef = doc(mgrDb, 'leases', leaseId);
+          await Promise.all([tx.get(origRef), tx.get(leaseRef)]);
+          tx.set(shareRef, {
+            ...makeCharge({
+              id: shareId,
+              leaseId,
+              tenantUid,
+              unitLabel,
+              amount: 5000,
+              amountPaid: creditToApply,
+              balance: 5000 - creditToApply,
+              creditApplied: creditToApply,
+              status: creditToApply >= 5000 ? 'paid' : creditToApply > 0 ? 'partially_paid' : 'unpaid',
+              latestCreditDeductionId: dedId,
+              splitFromChargeId: origId,
+              createdByUid: 'mgr_a',
+            }),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          tx.set(doc(mgrDb, 'creditDeductions', dedId), {
+            id: dedId,
+            propertyId: 'prop_a',
+            leaseId,
+            chargeId: shareId,
+            chargeTitle: 'December 2026 Rent (Split)',
+            unitLabel,
+            tenantUid,
+            tenantName: 'Tenant',
+            tenantEmail: 'tenanta@example.com',
+            amount: creditToApply,
+            currency: 'PHP',
+            source: 'auto_split_bill',
+            appliedDate: '2026-12-29',
+            appliedByUid: 'mgr_a',
+            appliedByName: 'Manager A',
+            createdAt: serverTimestamp(),
+          });
+          tx.update(leaseRef, {
+            creditBalance: expectedPrevCredit - creditToApply,
+            lastCreditDeductionId: dedId,
+            updatedAt: serverTimestamp(),
+          });
+          tx.update(origRef, {
+            splitCreatedCount: expectedPrevCount + 1,
+            splitLastShareId: shareId,
+            updatedAt: serverTimestamp(),
+          });
+        }));
+      };
+
+      await createShareWithCredit('chg_a', share1A, 'lease_a', 'tenant_a', 'Unit 101', 1000, 1000, 0);
+      await createShareWithCredit('chg_a', share1B, 'lease_a2', 'tenant_b', 'Unit 102', 2000, 2000, 1);
+
+      // Denied: deleting a share while original is in 'splitting' state (for manager, admin, AND owner)
+      for (const db of [mgrDb, adminDb, ownerDb]) {
+        await assertFails(deleteDoc(doc(db, 'charges', share1A)));
+      }
+
+      // Transition original to 'cancelling'
+      await assertSucceeds(updateDoc(doc(mgrDb, 'charges', 'chg_a'), {
+        splitState: 'cancelling',
+        updatedAt: serverTimestamp(),
+      }));
+
+      // Denied: reverting splitState back to 'splitting'
+      await assertFails(updateDoc(doc(mgrDb, 'charges', 'chg_a'), {
+        splitState: 'splitting',
+        updatedAt: serverTimestamp(),
+      }));
+
+      // Denied: creating a new share while original is 'cancelling'
+      await assertFails(runTransaction(mgrDb, async (tx) => {
+        const origRef = doc(mgrDb, 'charges', 'chg_a');
+        const extraId = `split_chg_a_${attempt1}_extra`;
+        await tx.get(origRef);
+        tx.set(doc(mgrDb, 'charges', extraId), {
+          ...makeCharge({
+            id: extraId,
+            leaseId: 'lease_a',
+            amount: 5000,
+            amountPaid: 0,
+            balance: 5000,
+            splitFromChargeId: 'chg_a',
+            createdByUid: 'mgr_a',
+          }),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        tx.update(origRef, {
+          splitCreatedCount: 3,
+          splitLastShareId: extraId,
+          updatedAt: serverTimestamp(),
+        });
+      }));
+
+      // Denied: deleting share during 'cancelling' without decrementing splitCreatedCount (even for owner)
+      for (const db of [mgrDb, adminDb, ownerDb]) {
+        await assertFails(deleteDoc(doc(db, 'charges', share1A)));
+      }
+
+      // Denied: deleting share during 'cancelling' WITH decrement but WITHOUT reversing applied credit
+      await assertFails(runTransaction(mgrDb, async (tx) => {
+        const origRef = doc(mgrDb, 'charges', 'chg_a');
+        const shareRef = doc(mgrDb, 'charges', share1A);
+        await Promise.all([tx.get(origRef), tx.get(shareRef)]);
+        tx.delete(shareRef);
+        tx.update(origRef, {
+          splitCreatedCount: 1,
+          splitLastShareId: share1A,
+          updatedAt: serverTimestamp(),
+        });
+      }));
+
+      // Half-finished cancel: remove share1A with credit reversal (count 2 -> 1, lease_a credit 0 -> 1000)
+      await assertSucceeds(runTransaction(mgrDb, async (tx) => {
+        const origRef = doc(mgrDb, 'charges', 'chg_a');
+        const shareRef = doc(mgrDb, 'charges', share1A);
+        const leaseRef = doc(mgrDb, 'leases', 'lease_a');
+        await Promise.all([tx.get(origRef), tx.get(shareRef), tx.get(leaseRef)]);
+        tx.set(doc(mgrDb, 'creditReversals', rev1A), {
+          id: rev1A,
+          propertyId: 'prop_a',
+          leaseId: 'lease_a',
+          originalChargeId: 'chg_a',
+          shareChargeId: share1A,
+          creditDeductionId: ded1A,
+          tenantUid: 'tenant_a',
+          amount: 1000,
+          currency: 'PHP',
+          reason: 'Cancelled unfinished equal split',
+          reversedDate: '2026-12-29',
+          reversedByUid: 'mgr_a',
+          reversedByName: 'Manager A',
+          createdAt: serverTimestamp(),
+        });
+        tx.update(leaseRef, {
+          creditBalance: 1000,
+          lastCreditReversalId: rev1A,
+          updatedAt: serverTimestamp(),
+        });
+        tx.delete(shareRef);
+        tx.update(origRef, {
+          splitCreatedCount: 1,
+          splitLastShareId: share1A,
+          updatedAt: serverTimestamp(),
+        });
+      }));
+
+      // Tenant A can read their own reversal record; reversal is immutable (cannot update/delete)
+      await assertSucceeds(getDoc(doc(tenantADb, 'creditReversals', rev1A)));
+      await assertFails(updateDoc(doc(ownerDb, 'creditReversals', rev1A), { reason: 'tampered' }));
+      await assertFails(deleteDoc(doc(ownerDb, 'creditReversals', rev1A)));
+
+      // Denied: unlocking original bill while splitCreatedCount is still 1 (half-finished cancel)
+      await assertFails(updateDoc(doc(mgrDb, 'charges', 'chg_a'), {
+        splitPlanJson: '',
+        splitState: '',
+        splitAttemptId: '',
+        splitTotalShares: deleteField(),
+        splitCreatedCount: 0,
+        splitLastShareId: '',
+        updatedAt: serverTimestamp(),
+      }));
+
+      // Denied: reversing the same deduction (ded1A / rev1A) a second time
+      await assertFails(setDoc(doc(mgrDb, 'creditReversals', rev1A), {
+        id: rev1A,
+        propertyId: 'prop_a',
+        leaseId: 'lease_a',
+        originalChargeId: 'chg_a',
+        shareChargeId: share1A,
+        creditDeductionId: ded1A,
+        tenantUid: 'tenant_a',
+        amount: 1000,
+        currency: 'PHP',
+        reason: 'Double reversal attempt',
+        reversedDate: '2026-12-29',
+        reversedByUid: 'mgr_a',
+        reversedByName: 'Manager A',
+        createdAt: serverTimestamp(),
+      }));
+      await assertFails(updateDoc(doc(ownerDb, 'leases', 'lease_a'), {
+        creditBalance: 2000,
+        lastCreditReversalId: rev1A,
+        updatedAt: serverTimestamp(),
+      }));
+
+      // Retry cancel finishes share1B (skips missing share1A, restores lease_a2 credit 0 -> 2000, count 1 -> 0)
+      await assertSucceeds(runTransaction(mgrDb, async (tx) => {
+        const origRef = doc(mgrDb, 'charges', 'chg_a');
+        const shareRef = doc(mgrDb, 'charges', share1B);
+        const leaseRef = doc(mgrDb, 'leases', 'lease_a2');
+        await Promise.all([tx.get(origRef), tx.get(shareRef), tx.get(leaseRef)]);
+        tx.set(doc(mgrDb, 'creditReversals', rev1B), {
+          id: rev1B,
+          propertyId: 'prop_a',
+          leaseId: 'lease_a2',
+          originalChargeId: 'chg_a',
+          shareChargeId: share1B,
+          creditDeductionId: ded1B,
+          tenantUid: 'tenant_b',
+          amount: 2000,
+          currency: 'PHP',
+          reason: 'Cancelled unfinished equal split',
+          reversedDate: '2026-12-29',
+          reversedByUid: 'mgr_a',
+          reversedByName: 'Manager A',
+          createdAt: serverTimestamp(),
+        });
+        tx.update(leaseRef, {
+          creditBalance: 2000,
+          lastCreditReversalId: rev1B,
+          updatedAt: serverTimestamp(),
+        });
+        tx.delete(shareRef);
+        tx.update(origRef, {
+          splitCreatedCount: 0,
+          splitLastShareId: share1B,
+          updatedAt: serverTimestamp(),
+        });
+      }));
+
+      // Unlock original bill now that splitCreatedCount == 0
+      await assertSucceeds(updateDoc(doc(mgrDb, 'charges', 'chg_a'), {
+        splitPlanJson: '',
+        splitState: '',
+        splitAttemptId: '',
+        splitTotalShares: deleteField(),
+        splitCreatedCount: 0,
+        splitLastShareId: '',
+        updatedAt: serverTimestamp(),
+      }));
+
+      // Split again (Attempt 2) with a brand-new attemptId and credit -> succeeds cleanly!
+      const attempt2 = 'a_try2';
+      const plan2Json = JSON.stringify({
+        attemptId: attempt2,
+        leaseIds: ['lease_a', 'lease_a2'],
+        amounts: [5000, 5000],
+        notifyTenants: false,
+      });
+      await assertSucceeds(updateDoc(doc(mgrDb, 'charges', 'chg_a'), {
+        splitPlanJson: plan2Json,
+        splitAttemptId: attempt2,
+        splitState: 'splitting',
+        splitTotalShares: 2,
+        splitCreatedCount: 0,
+        splitLastShareId: '',
+        updatedAt: serverTimestamp(),
+      }));
+      const share2A = `split_chg_a_${attempt2}_lease_a`;
+      const share2B = `split_chg_a_${attempt2}_lease_a2`;
+      await createShareWithCredit('chg_a', share2A, 'lease_a', 'tenant_a', 'Unit 101', 1000, 1000, 0);
+      await createShareWithCredit('chg_a', share2B, 'lease_a2', 'tenant_b', 'Unit 102', 2000, 2000, 1);
+      await assertSucceeds(deleteDoc(doc(mgrDb, 'charges', 'chg_a')));
+
+      // Property deletion with unfinished split original + its share in the SAME final batch succeeds!
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        const db = ctx.firestore();
+        await setDoc(doc(db, 'charges', 'chg_pb_orig'), makeCharge({
+          id: 'chg_pb_orig',
+          propertyId: 'prop_b',
+          propertyName: 'Cedar B',
+          leaseId: 'lease_b',
+          tenantUid: 'tenant_b',
+          tenantEmail: 'tenantb@example.com',
+          tenantName: 'Tenant B',
+          splitPlanJson: plan2Json,
+          splitAttemptId: attempt2,
+          splitState: 'splitting',
+          splitTotalShares: 2,
+          splitCreatedCount: 1,
+          splitLastShareId: 'split_chg_pb_orig_a_try2_lease_b',
+        }));
+        await setDoc(doc(db, 'charges', 'split_chg_pb_orig_a_try2_lease_b'), makeCharge({
+          id: 'split_chg_pb_orig_a_try2_lease_b',
+          propertyId: 'prop_b',
+          propertyName: 'Cedar B',
+          leaseId: 'lease_b',
+          tenantUid: 'tenant_b',
+          tenantEmail: 'tenantb@example.com',
+          tenantName: 'Tenant B',
+          amount: 5000,
+          splitFromChargeId: 'chg_pb_orig',
+        }));
+      });
+      await assertFails(deleteDoc(doc(ownerDb, 'charges', 'split_chg_pb_orig_a_try2_lease_b')));
+      const delPropBatch = writeBatch(ownerDb);
+      delPropBatch.delete(doc(ownerDb, 'charges', 'chg_pb_orig'));
+      delPropBatch.delete(doc(ownerDb, 'charges', 'split_chg_pb_orig_a_try2_lease_b'));
+      delPropBatch.delete(doc(ownerDb, 'properties', 'prop_b'));
+      await assertSucceeds(delPropBatch.commit());
     });
   });
 });
