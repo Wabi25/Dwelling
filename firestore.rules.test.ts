@@ -3396,5 +3396,471 @@ describe('Dwelling Phase 2 Security Rules', () => {
       delPropBatch.delete(doc(ownerDb, 'properties', 'prop_b'));
       await assertSucceeds(delPropBatch.commit());
     });
+
+    it('blocks non-overpayment lease credit bumps, two payments/deductions against one balance change, unrelated pairings, and old pending proof reuse', async () => {
+      const mgrDb = testEnv.authenticatedContext('mgr_a', { email: 'mgra@example.com', email_verified: true }).firestore();
+      const tenantDb = testEnv.authenticatedContext('tenant_a', { email: 'tenanta@example.com', email_verified: true }).firestore();
+
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        const db = ctx.firestore();
+        await setDoc(doc(db, 'leases', 'lease_a2'), makeLease({
+          id: 'lease_a2',
+          propertyId: 'prop_a',
+          unitLabel: 'Unit 102',
+          tenantUid: 'tenant_b',
+          tenantEmail: 'tenantb@example.com',
+          tenantName: 'Tenant B',
+          creditBalance: 2000,
+        }));
+        await updateDoc(doc(db, 'leases', 'lease_a'), { creditBalance: 2000 });
+        await setDoc(doc(db, 'charges', 'chg_neg_nonover'), makeCharge({ id: 'chg_neg_nonover', amount: 10000, amountPaid: 0, balance: 10000 }));
+        await setDoc(doc(db, 'payments', 'pay_neg_nonover'), makePayment({
+          id: 'pay_neg_nonover',
+          chargeId: 'chg_neg_nonover',
+          amount: 10000,
+          status: 'pending',
+          createdAt: Timestamp.now(),
+          updatedAt: Timestamp.now(),
+        }));
+        await setDoc(doc(db, 'charges', 'chg_neg_two_a'), makeCharge({ id: 'chg_neg_two_a', amount: 1000, amountPaid: 0, balance: 1000 }));
+        await setDoc(doc(db, 'charges', 'chg_neg_two_b'), makeCharge({ id: 'chg_neg_two_b', amount: 1000, amountPaid: 0, balance: 1000 }));
+        await setDoc(doc(db, 'payments', 'pay_neg_pair_1'), makePayment({
+          id: 'pay_neg_pair_1',
+          chargeId: 'chg_neg_two_a',
+          amount: 1500,
+          status: 'pending',
+          createdAt: Timestamp.now(),
+          updatedAt: Timestamp.now(),
+        }));
+        await setDoc(doc(db, 'payments', 'pay_neg_pair_2'), makePayment({
+          id: 'pay_neg_pair_2',
+          chargeId: 'chg_neg_two_b',
+          amount: 1500,
+          status: 'pending',
+          createdAt: Timestamp.now(),
+          updatedAt: Timestamp.now(),
+        }));
+        await setDoc(doc(db, 'charges', 'chg_neg_two_pay'), makeCharge({ id: 'chg_neg_two_pay', amount: 10000, amountPaid: 0, balance: 10000 }));
+        await setDoc(doc(db, 'payments', 'pay_neg_chg_1'), makePayment({
+          id: 'pay_neg_chg_1',
+          chargeId: 'chg_neg_two_pay',
+          amount: 3000,
+          status: 'pending',
+          createdAt: Timestamp.now(),
+          updatedAt: Timestamp.now(),
+        }));
+        await setDoc(doc(db, 'payments', 'pay_neg_chg_2'), makePayment({
+          id: 'pay_neg_chg_2',
+          chargeId: 'chg_neg_two_pay',
+          amount: 3000,
+          status: 'pending',
+          createdAt: Timestamp.now(),
+          updatedAt: Timestamp.now(),
+        }));
+        await setDoc(doc(db, 'charges', 'chg_neg_ded_1'), makeCharge({ id: 'chg_neg_ded_1', amount: 1000, amountPaid: 0, balance: 1000 }));
+        await setDoc(doc(db, 'charges', 'chg_neg_ded_2'), makeCharge({ id: 'chg_neg_ded_2', amount: 1000, amountPaid: 0, balance: 1000 }));
+        await setDoc(doc(db, 'charges', 'chg_neg_unrel_a'), makeCharge({ id: 'chg_neg_unrel_a', amount: 5000, amountPaid: 0, balance: 5000 }));
+        await setDoc(doc(db, 'charges', 'chg_neg_unrel_b'), makeCharge({ id: 'chg_neg_unrel_b', amount: 5000, amountPaid: 0, balance: 5000 }));
+        await setDoc(doc(db, 'payments', 'pay_neg_unrel_a'), makePayment({
+          id: 'pay_neg_unrel_a',
+          chargeId: 'chg_neg_unrel_a',
+          amount: 6000,
+          status: 'pending',
+          createdAt: Timestamp.now(),
+          updatedAt: Timestamp.now(),
+        }));
+        await setDoc(doc(db, 'charges', 'chg_neg_pending'), makeCharge({ id: 'chg_neg_pending', amount: 5000, amountPaid: 0, balance: 5000 }));
+        await setDoc(doc(db, 'payments', 'pay_neg_old_pending'), makePayment({
+          id: 'pay_neg_old_pending',
+          chargeId: 'chg_neg_pending',
+          amount: 5000,
+          status: 'pending',
+          createdAt: Timestamp.now(),
+          updatedAt: Timestamp.now(),
+        }));
+      });
+
+      // 1) Denied: accept a non-overpayment (creditAmount: 0) while raising lease creditBalance
+      const nonOverBatch = writeBatch(mgrDb);
+      nonOverBatch.update(doc(mgrDb, 'payments', 'pay_neg_nonover'), {
+        status: 'accepted',
+        appliedAmount: 10000,
+        creditAmount: 0,
+        receiptNumber: receiptNumberFor('pay_neg_nonover'),
+        reviewedByUid: 'mgr_a',
+        reviewedByName: 'Manager A',
+        rejectionReason: '',
+        updatedAt: serverTimestamp(),
+      });
+      nonOverBatch.update(doc(mgrDb, 'charges', 'chg_neg_nonover'), {
+        status: 'paid',
+        amountPaid: 10000,
+        balance: 0,
+        latestPaymentId: 'pay_neg_nonover',
+        updatedAt: serverTimestamp(),
+      });
+      nonOverBatch.set(doc(mgrDb, 'receipts', 'pay_neg_nonover'), makeReceiptDoc({
+        paymentId: 'pay_neg_nonover',
+        chargeId: 'chg_neg_nonover',
+        amount: 10000,
+        appliedAmount: 10000,
+        creditAdded: 0,
+        remainingBalance: 0,
+      }));
+      nonOverBatch.update(doc(mgrDb, 'leases', 'lease_a'), {
+        creditBalance: 4000,
+        lastCreditPaymentId: 'pay_neg_nonover',
+        updatedAt: serverTimestamp(),
+      });
+      await assertFails(nonOverBatch.commit());
+
+      // 1b) Denied: manual non-overpayment create while raising lease creditBalance
+      const manualNonOverBatch = writeBatch(mgrDb);
+      manualNonOverBatch.set(doc(mgrDb, 'payments', 'pay_neg_man_nonover'), makePayment({
+        id: 'pay_neg_man_nonover',
+        chargeId: 'chg_neg_nonover',
+        amount: 10000,
+        appliedAmount: 10000,
+        creditAmount: 0,
+        status: 'accepted',
+        reviewedByUid: 'mgr_a',
+        reviewedByName: 'Manager A',
+        receiptNumber: receiptNumberFor('pay_neg_man_nonover'),
+      }));
+      manualNonOverBatch.update(doc(mgrDb, 'charges', 'chg_neg_nonover'), {
+        status: 'paid',
+        amountPaid: 10000,
+        balance: 0,
+        latestPaymentId: 'pay_neg_man_nonover',
+        updatedAt: serverTimestamp(),
+      });
+      manualNonOverBatch.set(doc(mgrDb, 'receipts', 'pay_neg_man_nonover'), makeReceiptDoc({
+        paymentId: 'pay_neg_man_nonover',
+        chargeId: 'chg_neg_nonover',
+        amount: 10000,
+        appliedAmount: 10000,
+        creditAdded: 0,
+        remainingBalance: 0,
+        isManual: true,
+      }));
+      manualNonOverBatch.update(doc(mgrDb, 'leases', 'lease_a'), {
+        creditBalance: 3000,
+        lastCreditPaymentId: 'pay_neg_man_nonover',
+        updatedAt: serverTimestamp(),
+      });
+      await assertFails(manualNonOverBatch.commit());
+
+      // 2a) Denied: two overpayments against one lease creditBalance increase
+      const twoPayLeaseBatch = writeBatch(mgrDb);
+      twoPayLeaseBatch.update(doc(mgrDb, 'payments', 'pay_neg_pair_1'), {
+        status: 'accepted',
+        appliedAmount: 1000,
+        creditAmount: 500,
+        receiptNumber: receiptNumberFor('pay_neg_pair_1'),
+        reviewedByUid: 'mgr_a',
+        reviewedByName: 'Manager A',
+        rejectionReason: '',
+        updatedAt: serverTimestamp(),
+      });
+      twoPayLeaseBatch.update(doc(mgrDb, 'charges', 'chg_neg_two_a'), {
+        status: 'paid',
+        amountPaid: 1000,
+        balance: 0,
+        latestPaymentId: 'pay_neg_pair_1',
+        updatedAt: serverTimestamp(),
+      });
+      twoPayLeaseBatch.set(doc(mgrDb, 'receipts', 'pay_neg_pair_1'), makeReceiptDoc({
+        paymentId: 'pay_neg_pair_1',
+        chargeId: 'chg_neg_two_a',
+        amount: 1500,
+        appliedAmount: 1000,
+        creditAdded: 500,
+        remainingBalance: 0,
+      }));
+      twoPayLeaseBatch.update(doc(mgrDb, 'payments', 'pay_neg_pair_2'), {
+        status: 'accepted',
+        appliedAmount: 1000,
+        creditAmount: 500,
+        receiptNumber: receiptNumberFor('pay_neg_pair_2'),
+        reviewedByUid: 'mgr_a',
+        reviewedByName: 'Manager A',
+        rejectionReason: '',
+        updatedAt: serverTimestamp(),
+      });
+      twoPayLeaseBatch.update(doc(mgrDb, 'charges', 'chg_neg_two_b'), {
+        status: 'paid',
+        amountPaid: 1000,
+        balance: 0,
+        latestPaymentId: 'pay_neg_pair_2',
+        updatedAt: serverTimestamp(),
+      });
+      twoPayLeaseBatch.set(doc(mgrDb, 'receipts', 'pay_neg_pair_2'), makeReceiptDoc({
+        paymentId: 'pay_neg_pair_2',
+        chargeId: 'chg_neg_two_b',
+        amount: 1500,
+        appliedAmount: 1000,
+        creditAdded: 500,
+        remainingBalance: 0,
+      }));
+      twoPayLeaseBatch.update(doc(mgrDb, 'leases', 'lease_a'), {
+        creditBalance: 2500,
+        lastCreditPaymentId: 'pay_neg_pair_1',
+        updatedAt: serverTimestamp(),
+      });
+      await assertFails(twoPayLeaseBatch.commit());
+
+      // 2b) Denied: two payments against one charge balance change
+      const twoPayChgBatch = writeBatch(mgrDb);
+      twoPayChgBatch.update(doc(mgrDb, 'payments', 'pay_neg_chg_1'), {
+        status: 'accepted',
+        appliedAmount: 3000,
+        creditAmount: 0,
+        receiptNumber: receiptNumberFor('pay_neg_chg_1'),
+        reviewedByUid: 'mgr_a',
+        reviewedByName: 'Manager A',
+        rejectionReason: '',
+        updatedAt: serverTimestamp(),
+      });
+      twoPayChgBatch.update(doc(mgrDb, 'payments', 'pay_neg_chg_2'), {
+        status: 'accepted',
+        appliedAmount: 3000,
+        creditAmount: 0,
+        receiptNumber: receiptNumberFor('pay_neg_chg_2'),
+        reviewedByUid: 'mgr_a',
+        reviewedByName: 'Manager A',
+        rejectionReason: '',
+        updatedAt: serverTimestamp(),
+      });
+      twoPayChgBatch.update(doc(mgrDb, 'charges', 'chg_neg_two_pay'), {
+        status: 'partially_paid',
+        amountPaid: 3000,
+        balance: 7000,
+        latestPaymentId: 'pay_neg_chg_1',
+        updatedAt: serverTimestamp(),
+      });
+      twoPayChgBatch.set(doc(mgrDb, 'receipts', 'pay_neg_chg_1'), makeReceiptDoc({
+        paymentId: 'pay_neg_chg_1',
+        chargeId: 'chg_neg_two_pay',
+        amount: 3000,
+        appliedAmount: 3000,
+        creditAdded: 0,
+        remainingBalance: 7000,
+      }));
+      twoPayChgBatch.set(doc(mgrDb, 'receipts', 'pay_neg_chg_2'), makeReceiptDoc({
+        paymentId: 'pay_neg_chg_2',
+        chargeId: 'chg_neg_two_pay',
+        amount: 3000,
+        appliedAmount: 3000,
+        creditAdded: 0,
+        remainingBalance: 7000,
+      }));
+      await assertFails(twoPayChgBatch.commit());
+
+      // 2c) Denied: two credit deductions against one lease creditBalance decrease
+      const twoDedBatch = writeBatch(mgrDb);
+      twoDedBatch.set(doc(mgrDb, 'creditDeductions', 'cred_neg_1'), {
+        id: 'cred_neg_1',
+        propertyId: 'prop_a',
+        leaseId: 'lease_a',
+        chargeId: 'chg_neg_ded_1',
+        chargeTitle: 'Bill 1',
+        unitLabel: 'Unit 101',
+        tenantUid: 'tenant_a',
+        tenantName: 'Tenant A',
+        tenantEmail: 'tenanta@example.com',
+        amount: 1000,
+        currency: 'PHP',
+        source: 'manual_apply',
+        appliedDate: '2026-12-29',
+        appliedByUid: 'mgr_a',
+        appliedByName: 'Manager A',
+        createdAt: serverTimestamp(),
+      });
+      twoDedBatch.set(doc(mgrDb, 'creditDeductions', 'cred_neg_2'), {
+        id: 'cred_neg_2',
+        propertyId: 'prop_a',
+        leaseId: 'lease_a',
+        chargeId: 'chg_neg_ded_2',
+        chargeTitle: 'Bill 2',
+        unitLabel: 'Unit 101',
+        tenantUid: 'tenant_a',
+        tenantName: 'Tenant A',
+        tenantEmail: 'tenanta@example.com',
+        amount: 1000,
+        currency: 'PHP',
+        source: 'manual_apply',
+        appliedDate: '2026-12-29',
+        appliedByUid: 'mgr_a',
+        appliedByName: 'Manager A',
+        createdAt: serverTimestamp(),
+      });
+      twoDedBatch.update(doc(mgrDb, 'charges', 'chg_neg_ded_1'), {
+        amountPaid: 1000,
+        creditApplied: 1000,
+        balance: 0,
+        status: 'paid',
+        latestCreditDeductionId: 'cred_neg_1',
+        updatedAt: serverTimestamp(),
+      });
+      twoDedBatch.update(doc(mgrDb, 'charges', 'chg_neg_ded_2'), {
+        amountPaid: 1000,
+        creditApplied: 1000,
+        balance: 0,
+        status: 'paid',
+        latestCreditDeductionId: 'cred_neg_2',
+        updatedAt: serverTimestamp(),
+      });
+      twoDedBatch.update(doc(mgrDb, 'leases', 'lease_a'), {
+        creditBalance: 1000,
+        lastCreditDeductionId: 'cred_neg_1',
+        updatedAt: serverTimestamp(),
+      });
+      await assertFails(twoDedBatch.commit());
+
+      // 3a) Denied: charge update paired with an unrelated payment (wrong chargeId)
+      const unrelPayChgBatch = writeBatch(mgrDb);
+      unrelPayChgBatch.update(doc(mgrDb, 'payments', 'pay_neg_unrel_a'), {
+        status: 'accepted',
+        appliedAmount: 5000,
+        creditAmount: 1000,
+        receiptNumber: receiptNumberFor('pay_neg_unrel_a'),
+        reviewedByUid: 'mgr_a',
+        reviewedByName: 'Manager A',
+        rejectionReason: '',
+        updatedAt: serverTimestamp(),
+      });
+      unrelPayChgBatch.update(doc(mgrDb, 'charges', 'chg_neg_unrel_b'), {
+        status: 'paid',
+        amountPaid: 5000,
+        balance: 0,
+        latestPaymentId: 'pay_neg_unrel_a',
+        updatedAt: serverTimestamp(),
+      });
+      unrelPayChgBatch.update(doc(mgrDb, 'leases', 'lease_a'), {
+        creditBalance: 3000,
+        lastCreditPaymentId: 'pay_neg_unrel_a',
+        updatedAt: serverTimestamp(),
+      });
+      unrelPayChgBatch.set(doc(mgrDb, 'receipts', 'pay_neg_unrel_a'), makeReceiptDoc({
+        paymentId: 'pay_neg_unrel_a',
+        chargeId: 'chg_neg_unrel_a',
+        amount: 6000,
+        appliedAmount: 5000,
+        creditAdded: 1000,
+        remainingBalance: 0,
+      }));
+      await assertFails(unrelPayChgBatch.commit());
+
+      // 3b) Denied: lease credit increase paired with an unrelated overpayment (wrong leaseId)
+      const unrelPayLeaseBatch = writeBatch(mgrDb);
+      unrelPayLeaseBatch.update(doc(mgrDb, 'payments', 'pay_neg_unrel_a'), {
+        status: 'accepted',
+        appliedAmount: 5000,
+        creditAmount: 1000,
+        receiptNumber: receiptNumberFor('pay_neg_unrel_a'),
+        reviewedByUid: 'mgr_a',
+        reviewedByName: 'Manager A',
+        rejectionReason: '',
+        updatedAt: serverTimestamp(),
+      });
+      unrelPayLeaseBatch.update(doc(mgrDb, 'charges', 'chg_neg_unrel_a'), {
+        status: 'paid',
+        amountPaid: 5000,
+        balance: 0,
+        latestPaymentId: 'pay_neg_unrel_a',
+        updatedAt: serverTimestamp(),
+      });
+      unrelPayLeaseBatch.update(doc(mgrDb, 'leases', 'lease_a2'), {
+        creditBalance: 3000,
+        lastCreditPaymentId: 'pay_neg_unrel_a',
+        updatedAt: serverTimestamp(),
+      });
+      unrelPayLeaseBatch.set(doc(mgrDb, 'receipts', 'pay_neg_unrel_a'), makeReceiptDoc({
+        paymentId: 'pay_neg_unrel_a',
+        chargeId: 'chg_neg_unrel_a',
+        amount: 6000,
+        appliedAmount: 5000,
+        creditAdded: 1000,
+        remainingBalance: 0,
+      }));
+      await assertFails(unrelPayLeaseBatch.commit());
+
+      // 3c) Denied: charge update paired with an unrelated credit deduction (wrong chargeId)
+      const unrelDedChgBatch = writeBatch(mgrDb);
+      unrelDedChgBatch.set(doc(mgrDb, 'creditDeductions', 'cred_neg_unrel_a'), {
+        id: 'cred_neg_unrel_a',
+        propertyId: 'prop_a',
+        leaseId: 'lease_a',
+        chargeId: 'chg_neg_unrel_a',
+        chargeTitle: 'Unrelated A',
+        unitLabel: 'Unit 101',
+        tenantUid: 'tenant_a',
+        tenantName: 'Tenant A',
+        tenantEmail: 'tenanta@example.com',
+        amount: 1000,
+        currency: 'PHP',
+        source: 'manual_apply',
+        appliedDate: '2026-12-29',
+        appliedByUid: 'mgr_a',
+        appliedByName: 'Manager A',
+        createdAt: serverTimestamp(),
+      });
+      unrelDedChgBatch.update(doc(mgrDb, 'charges', 'chg_neg_unrel_b'), {
+        amountPaid: 1000,
+        creditApplied: 1000,
+        balance: 4000,
+        status: 'partially_paid',
+        latestCreditDeductionId: 'cred_neg_unrel_a',
+        updatedAt: serverTimestamp(),
+      });
+      unrelDedChgBatch.update(doc(mgrDb, 'leases', 'lease_a'), {
+        creditBalance: 1000,
+        lastCreditDeductionId: 'cred_neg_unrel_a',
+        updatedAt: serverTimestamp(),
+      });
+      await assertFails(unrelDedChgBatch.commit());
+
+      // 3d) Denied: lease credit decrease paired with an unrelated credit deduction (wrong leaseId)
+      const unrelDedLeaseBatch = writeBatch(mgrDb);
+      unrelDedLeaseBatch.set(doc(mgrDb, 'creditDeductions', 'cred_neg_unrel_lease'), {
+        id: 'cred_neg_unrel_lease',
+        propertyId: 'prop_a',
+        leaseId: 'lease_a',
+        chargeId: 'chg_neg_unrel_a',
+        chargeTitle: 'Unrelated Lease A',
+        unitLabel: 'Unit 101',
+        tenantUid: 'tenant_a',
+        tenantName: 'Tenant A',
+        tenantEmail: 'tenanta@example.com',
+        amount: 1000,
+        currency: 'PHP',
+        source: 'manual_apply',
+        appliedDate: '2026-12-29',
+        appliedByUid: 'mgr_a',
+        appliedByName: 'Manager A',
+        createdAt: serverTimestamp(),
+      });
+      unrelDedLeaseBatch.update(doc(mgrDb, 'charges', 'chg_neg_unrel_a'), {
+        amountPaid: 1000,
+        creditApplied: 1000,
+        balance: 4000,
+        status: 'partially_paid',
+        latestCreditDeductionId: 'cred_neg_unrel_lease',
+        updatedAt: serverTimestamp(),
+      });
+      unrelDedLeaseBatch.update(doc(mgrDb, 'leases', 'lease_a2'), {
+        creditBalance: 1000,
+        lastCreditDeductionId: 'cred_neg_unrel_lease',
+        updatedAt: serverTimestamp(),
+      });
+      await assertFails(unrelDedLeaseBatch.commit());
+
+      // 4) Denied: tenant pending_verification handshake pointing at an already-existing pending payment
+      await assertFails(updateDoc(doc(tenantDb, 'charges', 'chg_neg_pending'), {
+        status: 'pending_verification',
+        latestPaymentId: 'pay_neg_old_pending',
+        updatedAt: serverTimestamp(),
+      }));
+    });
   });
 });
