@@ -145,12 +145,6 @@ service cloud.firestore {
       return isVerified() && activeRole() in ['owner', 'admin', 'manager'];
     }
 
-    function isManagerAssignedToProperty(propertyId) {
-      return isManager() &&
-        isValidId(propertyId) &&
-        canManagerAccessProperty(propertyId);
-    }
-
     function isStaffForPropertyWithRole(role, propertyId) {
       return role in ['owner', 'admin'] || (
         role == 'manager' &&
@@ -844,67 +838,92 @@ service cloud.firestore {
         (!('splitLastShareId' in d) || d.splitLastShareId == '');
     }
 
-    function canUpdateCharge(chargeId) {
-      let d = request.resource.data;
-      let e = resource.data;
-      let changed = d.diff(e).affectedKeys();
-      let isTenantPending = e.tenantUid == request.auth.uid &&
+    function isTenantChargeUpdate(chargeId, e, d, changed) {
+      let isPending = e.tenantUid == request.auth.uid &&
         e.status in ['unpaid', 'partially_paid', 'rejected', 'overdue'] &&
         'status' in d && d.status == 'pending_verification' &&
         changed.hasOnly(['status', 'latestPaymentId', 'updatedAt']) &&
         !isChargeSplitBlocked(e);
-      let isTenantLink = e.tenantUid == '' &&
+      let isLink = e.tenantUid == '' &&
         e.tenantEmail == request.auth.token.email &&
         'tenantUid' in d && d.tenantUid == request.auth.uid &&
         changed.hasOnly(['tenantUid', 'updatedAt']);
-      let isMetaOnly = changed.hasOnly(['title', 'category', 'dueDate', 'notes', 'tenantUid', 'tenantName', 'tenantEmail', 'splitPlanJson', 'splitAttemptId', 'splitState', 'splitTotalShares', 'splitCreatedCount', 'splitLastShareId', 'updatedAt']);
-      let isStartingSplit = ('splitPlanJson' in changed) || ('splitAttemptId' in changed) || ('splitState' in changed) || ('splitTotalShares' in changed) || ('splitCreatedCount' in changed) || ('splitLastShareId' in changed);
-      let isValidSplitPlanMeta = !isStartingSplit ||
-        (!hasSplitPlan(e) &&
-          !isSplitCancelling(e) &&
-          'splitPlanJson' in d && d.splitPlanJson is string && d.splitPlanJson != '' &&
-          e.status in ['unpaid', 'overdue', 'rejected'] &&
-          chargePaidBefore(e) == 0 &&
-          chargeCreditBefore(e) == 0 &&
-          (!('splitState' in d) || d.splitState == 'splitting') &&
-          (!('splitAttemptId' in d) || d.splitAttemptId == '' || isValidId(d.splitAttemptId)) &&
-          'splitTotalShares' in d && d.splitTotalShares is int && d.splitTotalShares >= 2 && d.splitTotalShares <= 200 &&
-          'splitCreatedCount' in d && d.splitCreatedCount is int && d.splitCreatedCount == 0 &&
-          (!('splitLastShareId' in d) || d.splitLastShareId == ''));
-      let isSplitStartCancelShape = changed.hasOnly(['splitState', 'updatedAt']) &&
+      return (isPending && isValidChargePendingPayment(chargeId, d)) || isLink;
+    }
+
+    function isValidSplitPlanMetaUpdate(e, d, changed) {
+      let isStartingSplit = ('splitPlanJson' in changed) ||
+        ('splitAttemptId' in changed) ||
+        ('splitState' in changed) ||
+        ('splitTotalShares' in changed) ||
+        ('splitCreatedCount' in changed) ||
+        ('splitLastShareId' in changed);
+      return !isStartingSplit || (
+        !hasSplitPlan(e) &&
+        !isSplitCancelling(e) &&
+        'splitPlanJson' in d && d.splitPlanJson is string && d.splitPlanJson != '' &&
+        e.status in ['unpaid', 'overdue', 'rejected'] &&
+        chargePaidBefore(e) == 0 &&
+        chargeCreditBefore(e) == 0 &&
+        (!('splitState' in d) || d.splitState == 'splitting') &&
+        (!('splitAttemptId' in d) || d.splitAttemptId == '' || isValidId(d.splitAttemptId)) &&
+        'splitTotalShares' in d && d.splitTotalShares is int && d.splitTotalShares >= 2 && d.splitTotalShares <= 200 &&
+        'splitCreatedCount' in d && d.splitCreatedCount is int && d.splitCreatedCount == 0 &&
+        (!('splitLastShareId' in d) || d.splitLastShareId == '')
+      );
+    }
+
+    function isStaffChargeMetaUpdate(e, d, changed) {
+      return changed.hasOnly(['title', 'category', 'dueDate', 'notes', 'tenantUid', 'tenantName', 'tenantEmail', 'splitPlanJson', 'splitAttemptId', 'splitState', 'splitTotalShares', 'splitCreatedCount', 'splitLastShareId', 'updatedAt']) &&
+        isValidSplitPlanMetaUpdate(e, d, changed) &&
+        isValidChargeUpdateFields(d, changed);
+    }
+
+    function isStaffChargeSplitStateUpdate(chargeId, e, d, changed) {
+      let isStartCancel = changed.hasOnly(['splitState', 'updatedAt']) &&
         hasSplitPlan(e) &&
         !isSplitCancelling(e) &&
         ('splitState' in d && d.splitState == 'cancelling');
-      let isSplitProgressShape = changed.hasOnly(['splitCreatedCount', 'splitLastShareId', 'updatedAt']) &&
+      let isProgress = changed.hasOnly(['splitCreatedCount', 'splitLastShareId', 'updatedAt']) &&
         ('splitCreatedCount' in changed) &&
         ('splitLastShareId' in changed);
-      let isSplitUnlockShape = changed.hasOnly(['splitPlanJson', 'splitState', 'splitAttemptId', 'splitTotalShares', 'splitCreatedCount', 'splitLastShareId', 'updatedAt']) &&
+      let isUnlock = changed.hasOnly(['splitPlanJson', 'splitState', 'splitAttemptId', 'splitTotalShares', 'splitCreatedCount', 'splitLastShareId', 'updatedAt']) &&
         isValidSplitUnlock(e, d);
-      let isPayAcceptShape = changed.hasOnly(['amountPaid', 'balance', 'status', 'latestPaymentId', 'notes', 'updatedAt']) &&
+      return isStartCancel ||
+        (isProgress && (isValidSplitProgressUpdate(chargeId, e, d) || isValidSplitCancelDecrement(chargeId, e, d))) ||
+        isUnlock;
+    }
+
+    function isStaffChargeFinancialUpdate(chargeId, e, d, changed) {
+      let isPayAccept = changed.hasOnly(['amountPaid', 'balance', 'status', 'latestPaymentId', 'notes', 'updatedAt']) &&
         ('amountPaid' in changed || 'latestPaymentId' in changed) &&
         'latestPaymentId' in d;
-      let isPayRejectShape = changed.hasOnly(['status', 'latestPaymentId', 'updatedAt']) &&
+      let isPayReject = changed.hasOnly(['status', 'latestPaymentId', 'updatedAt']) &&
         ('status' in changed || 'latestPaymentId' in changed) &&
         'latestPaymentId' in d &&
         d.status in ['paid', 'partially_paid', 'rejected'];
-      let isCreditDedShape = changed.hasOnly(['amountPaid', 'balance', 'creditApplied', 'status', 'latestCreditDeductionId', 'updatedAt']) &&
+      let isCreditDed = changed.hasOnly(['amountPaid', 'balance', 'creditApplied', 'status', 'latestCreditDeductionId', 'updatedAt']) &&
         'creditApplied' in changed &&
         'latestCreditDeductionId' in d;
+      return (isPayAccept && isValidChargeUpdateFields(d, changed) && isValidChargePaymentAccept(chargeId, e, d)) ||
+        (isPayReject && isValidChargePaymentReject(chargeId, e, d)) ||
+        (isCreditDed && isValidChargeCreditDeductionUpdate(chargeId, e, d));
+    }
+
+    function canUpdateCharge(chargeId) {
+      let d = request.resource.data;
+      let e = resource.data;
+      let changed = d.diff(e).affectedKeys();
       let role = activeRole();
       return isValidId(chargeId) &&
         isVerified() &&
         d.updatedAt == request.time &&
         (
-          (isTenantPending && isValidChargePendingPayment(chargeId, d)) ||
-          isTenantLink ||
+          isTenantChargeUpdate(chargeId, e, d, changed) ||
           (isStaffForPropertyWithRole(role, e.propertyId) && (
-            (isMetaOnly && isValidSplitPlanMeta && isValidChargeUpdateFields(d, changed)) ||
-            isSplitStartCancelShape ||
-            (isSplitProgressShape && (isValidSplitProgressUpdate(chargeId, e, d) || isValidSplitCancelDecrement(chargeId, e, d))) ||
-            isSplitUnlockShape ||
-            (isPayAcceptShape && isValidChargeUpdateFields(d, changed) && isValidChargePaymentAccept(chargeId, e, d)) ||
-            (isPayRejectShape && isValidChargePaymentReject(chargeId, e, d)) ||
-            (isCreditDedShape && isValidChargeCreditDeductionUpdate(chargeId, e, d))
+            isStaffChargeMetaUpdate(e, d, changed) ||
+            isStaffChargeSplitStateUpdate(chargeId, e, d, changed) ||
+            isStaffChargeFinancialUpdate(chargeId, e, d, changed)
           ))
         );
     }
@@ -1191,6 +1210,35 @@ service cloud.firestore {
       );
     }
 
+    function isCancellingShareDeleteWithOrig(chargeId, e, origBefore) {
+      let prevCount = ('splitCreatedCount' in origBefore.data) ? origBefore.data.splitCreatedCount : 0;
+      let origAfter = getAfter(chargeDocPath(e.splitFromChargeId));
+      return hasSplitPlan(origBefore.data) &&
+        isSplitCancelling(origBefore.data) &&
+        origAfter != null &&
+        ('splitCreatedCount' in origAfter.data) &&
+        origAfter.data.splitCreatedCount == prevCount - 1 &&
+        ('splitLastShareId' in origAfter.data) &&
+        origAfter.data.splitLastShareId == chargeId &&
+        e.status in ['unpaid', 'overdue', 'rejected', 'partially_paid', 'paid'] &&
+        chargePaidBefore(e) <= chargeCreditBefore(e) + 0.02 &&
+        isShareCreditReversed(chargeId, e);
+    }
+
+    function isShareDeleteAllowedForAdmin(chargeId, e) {
+      let origBefore = get(chargeDocPath(e.splitFromChargeId));
+      return origBefore == null ||
+        !hasSplitPlan(origBefore.data) ||
+        isCancellingShareDeleteWithOrig(chargeId, e, origBefore);
+    }
+
+    function isShareDeleteAllowedForManager(chargeId, e, propDeleted, normalManagerDelete) {
+      let origBefore = get(chargeDocPath(e.splitFromChargeId));
+      let underUnfinished = origBefore != null && hasSplitPlan(origBefore.data);
+      return ((propDeleted || !underUnfinished) && normalManagerDelete) ||
+        (underUnfinished && isCancellingShareDeleteWithOrig(chargeId, e, origBefore));
+    }
+
     function canDeleteCharge(chargeId) {
       let e = existing();
       let role = activeRole();
@@ -1198,33 +1246,26 @@ service cloud.firestore {
       let origOk = !hasSplitPlan(e) ||
         ('splitTotalShares' in e && 'splitCreatedCount' in e && e.splitCreatedCount >= e.splitTotalShares) ||
         propDeleted;
-      let shareOrigBefore = hasSplitFrom(e) ? get(chargeDocPath(e.splitFromChargeId)) : null;
-      let shareOrigAfter = hasSplitFrom(e) ? getAfter(chargeDocPath(e.splitFromChargeId)) : null;
-      let shareOrigPrevCount = (shareOrigBefore != null && 'splitCreatedCount' in shareOrigBefore.data) ? shareOrigBefore.data.splitCreatedCount : 0;
-      let isShareUnderUnfinishedSplit = hasSplitFrom(e) && shareOrigBefore != null && hasSplitPlan(shareOrigBefore.data);
-      let isCancellingShareDelete = isShareUnderUnfinishedSplit &&
-        isSplitCancelling(shareOrigBefore.data) &&
-        shareOrigAfter != null &&
-        ('splitCreatedCount' in shareOrigAfter.data) &&
-        shareOrigAfter.data.splitCreatedCount == shareOrigPrevCount - 1 &&
-        ('splitLastShareId' in shareOrigAfter.data) &&
-        shareOrigAfter.data.splitLastShareId == chargeId &&
-        e.status in ['unpaid', 'overdue', 'rejected', 'partially_paid', 'paid'] &&
-        chargePaidBefore(e) <= chargeCreditBefore(e) + 0.02 &&
-        isShareCreditReversed(chargeId, e);
-      let shareOk = !isShareUnderUnfinishedSplit || propDeleted || isCancellingShareDelete;
       let normalManagerDelete = e.status in ['unpaid', 'overdue', 'rejected'] &&
         chargePaidBefore(e) == 0 &&
         chargeCreditBefore(e) == 0;
       return isValidId(chargeId) &&
         isVerified() &&
         origOk &&
-        shareOk &&
         (
-          role in ['owner', 'admin'] ||
+          (role in ['owner', 'admin'] && (
+            !hasSplitFrom(e) ||
+            propDeleted ||
+            isShareDeleteAllowedForAdmin(chargeId, e)
+          )) ||
           (role == 'manager' &&
-            canManagerAccessProperty(e.propertyId) &&
-            (normalManagerDelete || isCancellingShareDelete))
+            canManagerAccessProperty(e.propertyId) && (
+              (!hasSplitFrom(e) && normalManagerDelete) ||
+              (hasSplitFrom(e) && (
+                (propDeleted && normalManagerDelete) ||
+                isShareDeleteAllowedForManager(chargeId, e, propDeleted, normalManagerDelete)
+              ))
+            ))
         );
     }
 
