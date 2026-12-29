@@ -76,6 +76,8 @@
         "leaseEndDate": { "type": "string", "maxLength": 10 },
         "depositAmount": { "type": "number" },
         "creditBalance": { "type": "number", "description": "Optional advance credit balance accumulated from accepted overpayments (default 0)" },
+        "lastCreditPaymentId": { "type": "string", "maxLength": 128, "description": "Optional payment ID that last increased creditBalance in the same transaction" },
+        "lastCreditDeductionId": { "type": "string", "maxLength": 128, "description": "Optional creditDeduction ID that last decreased creditBalance in the same transaction" },
         "status": { "type": "string", "enum": ["active", "ended", "pending_link"] },
         "currency": { "type": "string", "minLength": 3, "maxLength": 3, "pattern": "^[A-Z]{3}$" },
         "createdByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
@@ -108,6 +110,9 @@
         "notes": { "type": "string", "maxLength": 400 },
         "status": { "type": "string", "enum": ["unpaid", "partially_paid", "pending_verification", "paid", "rejected", "overdue"] },
         "latestPaymentId": { "type": "string", "maxLength": 128 },
+        "latestCreditDeductionId": { "type": "string", "maxLength": 128, "description": "Optional creditDeduction ID that last increased creditApplied in the same transaction" },
+        "splitFromChargeId": { "type": "string", "maxLength": 128, "description": "Optional original charge ID for equal-split shares; blocks payment until original is deleted" },
+        "splitPlanJson": { "type": "string", "maxLength": 4000, "description": "Optional JSON equal-split plan locking retries and blocking payments while split is incomplete" },
         "createdByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }

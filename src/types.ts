@@ -130,6 +130,8 @@ export interface Lease {
   leaseEndDate: string;
   depositAmount: number;
   creditBalance?: number;
+  lastCreditPaymentId?: string;
+  lastCreditDeductionId?: string;
   status: 'active' | 'ended' | 'pending_link';
   currency: string;
   createdByUid: string;
@@ -157,6 +159,9 @@ export interface Charge {
   notes: string;
   status: ChargeStatus;
   latestPaymentId: string;
+  latestCreditDeductionId?: string;
+  splitFromChargeId?: string;
+  splitPlanJson?: string;
   createdByUid: string;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;

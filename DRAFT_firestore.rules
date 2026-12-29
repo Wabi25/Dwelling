@@ -74,6 +74,25 @@ service cloud.firestore {
         ((paymentId.size() > 4 && paymentId[0:4] == 'pay_') ? paymentId[4:paymentId.size()] : paymentId).upper();
     }
 
+    function chargePaidBefore(e) {
+      return ('amountPaid' in e) ? e.amountPaid : (e.status == 'paid' ? e.amount : 0);
+    }
+
+    function chargeBalanceBefore(e) {
+      return e.status == 'paid'
+        ? 0
+        : (('balance' in e) ? e.balance : (e.amount - chargePaidBefore(e)));
+    }
+
+    function chargeCreditBefore(e) {
+      return ('creditApplied' in e) ? e.creditApplied : 0;
+    }
+
+    function isChargeSplitBlocked(chargeData) {
+      return ('splitPlanJson' in chargeData && chargeData.splitPlanJson is string && chargeData.splitPlanJson != '') ||
+        ('splitFromChargeId' in chargeData && chargeData.splitFromChargeId is string && chargeData.splitFromChargeId != '' && exists(chargeDocPath(chargeData.splitFromChargeId)));
+    }
+
     function activeRole() {
       let u = get(/databases/$(database)/documents/users/$(request.auth.uid));
       return isBootstrappedOwner() ? 'owner'
@@ -229,7 +248,7 @@ service cloud.firestore {
     function isValidLease(data) {
       let k = data.keys();
       return k.hasAll(['id', 'propertyId', 'propertyName', 'unitLabel', 'tenantUid', 'tenantEmail', 'tenantName', 'tenantPhone', 'monthlyRent', 'dueDayOfMonth', 'leaseStartDate', 'leaseEndDate', 'depositAmount', 'status', 'currency', 'createdByUid', 'createdAt', 'updatedAt']) &&
-        k.hasOnly(['id', 'propertyId', 'propertyName', 'unitLabel', 'tenantUid', 'tenantEmail', 'tenantName', 'tenantPhone', 'monthlyRent', 'dueDayOfMonth', 'leaseStartDate', 'leaseEndDate', 'depositAmount', 'creditBalance', 'status', 'currency', 'createdByUid', 'createdAt', 'updatedAt']) &&
+        k.hasOnly(['id', 'propertyId', 'propertyName', 'unitLabel', 'tenantUid', 'tenantEmail', 'tenantName', 'tenantPhone', 'monthlyRent', 'dueDayOfMonth', 'leaseStartDate', 'leaseEndDate', 'depositAmount', 'creditBalance', 'lastCreditPaymentId', 'lastCreditDeductionId', 'status', 'currency', 'createdByUid', 'createdAt', 'updatedAt']) &&
         isValidId(data.id) &&
         isValidId(data.propertyId) &&
         data.propertyName is string && data.propertyName.size() >= 1 && data.propertyName.size() <= 120 &&
@@ -243,7 +262,9 @@ service cloud.firestore {
         isValidDateString(data.leaseStartDate) &&
         isValidOptionalDateString(data.leaseEndDate) &&
         data.depositAmount is number && data.depositAmount >= 0 && data.depositAmount <= 100000000 &&
-        (!('creditBalance' in data) || (data.creditBalance is number && data.creditBalance >= 0 && data.creditBalance <= 100000000)) &&
+        (!('creditBalance' in data) || (data.creditBalance is number && data.creditBalance == 0)) &&
+        (!('lastCreditPaymentId' in data) || (data.lastCreditPaymentId is string && data.lastCreditPaymentId == '')) &&
+        (!('lastCreditDeductionId' in data) || (data.lastCreditDeductionId is string && data.lastCreditDeductionId == '')) &&
         data.status in ['active', 'ended', 'pending_link'] &&
         isValidCurrency(data.currency) &&
         isValidId(data.createdByUid) &&
@@ -263,7 +284,6 @@ service cloud.firestore {
         (!('leaseStartDate' in changed) || ('leaseStartDate' in d && isValidDateString(d.leaseStartDate))) &&
         (!('leaseEndDate' in changed) || ('leaseEndDate' in d && isValidOptionalDateString(d.leaseEndDate))) &&
         (!('depositAmount' in changed) || ('depositAmount' in d && d.depositAmount is number && d.depositAmount >= 0 && d.depositAmount <= 100000000)) &&
-        (!('creditBalance' in changed) || !('creditBalance' in d) || (d.creditBalance is number && d.creditBalance >= 0 && d.creditBalance <= 100000000)) &&
         (!('status' in changed) || ('status' in d && d.status in ['active', 'ended', 'pending_link'])) &&
         (!('currency' in changed) || ('currency' in d && isValidCurrency(d.currency)));
     }
@@ -285,7 +305,7 @@ service cloud.firestore {
     function isValidCharge(data) {
       let k = data.keys();
       return k.hasAll(['id', 'propertyId', 'propertyName', 'leaseId', 'unitLabel', 'tenantUid', 'tenantName', 'tenantEmail', 'title', 'category', 'amount', 'currency', 'dueDate', 'notes', 'status', 'latestPaymentId', 'createdByUid', 'createdAt', 'updatedAt']) &&
-        k.hasOnly(['id', 'propertyId', 'propertyName', 'leaseId', 'unitLabel', 'tenantUid', 'tenantName', 'tenantEmail', 'title', 'category', 'amount', 'amountPaid', 'balance', 'creditApplied', 'currency', 'dueDate', 'notes', 'status', 'latestPaymentId', 'createdByUid', 'createdAt', 'updatedAt']) &&
+        k.hasOnly(['id', 'propertyId', 'propertyName', 'leaseId', 'unitLabel', 'tenantUid', 'tenantName', 'tenantEmail', 'title', 'category', 'amount', 'amountPaid', 'balance', 'creditApplied', 'currency', 'dueDate', 'notes', 'status', 'latestPaymentId', 'latestCreditDeductionId', 'splitFromChargeId', 'splitPlanJson', 'createdByUid', 'createdAt', 'updatedAt']) &&
         data.propertyName is string && data.propertyName.size() >= 1 && data.propertyName.size() <= 120 &&
         data.unitLabel is string && data.unitLabel.size() >= 1 && data.unitLabel.size() <= 40 &&
         data.tenantUid is string && data.tenantUid.size() <= 128 &&
@@ -298,7 +318,10 @@ service cloud.firestore {
         isValidCurrency(data.currency) &&
         isValidDateString(data.dueDate) &&
         data.notes is string && data.notes.size() <= 400 &&
-        data.latestPaymentId is string && data.latestPaymentId.size() <= 128;
+        data.latestPaymentId is string && data.latestPaymentId.size() <= 128 &&
+        (!('latestCreditDeductionId' in data) || (data.latestCreditDeductionId is string && data.latestCreditDeductionId.size() <= 128)) &&
+        (!('splitFromChargeId' in data) || (data.splitFromChargeId is string && data.splitFromChargeId.size() <= 128)) &&
+        (!('splitPlanJson' in data) || (data.splitPlanJson is string && data.splitPlanJson.size() <= 4000));
     }
 
     function isValidChargeUpdateFields(d, changed) {
@@ -306,12 +329,10 @@ service cloud.firestore {
         (!('category' in changed) || ('category' in d && d.category in ['rent', 'water', 'electricity', 'parking', 'maintenance', 'penalty', 'other'])) &&
         (!('dueDate' in changed) || ('dueDate' in d && isValidDateString(d.dueDate))) &&
         (!('notes' in changed) || ('notes' in d && d.notes is string && d.notes.size() <= 400)) &&
-        (!('status' in changed) || ('status' in d && d.status in ['unpaid', 'partially_paid', 'pending_verification', 'paid', 'rejected', 'overdue'])) &&
-        (!('latestPaymentId' in changed) || ('latestPaymentId' in d && d.latestPaymentId is string && d.latestPaymentId.size() <= 128)) &&
         (!('tenantUid' in changed) || ('tenantUid' in d && d.tenantUid is string && d.tenantUid.size() <= 128)) &&
         (!('tenantName' in changed) || ('tenantName' in d && d.tenantName is string && d.tenantName.size() >= 1 && d.tenantName.size() <= 100)) &&
         (!('tenantEmail' in changed) || ('tenantEmail' in d && d.tenantEmail is string && d.tenantEmail.size() >= 3 && d.tenantEmail.size() <= 160)) &&
-        (!('amount' in changed) && !('amountPaid' in changed) && !('balance' in changed) && !('creditApplied' in changed) && !('status' in changed) || isValidChargeAmounts(d));
+        (!('splitPlanJson' in changed) || ('splitPlanJson' in d && d.splitPlanJson is string && d.splitPlanJson.size() <= 4000));
     }
 
     function isValidPaymentAmounts(d) {
@@ -446,6 +467,59 @@ service cloud.firestore {
         afterInvRes.data.usedByUid == request.auth.uid;
     }
 
+    function isValidLeaseCreditIncrease(leaseId, e, d, delta) {
+      let payId = d.lastCreditPaymentId;
+      let payBefore = get(paymentDocPath(payId));
+      let payAfter = getAfter(paymentDocPath(payId));
+      return isValidId(payId) &&
+        (!('lastCreditPaymentId' in e) || e.lastCreditPaymentId != payId) &&
+        !exists(receiptDocPath(payId)) &&
+        (payBefore == null || payBefore.data.status == 'pending') &&
+        payAfter != null &&
+        payAfter.data.status == 'accepted' &&
+        payAfter.data.leaseId == leaseId &&
+        payAfter.data.propertyId == e.propertyId &&
+        payAfter.data.currency == e.currency &&
+        ('creditAmount' in payAfter.data) &&
+        payAfter.data.creditAmount > 0 &&
+        isApproxEqual(delta, payAfter.data.creditAmount);
+    }
+
+    function isValidLeaseCreditDecrease(leaseId, e, d, delta) {
+      let dedId = d.lastCreditDeductionId;
+      let dedBefore = get(creditDeductionDocPath(dedId));
+      let dedAfter = getAfter(creditDeductionDocPath(dedId));
+      return isValidId(dedId) &&
+        (!('lastCreditDeductionId' in e) || e.lastCreditDeductionId != dedId) &&
+        dedBefore == null &&
+        dedAfter != null &&
+        dedAfter.data.leaseId == leaseId &&
+        dedAfter.data.propertyId == e.propertyId &&
+        dedAfter.data.currency == e.currency &&
+        dedAfter.data.amount > 0 &&
+        isApproxEqual(delta, dedAfter.data.amount);
+    }
+
+    function isValidLeaseCreditChange(leaseId, e, d, changed) {
+      let prevCredit = ('creditBalance' in e) ? e.creditBalance : 0;
+      let nextCredit = ('creditBalance' in d) ? d.creditBalance : 0;
+      return ('creditBalance' in changed) &&
+        ('creditBalance' in d) &&
+        d.creditBalance is number &&
+        d.creditBalance >= 0 &&
+        d.creditBalance <= 100000000 &&
+        (
+          (nextCredit > prevCredit &&
+            ('lastCreditPaymentId' in d) &&
+            !('lastCreditDeductionId' in changed) &&
+            isValidLeaseCreditIncrease(leaseId, e, d, nextCredit - prevCredit)) ||
+          (nextCredit < prevCredit &&
+            ('lastCreditDeductionId' in d) &&
+            !('lastCreditPaymentId' in changed) &&
+            isValidLeaseCreditDecrease(leaseId, e, d, prevCredit - nextCredit))
+        );
+    }
+
     function canUpdateLease(leaseId) {
       let d = request.resource.data;
       let e = resource.data;
@@ -455,7 +529,8 @@ service cloud.firestore {
         'tenantUid' in d && d.tenantUid == request.auth.uid &&
         'status' in d && d.status == 'active' &&
         changed.hasOnly(['tenantUid', 'status', 'updatedAt']);
-      let isStaffFields = changed.hasOnly(['propertyName', 'unitLabel', 'tenantUid', 'tenantEmail', 'tenantName', 'tenantPhone', 'monthlyRent', 'dueDayOfMonth', 'leaseStartDate', 'leaseEndDate', 'depositAmount', 'creditBalance', 'status', 'currency', 'updatedAt']);
+      let touchedCredit = changed.hasAny(['creditBalance', 'lastCreditPaymentId', 'lastCreditDeductionId']);
+      let isStaffFields = changed.hasOnly(['propertyName', 'unitLabel', 'tenantUid', 'tenantEmail', 'tenantName', 'tenantPhone', 'monthlyRent', 'dueDayOfMonth', 'leaseStartDate', 'leaseEndDate', 'depositAmount', 'creditBalance', 'lastCreditPaymentId', 'lastCreditDeductionId', 'status', 'currency', 'updatedAt']);
       let role = activeRole();
       return isValidId(leaseId) &&
         isVerified() &&
@@ -464,7 +539,8 @@ service cloud.firestore {
           isTenantLink ||
           (isStaffFields &&
             isStaffForPropertyWithRole(role, e.propertyId) &&
-            isValidLeaseUpdateFields(d, changed))
+            isValidLeaseUpdateFields(d, changed) &&
+            (!touchedCredit || isValidLeaseCreditChange(leaseId, e, d, changed)))
         );
     }
 
@@ -485,11 +561,14 @@ service cloud.firestore {
     function isValidChargeCreditCreate(chargeId, d, leaseData) {
       let hasCred = 'creditApplied' in d;
       let ca = hasCred ? d.creditApplied : 0;
-      let ded = getAfter(creditDeductionDocPath('cr_' + chargeId));
-      let afterLease = getAfter(/databases/$(database)/documents/leases/$(d.leaseId));
+      let dedId = 'cr_' + chargeId;
+      let ded = getAfter(creditDeductionDocPath(dedId));
+      let afterLease = getAfter(leaseDocPath(d.leaseId));
       return (d.status in ['unpaid', 'overdue'] &&
           (!('amountPaid' in d) || d.amountPaid == 0) &&
-          ca == 0) ||
+          (!('balance' in d) || d.balance == d.amount) &&
+          ca == 0 &&
+          (!('latestCreditDeductionId' in d) || d.latestCreditDeductionId == '')) ||
         (ca is number &&
           ca > 0 &&
           'amountPaid' in d &&
@@ -497,16 +576,23 @@ service cloud.firestore {
           'balance' in d &&
           ((d.balance == 0 && d.status == 'paid') ||
             (d.balance > 0 && d.status == 'partially_paid')) &&
+          'latestCreditDeductionId' in d &&
+          d.latestCreditDeductionId == dedId &&
+          !exists(creditDeductionDocPath(dedId)) &&
           ded != null &&
           ded.data.chargeId == chargeId &&
           ded.data.leaseId == d.leaseId &&
-          ded.data.amount == ca &&
+          ded.data.propertyId == d.propertyId &&
+          ded.data.currency == d.currency &&
+          isApproxEqual(ded.data.amount, ca) &&
           'creditBalance' in leaseData &&
           leaseData.creditBalance >= ca &&
           afterLease != null &&
           'creditBalance' in afterLease.data &&
+          'lastCreditDeductionId' in afterLease.data &&
+          afterLease.data.lastCreditDeductionId == dedId &&
           afterLease.data.creditBalance >= 0 &&
-          afterLease.data.creditBalance <= leaseData.creditBalance - ca + 0.02);
+          isApproxEqual(leaseData.creditBalance - afterLease.data.creditBalance, ca));
     }
 
     function canCreateCharge(chargeId) {
@@ -530,19 +616,87 @@ service cloud.firestore {
         isValidCharge(d);
     }
 
-    function isValidChargeCreditIncrease(e, d) {
-      let prevCredit = ('creditApplied' in e) ? e.creditApplied : 0;
-      let nextCredit = ('creditApplied' in d) ? d.creditApplied : 0;
-      let lease = get(/databases/$(database)/documents/leases/$(e.leaseId));
-      let afterLease = getAfter(/databases/$(database)/documents/leases/$(e.leaseId));
-      return nextCredit <= prevCredit || (
-        lease != null &&
-        'creditBalance' in lease.data &&
-        afterLease != null &&
-        'creditBalance' in afterLease.data &&
-        afterLease.data.creditBalance >= 0 &&
-        afterLease.data.creditBalance <= lease.data.creditBalance - (nextCredit - prevCredit) + 0.02
-      );
+    function isValidChargePaymentAccept(chargeId, e, d) {
+      let payId = d.latestPaymentId;
+      let payBefore = get(paymentDocPath(payId));
+      let payAfter = getAfter(paymentDocPath(payId));
+      let prevPaid = chargePaidBefore(e);
+      let prevBal = chargeBalanceBefore(e);
+      return isValidId(payId) &&
+        !exists(receiptDocPath(payId)) &&
+        (payBefore == null || payBefore.data.status == 'pending') &&
+        payAfter != null &&
+        payAfter.data.status == 'accepted' &&
+        payAfter.data.chargeId == chargeId &&
+        payAfter.data.leaseId == e.leaseId &&
+        payAfter.data.propertyId == e.propertyId &&
+        payAfter.data.currency == e.currency &&
+        ('appliedAmount' in payAfter.data) &&
+        ('creditAmount' in payAfter.data) &&
+        isApproxEqual(payAfter.data.appliedAmount, payAfter.data.amount < prevBal ? payAfter.data.amount : prevBal) &&
+        isApproxEqual(payAfter.data.creditAmount, payAfter.data.amount > prevBal ? (payAfter.data.amount - prevBal) : 0) &&
+        d.amountPaid is number &&
+        d.amountPaid >= 0 &&
+        d.amountPaid <= e.amount &&
+        isApproxEqual(d.amountPaid - prevPaid, payAfter.data.appliedAmount) &&
+        d.balance is number &&
+        d.balance >= 0 &&
+        isApproxEqual(d.balance, e.amount - d.amountPaid) &&
+        ((d.balance == 0 && d.status == 'paid') ||
+          (d.balance > 0 && d.amountPaid > 0 && d.status == 'partially_paid'));
+    }
+
+    function isValidChargePaymentReject(chargeId, e, d) {
+      let payId = d.latestPaymentId;
+      let payBefore = get(paymentDocPath(payId));
+      let payAfter = getAfter(paymentDocPath(payId));
+      let prevPaid = chargePaidBefore(e);
+      let prevBal = chargeBalanceBefore(e);
+      return isValidId(payId) &&
+        payBefore != null &&
+        payBefore.data.status == 'pending' &&
+        payAfter != null &&
+        payAfter.data.status == 'rejected' &&
+        payAfter.data.chargeId == chargeId &&
+        d.status == (prevBal <= 0 ? 'paid' : (prevPaid > 0 ? 'partially_paid' : 'rejected'));
+    }
+
+    function isValidChargeCreditDeductionUpdate(chargeId, e, d) {
+      let dedId = d.latestCreditDeductionId;
+      let dedBefore = get(creditDeductionDocPath(dedId));
+      let dedAfter = getAfter(creditDeductionDocPath(dedId));
+      let leaseBefore = get(leaseDocPath(e.leaseId));
+      let leaseAfter = getAfter(leaseDocPath(e.leaseId));
+      let prevPaid = chargePaidBefore(e);
+      let prevCredit = chargeCreditBefore(e);
+      let prevLeaseCredit = (leaseBefore != null && 'creditBalance' in leaseBefore.data) ? leaseBefore.data.creditBalance : 0;
+      return isValidId(dedId) &&
+        (!('latestCreditDeductionId' in e) || e.latestCreditDeductionId != dedId) &&
+        dedBefore == null &&
+        dedAfter != null &&
+        dedAfter.data.chargeId == chargeId &&
+        dedAfter.data.leaseId == e.leaseId &&
+        dedAfter.data.propertyId == e.propertyId &&
+        dedAfter.data.currency == e.currency &&
+        dedAfter.data.amount > 0 &&
+        d.amountPaid is number &&
+        d.amountPaid <= e.amount &&
+        isApproxEqual(d.amountPaid - prevPaid, dedAfter.data.amount) &&
+        d.creditApplied is number &&
+        d.creditApplied <= d.amountPaid + 0.02 &&
+        isApproxEqual(d.creditApplied - prevCredit, dedAfter.data.amount) &&
+        d.balance is number &&
+        d.balance >= 0 &&
+        isApproxEqual(d.balance, e.amount - d.amountPaid) &&
+        ((d.balance == 0 && d.status == 'paid') ||
+          (d.balance > 0 && d.amountPaid > 0 && d.status == 'partially_paid')) &&
+        leaseBefore != null &&
+        leaseAfter != null &&
+        'creditBalance' in leaseAfter.data &&
+        'lastCreditDeductionId' in leaseAfter.data &&
+        leaseAfter.data.lastCreditDeductionId == dedId &&
+        leaseAfter.data.creditBalance >= 0 &&
+        isApproxEqual(prevLeaseCredit - leaseAfter.data.creditBalance, dedAfter.data.amount);
     }
 
     function isValidChargePendingPayment(chargeId, d) {
@@ -563,12 +717,27 @@ service cloud.firestore {
       let isTenantPending = e.tenantUid == request.auth.uid &&
         e.status in ['unpaid', 'partially_paid', 'rejected', 'overdue'] &&
         'status' in d && d.status == 'pending_verification' &&
-        changed.hasOnly(['status', 'latestPaymentId', 'updatedAt']);
+        changed.hasOnly(['status', 'latestPaymentId', 'updatedAt']) &&
+        !isChargeSplitBlocked(e);
       let isTenantLink = e.tenantUid == '' &&
         e.tenantEmail == request.auth.token.email &&
         'tenantUid' in d && d.tenantUid == request.auth.uid &&
         changed.hasOnly(['tenantUid', 'updatedAt']);
-      let isStaffFields = changed.hasOnly(['title', 'category', 'amount', 'amountPaid', 'balance', 'creditApplied', 'dueDate', 'notes', 'status', 'latestPaymentId', 'tenantUid', 'tenantName', 'tenantEmail', 'updatedAt']);
+      let isMetaOnly = changed.hasOnly(['title', 'category', 'dueDate', 'notes', 'tenantUid', 'tenantName', 'tenantEmail', 'splitPlanJson', 'updatedAt']);
+      let isValidSplitPlanMeta = !('splitPlanJson' in changed) ||
+        (e.status in ['unpaid', 'overdue', 'rejected'] &&
+          chargePaidBefore(e) == 0 &&
+          chargeCreditBefore(e) == 0);
+      let isPayAcceptShape = changed.hasOnly(['amountPaid', 'balance', 'status', 'latestPaymentId', 'notes', 'updatedAt']) &&
+        ('amountPaid' in changed || 'latestPaymentId' in changed) &&
+        'latestPaymentId' in d;
+      let isPayRejectShape = changed.hasOnly(['status', 'latestPaymentId', 'updatedAt']) &&
+        ('status' in changed || 'latestPaymentId' in changed) &&
+        'latestPaymentId' in d &&
+        d.status in ['paid', 'partially_paid', 'rejected'];
+      let isCreditDedShape = changed.hasOnly(['amountPaid', 'balance', 'creditApplied', 'status', 'latestCreditDeductionId', 'updatedAt']) &&
+        'creditApplied' in changed &&
+        'latestCreditDeductionId' in d;
       let role = activeRole();
       return isValidId(chargeId) &&
         isVerified() &&
@@ -576,10 +745,12 @@ service cloud.firestore {
         (
           (isTenantPending && isValidChargePendingPayment(chargeId, d)) ||
           isTenantLink ||
-          (isStaffFields &&
-            isStaffForPropertyWithRole(role, e.propertyId) &&
-            isValidChargeUpdateFields(d, changed) &&
-            (!('creditApplied' in changed) || isValidChargeCreditIncrease(e, d)))
+          (isStaffForPropertyWithRole(role, e.propertyId) && (
+            (isMetaOnly && isValidSplitPlanMeta && isValidChargeUpdateFields(d, changed)) ||
+            (isPayAcceptShape && isValidChargeUpdateFields(d, changed) && isValidChargePaymentAccept(chargeId, e, d)) ||
+            (isPayRejectShape && isValidChargePaymentReject(chargeId, e, d)) ||
+            (isCreditDedShape && isValidChargeCreditDeductionUpdate(chargeId, e, d))
+          ))
         );
     }
 
@@ -591,6 +762,27 @@ service cloud.firestore {
         r != null &&
         r.data.paymentId == paymentId &&
         r.data.receiptNumber == receiptNumber;
+    }
+
+    function matchesAcceptedPaymentEffects(paymentId, d, chargeData) {
+      let prevPaid = chargePaidBefore(chargeData);
+      let prevBal = chargeBalanceBefore(chargeData);
+      let expectedApplied = d.amount < prevBal ? d.amount : prevBal;
+      let expectedCredit = d.amount > prevBal ? (d.amount - prevBal) : 0;
+      let chgAfter = getAfter(chargeDocPath(d.chargeId));
+      return !isChargeSplitBlocked(chargeData) &&
+        !exists(receiptDocPath(paymentId)) &&
+        'appliedAmount' in d &&
+        'creditAmount' in d &&
+        isApproxEqual(d.appliedAmount, expectedApplied) &&
+        isApproxEqual(d.creditAmount, expectedCredit) &&
+        chgAfter != null &&
+        chgAfter.data.latestPaymentId == paymentId &&
+        isApproxEqual(chgAfter.data.amountPaid - prevPaid, d.appliedAmount) &&
+        (expectedCredit <= 0 ||
+          (getAfter(leaseDocPath(d.leaseId)) != null &&
+            'lastCreditPaymentId' in getAfter(leaseDocPath(d.leaseId)).data &&
+            getAfter(leaseDocPath(d.leaseId)).data.lastCreditPaymentId == paymentId));
     }
 
     function canCreatePayment(paymentId) {
@@ -617,6 +809,7 @@ service cloud.firestore {
             (!('receiptNumber' in d) || d.receiptNumber == '') &&
             (!('appliedAmount' in d) || d.appliedAmount == 0) &&
             (!('creditAmount' in d) || d.creditAmount == 0) &&
+            !isChargeSplitBlocked(charge.data) &&
             charge.data.status in ['unpaid', 'partially_paid', 'overdue', 'rejected']) ||
           (d.status == 'accepted' &&
             d.tenantUid == charge.data.tenantUid &&
@@ -626,7 +819,8 @@ service cloud.firestore {
             d.rejectionReason == '' &&
             (!('receiptNumber' in d) || d.receiptNumber == '' || matchesCreatedReceipt(paymentId, d.receiptNumber)) &&
             charge.data.status in ['unpaid', 'partially_paid', 'pending_verification', 'overdue', 'rejected'] &&
-            isStaffForPropertyWithRole(role, d.propertyId))
+            isStaffForPropertyWithRole(role, d.propertyId) &&
+            matchesAcceptedPaymentEffects(paymentId, d, charge.data))
         ) &&
         isValidPayment(d);
     }
@@ -649,13 +843,20 @@ service cloud.firestore {
         isStaffForPropertyWithRole(role, e.propertyId) &&
         d.reviewedByName is string && d.reviewedByName.size() <= 100 &&
         d.rejectionReason is string && d.rejectionReason.size() <= 400 &&
-        (d.status == 'accepted' || (!hasCredit || d.creditAmount == 0)) &&
-        (d.status == 'accepted' || (!('receiptNumber' in d) || d.receiptNumber == '')) &&
-        (!hasReceipt || d.receiptNumber == '' || (d.status == 'accepted' && matchesCreatedReceipt(paymentId, d.receiptNumber))) &&
-        (!hasApplied || (d.appliedAmount is number && d.appliedAmount >= 0 && d.appliedAmount <= e.amount)) &&
-        (!hasCredit || (d.creditAmount is number && d.creditAmount >= 0 && d.creditAmount <= e.amount)) &&
-        (!hasApplied || !hasCredit || (d.appliedAmount + d.creditAmount == 0) ||
-          (d.appliedAmount + d.creditAmount >= e.amount - 0.02 && d.appliedAmount + d.creditAmount <= e.amount + 0.02));
+        (
+          (d.status == 'rejected' &&
+            (!hasApplied || d.appliedAmount == 0) &&
+            (!hasCredit || d.creditAmount == 0) &&
+            (!('receiptNumber' in d) || d.receiptNumber == '')) ||
+          (d.status == 'accepted' &&
+            (!hasReceipt || d.receiptNumber == '' || matchesCreatedReceipt(paymentId, d.receiptNumber)) &&
+            hasApplied && hasCredit &&
+            d.appliedAmount is number && d.appliedAmount >= 0 && d.appliedAmount <= e.amount &&
+            d.creditAmount is number && d.creditAmount >= 0 && d.creditAmount <= e.amount &&
+            (d.appliedAmount + d.creditAmount >= e.amount - 0.02 && d.appliedAmount + d.creditAmount <= e.amount + 0.02) &&
+            get(chargeDocPath(e.chargeId)) != null &&
+            matchesAcceptedPaymentEffects(paymentId, d, get(chargeDocPath(e.chargeId)).data))
+        );
     }
 
     function matchesReceiptRefs(paymentId, d) {
@@ -726,9 +927,10 @@ service cloud.firestore {
       let d = request.resource.data;
       let role = activeRole();
       let prop = get(/databases/$(database)/documents/properties/$(d.propertyId));
-      let lease = get(/databases/$(database)/documents/leases/$(d.leaseId));
-      let afterLease = getAfter(/databases/$(database)/documents/leases/$(d.leaseId));
-      let afterCharge = getAfter(/databases/$(database)/documents/charges/$(d.chargeId));
+      let lease = get(leaseDocPath(d.leaseId));
+      let afterLease = getAfter(leaseDocPath(d.leaseId));
+      let beforeCharge = get(chargeDocPath(d.chargeId));
+      let afterCharge = getAfter(chargeDocPath(d.chargeId));
       return isValidId(deductionId) &&
         isVerified() &&
         d.id == deductionId &&
@@ -747,12 +949,25 @@ service cloud.firestore {
         lease.data.creditBalance >= d.amount &&
         afterLease != null &&
         'creditBalance' in afterLease.data &&
+        'lastCreditDeductionId' in afterLease.data &&
+        afterLease.data.lastCreditDeductionId == deductionId &&
         afterLease.data.creditBalance >= 0 &&
-        afterLease.data.creditBalance <= lease.data.creditBalance - d.amount + 0.02 &&
+        isApproxEqual(lease.data.creditBalance - afterLease.data.creditBalance, d.amount) &&
         afterCharge != null &&
         afterCharge.data.leaseId == d.leaseId &&
         afterCharge.data.propertyId == d.propertyId &&
         afterCharge.data.currency == d.currency &&
+        'latestCreditDeductionId' in afterCharge.data &&
+        afterCharge.data.latestCreditDeductionId == deductionId &&
+        (
+          (beforeCharge == null &&
+            deductionId == ('cr_' + d.chargeId) &&
+            isApproxEqual(afterCharge.data.amountPaid, d.amount) &&
+            isApproxEqual(afterCharge.data.creditApplied, d.amount)) ||
+          (beforeCharge != null &&
+            isApproxEqual(afterCharge.data.amountPaid - chargePaidBefore(beforeCharge.data), d.amount) &&
+            isApproxEqual(afterCharge.data.creditApplied - chargeCreditBefore(beforeCharge.data), d.amount))
+        ) &&
         isValidCreditDeduction(d);
     }
 
@@ -1005,7 +1220,8 @@ service cloud.firestore {
         isOwnerOrAdmin() ||
         (isManagerAssignedToProperty(existing().propertyId) &&
           existing().status in ['unpaid', 'overdue', 'rejected'] &&
-          (!('amountPaid' in existing()) || existing().amountPaid == 0))
+          chargePaidBefore(existing()) == 0 &&
+          chargeCreditBefore(existing()) == 0)
       );
     }
 

@@ -1,27 +1,40 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { doc, runTransaction, serverTimestamp } from 'firebase/firestore';
-import { Plus, Split, Trash2, Users } from 'lucide-react';
+import {
+  collection,
+  doc,
+  getDocs,
+  query,
+  runTransaction,
+  serverTimestamp,
+  where,
+} from 'firebase/firestore';
+import { AlertTriangle, Plus, Split, Trash2, Users } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import {
   SCHEMA_LIMITS,
   type Charge,
   type ChargeCategory,
   type Lease,
+  type Payment,
   type UserProfile,
 } from '../types';
 import {
   CHARGE_CATEGORIES,
   buildCreditDeductionIdForNewCharge,
+  buildSplitShareChargeId,
   clampStr,
   formatCurrency,
   formatShortDate,
   generateSafeId,
   getChargeAmountPaid,
+  getChargeCreditApplied,
   getDaysUntilDue,
   isOpenChargeStatus,
+  parseSplitPlan,
   todayISO,
+  type EqualSplitPlan,
 } from '../utils/format';
-import { computeCreditApplication } from '../utils/credit';
+import { applyAvailableCreditToLeaseBills, computeCreditApplication } from '../utils/credit';
 import { BottomSheet } from './BottomSheet';
 
 interface SplitBillModalProps {
@@ -30,6 +43,7 @@ interface SplitBillModalProps {
   currentUser: UserProfile;
   charge: Charge | null;
   leases: Lease[];
+  payments?: Payment[];
   onSplitComplete: (createdCount: number, originalTitle: string, totalCreditApplied?: number) => void;
 }
 
@@ -42,8 +56,20 @@ interface SplitItemDraft {
   notes: string;
 }
 
+interface CreditRetryState {
+  remainingChargeIds: string[];
+  createdCount: number;
+  appliedSoFar: number;
+  originalTitle: string;
+  currency: string;
+}
+
 function roundMoney(n: number): number {
   return Math.round((n + Number.EPSILON) * 100) / 100;
+}
+
+function isSplittableStatus(status: Charge['status']): boolean {
+  return status === 'unpaid' || status === 'overdue' || status === 'rejected';
 }
 
 export const SplitBillModal: React.FC<SplitBillModalProps> = ({
@@ -52,6 +78,7 @@ export const SplitBillModal: React.FC<SplitBillModalProps> = ({
   currentUser,
   charge,
   leases,
+  payments = [],
   onSplitComplete,
 }) => {
   const [mode, setMode] = useState<'items' | 'tenants'>('items');
@@ -61,18 +88,38 @@ export const SplitBillModal: React.FC<SplitBillModalProps> = ({
   const [notifyTenants, setNotifyTenants] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [persistedPlan, setPersistedPlan] = useState<EqualSplitPlan | null>(null);
+  const [creditRetry, setCreditRetry] = useState<CreditRetryState | null>(null);
 
   const activeLeases = useMemo(
     () => leases.filter((l) => l.status !== 'ended'),
     [leases],
   );
 
+  const initialLockedPlan = useMemo(
+    () => parseSplitPlan(charge?.splitPlanJson),
+    [charge?.splitPlanJson],
+  );
+
+  const activeLockedPlan = persistedPlan || initialLockedPlan;
+
   useEffect(() => {
     if (!open || !charge) return;
-    setMode('items');
+    const plan = parseSplitPlan(charge.splitPlanJson);
+    setPersistedPlan(plan);
+    setCreditRetry(null);
     setError(null);
     setRequireExactSum(true);
-    setNotifyTenants(true);
+
+    if (plan) {
+      setMode('tenants');
+      setSelectedLeaseIds(plan.leaseIds);
+      setNotifyTenants(plan.notifyTenants);
+    } else {
+      setMode('items');
+      setNotifyTenants(true);
+      setSelectedLeaseIds([charge.leaseId]);
+    }
 
     const baseTitle = charge.title.replace(/\s*(bill|charge|total|rent)$/i, '').trim() || charge.title;
     const isRent = charge.category === 'rent';
@@ -94,9 +141,6 @@ export const SplitBillModal: React.FC<SplitBillModalProps> = ({
         notes: '',
       },
     ]);
-
-    // Pre-select the original lease (plus roommates/units in same property if splitting by tenant)
-    setSelectedLeaseIds([charge.leaseId]);
   }, [open, charge]);
 
   const itemTotal = useMemo(
@@ -124,7 +168,14 @@ export const SplitBillModal: React.FC<SplitBillModalProps> = ({
   }, [activeLeases, charge]);
 
   const equalShares = useMemo(() => {
-    if (!charge || selectedLeaseIds.length === 0) return [];
+    if (!charge) return [];
+    if (activeLockedPlan) {
+      return activeLockedPlan.leaseIds.map((lid, idx) => ({
+        leaseId: lid,
+        amount: activeLockedPlan.amounts[idx],
+      }));
+    }
+    if (selectedLeaseIds.length === 0) return [];
     const count = selectedLeaseIds.length;
     const base = Math.floor((charge.amount * 100) / count) / 100;
     const totalBaseCents = Math.round(base * 100) * count;
@@ -133,13 +184,51 @@ export const SplitBillModal: React.FC<SplitBillModalProps> = ({
       leaseId: lid,
       amount: roundMoney(base + (idx < remainderCents ? 0.01 : 0)),
     }));
-  }, [charge, selectedLeaseIds]);
+  }, [charge, selectedLeaseIds, activeLockedPlan]);
 
   if (!charge) return null;
 
+  const hasLocalPaymentOrProof = payments.some(
+    (p) => p.chargeId === charge.id && (p.status === 'pending' || p.status === 'accepted'),
+  );
+
   const canModifyOriginal =
-    (charge.status === 'unpaid' || charge.status === 'overdue' || charge.status === 'rejected') &&
-    getChargeAmountPaid(charge) <= 0;
+    isSplittableStatus(charge.status) &&
+    getChargeAmountPaid(charge) <= 0 &&
+    getChargeCreditApplied(charge) <= 0 &&
+    !hasLocalPaymentOrProof;
+
+  const assertNoPaymentsInFirestore = async (origCharge: Charge) => {
+    const paySnap = await getDocs(
+      query(
+        collection(db, 'payments'),
+        where('propertyId', '==', origCharge.propertyId),
+        where('chargeId', '==', origCharge.id),
+      ),
+    );
+    const hasBlockingPayment = paySnap.docs.some((d) => {
+      const p = d.data() as Payment;
+      return p.status === 'pending' || p.status === 'accepted';
+    });
+    if (hasBlockingPayment) {
+      throw new Error(
+        'This bill cannot be split because it has a pending or accepted payment. Review or reject pending proofs first.',
+      );
+    }
+  };
+
+  const assertOriginalSplittable = (liveOrig: Charge) => {
+    if (
+      !isSplittableStatus(liveOrig.status) ||
+      !isOpenChargeStatus(liveOrig.status) ||
+      getChargeAmountPaid(liveOrig) > 0 ||
+      getChargeCreditApplied(liveOrig) > 0
+    ) {
+      throw new Error(
+        'This bill can no longer be split because a payment or advance credit was recorded, or it is under review.',
+      );
+    }
+  };
 
   const addItemRow = (presetCategory?: ChargeCategory) => {
     const cat: ChargeCategory = presetCategory || 'other';
@@ -176,17 +265,63 @@ export const SplitBillModal: React.FC<SplitBillModalProps> = ({
   };
 
   const toggleLeaseSelection = (leaseId: string) => {
+    if (activeLockedPlan) return;
     setSelectedLeaseIds((prev) =>
       prev.includes(leaseId) ? prev.filter((id) => id !== leaseId) : [...prev, leaseId],
     );
   };
 
+  const handleRetryCredit = async () => {
+    if (!creditRetry || !charge) return;
+    setError(null);
+    setSaving(true);
+    try {
+      const creditRes = await applyAvailableCreditToLeaseBills({
+        propertyId: charge.propertyId,
+        leaseId: charge.leaseId,
+        currentUser,
+        source: 'auto_split_bill',
+        chargeIds: creditRetry.remainingChargeIds,
+      });
+      const totalApplied = roundMoney(creditRetry.appliedSoFar + creditRes.totalApplied);
+      if (creditRes.failedChargeIds.length > 0) {
+        setCreditRetry({
+          ...creditRetry,
+          remainingChargeIds: creditRes.failedChargeIds,
+          appliedSoFar: totalApplied,
+        });
+        setError(
+          `Applied ${formatCurrency(creditRes.totalApplied, creditRetry.currency)} in this retry, but ${creditRes.failedChargeIds.length} replacement bill(s) still failed. Please retry again.`,
+        );
+        return;
+      }
+      onSplitComplete(creditRetry.createdCount, creditRetry.originalTitle, totalApplied);
+      setCreditRetry(null);
+      onClose();
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Could not finish applying advance credit. Please try again.',
+      );
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (creditRetry) {
+      await handleRetryCredit();
+      return;
+    }
+
     setError(null);
 
     if (!canModifyOriginal) {
-      setError('Paid, partially paid, or in-review bills cannot be split.');
+      setError(
+        'Bills with any payment, applied credit, or pending payment proof cannot be split.',
+      );
       return;
     }
 
@@ -194,7 +329,7 @@ export const SplitBillModal: React.FC<SplitBillModalProps> = ({
     try {
       const appliedDate = todayISO();
 
-      if (mode === 'items') {
+      if (mode === 'items' && !activeLockedPlan) {
         const validItems = items.filter((it) => Number(it.amount) > 0 && it.title.trim());
         if (validItems.length < 2) {
           setError('Enter at least 2 bill items with amounts greater than zero.');
@@ -209,27 +344,28 @@ export const SplitBillModal: React.FC<SplitBillModalProps> = ({
           return;
         }
 
-        const outcome = await runTransaction(db, async (tx) => {
+        // Re-check Firestore for any pending or accepted payment on the original bill
+        await assertNoPaymentsInFirestore(charge);
+
+        // Step 1: Atomically replace the original bill with unpaid replacement bills
+        const createdIds = await runTransaction(db, async (tx) => {
           const origRef = doc(db, 'charges', charge.id);
-          const leaseRef = doc(db, 'leases', charge.leaseId);
-          const [origSnap, leaseSnap] = await Promise.all([tx.get(origRef), tx.get(leaseRef)]);
+          const origSnap = await tx.get(origRef);
 
           if (!origSnap.exists()) {
             throw new Error('The original bill no longer exists.');
           }
           const liveOrig = origSnap.data() as Charge;
-          if (!isOpenChargeStatus(liveOrig.status) || getChargeAmountPaid(liveOrig) > 0) {
-            throw new Error('This bill can no longer be split because a payment was already recorded or it is under review.');
+          assertOriginalSplittable(liveOrig);
+          if (parseSplitPlan(liveOrig.splitPlanJson)) {
+            throw new Error(
+              'An equal split across units is already in progress for this bill. Finish that split first.',
+            );
           }
-
-          const initialCredit = leaseSnap.exists()
-            ? Math.max(0, roundMoney(Number((leaseSnap.data() as Lease).creditBalance || 0)))
-            : 0;
-          let runningCredit = initialCredit;
-          let totalCreditApplied = 0;
 
           tx.delete(origRef);
 
+          const newIds: string[] = [];
           const breakdownParts: string[] = [];
           for (const it of validItems) {
             const id = generateSafeId('chg');
@@ -238,12 +374,6 @@ export const SplitBillModal: React.FC<SplitBillModalProps> = ({
             const baseStatus: 'unpaid' | 'overdue' = days !== null && days < 0 ? 'overdue' : 'unpaid';
             const amt = roundMoney(Number(it.amount));
             const cleanTitle = clampStr(it.title, SCHEMA_LIMITS.titleMax);
-
-            const calc = computeCreditApplication(runningCredit, amt, 0, baseStatus);
-            if (calc.applied > 0) {
-              runningCredit = calc.nextCredit;
-              totalCreditApplied = roundMoney(totalCreditApplied + calc.applied);
-            }
 
             tx.set(doc(db, 'charges', id), {
               id,
@@ -257,51 +387,22 @@ export const SplitBillModal: React.FC<SplitBillModalProps> = ({
               title: cleanTitle,
               category: it.category,
               amount: amt,
-              amountPaid: calc.nextAmountPaid,
-              balance: calc.nextBalance,
-              creditApplied: calc.applied,
+              amountPaid: 0,
+              balance: amt,
+              creditApplied: 0,
               currency: charge.currency,
               dueDate: due,
               notes: clampStr(it.notes || `Split from ${charge.title}`, SCHEMA_LIMITS.notesMax),
-              status: calc.nextStatus,
+              status: baseStatus,
               latestPaymentId: '',
+              latestCreditDeductionId: '',
               createdByUid: currentUser.uid,
               createdAt: serverTimestamp(),
               updatedAt: serverTimestamp(),
             });
 
-            if (calc.applied > 0) {
-              const dedId = buildCreditDeductionIdForNewCharge(id);
-              tx.set(doc(db, 'creditDeductions', dedId), {
-                id: dedId,
-                propertyId: charge.propertyId,
-                leaseId: charge.leaseId,
-                chargeId: id,
-                chargeTitle: cleanTitle,
-                unitLabel: charge.unitLabel,
-                tenantUid: charge.tenantUid || '',
-                tenantName: charge.tenantName,
-                tenantEmail: charge.tenantEmail,
-                amount: calc.applied,
-                currency: charge.currency,
-                source: 'auto_split_bill',
-                appliedDate,
-                appliedByUid: currentUser.uid,
-                appliedByName: currentUser.fullName,
-                createdAt: serverTimestamp(),
-              });
-            }
-
-            breakdownParts.push(
-              `${it.title.trim()}: ${formatCurrency(amt, charge.currency)}${calc.applied > 0 ? ` (-${formatCurrency(calc.applied, charge.currency)} credit)` : ''}`,
-            );
-          }
-
-          if (leaseSnap.exists() && runningCredit < initialCredit) {
-            tx.update(leaseRef, {
-              creditBalance: runningCredit,
-              updatedAt: serverTimestamp(),
-            });
+            newIds.push(id);
+            breakdownParts.push(`${it.title.trim()}: ${formatCurrency(amt, charge.currency)}`);
           }
 
           if (notifyTenants && charge.tenantUid) {
@@ -324,168 +425,264 @@ export const SplitBillModal: React.FC<SplitBillModalProps> = ({
             });
           }
 
-          return { createdCount: validItems.length, totalCreditApplied };
+          return newIds;
         });
 
-        onSplitComplete(outcome.createdCount, charge.title, outcome.totalCreditApplied);
-        onClose();
+        // Step 2: Apply available lease credit to the newly created unpaid bills (1 tx per bill)
+        try {
+          const creditRes = await applyAvailableCreditToLeaseBills({
+            propertyId: charge.propertyId,
+            leaseId: charge.leaseId,
+            currentUser,
+            source: 'auto_split_bill',
+            chargeIds: createdIds,
+          });
+          if (creditRes.failedChargeIds.length > 0) {
+            setCreditRetry({
+              remainingChargeIds: creditRes.failedChargeIds,
+              createdCount: createdIds.length,
+              appliedSoFar: creditRes.totalApplied,
+              originalTitle: charge.title,
+              currency: charge.currency,
+            });
+            setError(
+              `Original bill was deleted and ${createdIds.length} replacement bill(s) were created, but applying advance credit failed for ${creditRes.failedChargeIds.length} bill(s). Use Retry Applying Credit below — no bills will be duplicated.`,
+            );
+            setSaving(false);
+            return;
+          }
+          onSplitComplete(createdIds.length, charge.title, creditRes.totalApplied);
+          onClose();
+        } catch (creditErr) {
+          setCreditRetry({
+            remainingChargeIds: createdIds,
+            createdCount: createdIds.length,
+            appliedSoFar: 0,
+            originalTitle: charge.title,
+            currency: charge.currency,
+          });
+          setError(
+            `Original bill was deleted and ${createdIds.length} replacement bill(s) were created, but applying advance credit failed (${creditErr instanceof Error ? creditErr.message : 'unknown error'}). Use Retry Applying Credit below — no bills will be duplicated.`,
+          );
+          setSaving(false);
+          return;
+        }
       } else {
-        if (selectedLeaseIds.length < 2) {
+        // Equal split mode across units/tenants with persisted splitPlanJson lock + 1 tx per share
+        const plan: EqualSplitPlan = activeLockedPlan || {
+          leaseIds: equalShares.map((s) => s.leaseId),
+          amounts: equalShares.map((s) => s.amount),
+          notifyTenants,
+        };
+
+        if (plan.leaseIds.length < 2) {
           setError('Select at least 2 units or tenants to split this bill across.');
           setSaving(false);
           return;
         }
 
-        const totalShares = selectedLeaseIds.length;
-        const shareEntries = equalShares
-          .map((share, idx) => ({
-            share,
-            idx,
-            targetLease: leases.find((l) => l.id === share.leaseId) || null,
-          }))
-          .filter((entry): entry is { share: (typeof equalShares)[number]; idx: number; targetLease: Lease } => entry.targetLease !== null);
+        const planJson = JSON.stringify(plan);
+        if (planJson.length > 4000) {
+          setError('Too many units selected to save the split plan safely. Split across fewer units.');
+          setSaving(false);
+          return;
+        }
 
-        const outcome = await runTransaction(db, async (tx) => {
-          const origRef = doc(db, 'charges', charge.id);
-          const uniqueLeaseIds = Array.from(new Set(shareEntries.map((e) => e.targetLease.id)));
-          const leaseRefs = uniqueLeaseIds.map((lid) => doc(db, 'leases', lid));
+        // Re-check Firestore for any pending or accepted payment on the original bill
+        await assertNoPaymentsInFirestore(charge);
 
-          const [origSnap, leaseSnaps] = await Promise.all([
-            tx.get(origRef),
-            Promise.all(leaseRefs.map((ref) => tx.get(ref))),
-          ]);
+        // Step 1: Lock the original bill with splitPlanJson (blocks payments across all devices)
+        if (!activeLockedPlan) {
+          const lockedPlanResult = await runTransaction(db, async (tx) => {
+            const origRef = doc(db, 'charges', charge.id);
+            const origSnap = await tx.get(origRef);
+            if (!origSnap.exists()) {
+              throw new Error('The original bill no longer exists.');
+            }
+            const liveOrig = origSnap.data() as Charge;
+            assertOriginalSplittable(liveOrig);
 
-          if (!origSnap.exists()) {
-            throw new Error('The original bill no longer exists.');
-          }
-          const liveOrig = origSnap.data() as Charge;
-          if (!isOpenChargeStatus(liveOrig.status) || getChargeAmountPaid(liveOrig) > 0) {
-            throw new Error('This bill can no longer be split because a payment was already recorded or it is under review.');
-          }
-
-          const remainingCredit = new Map<string, number>();
-          const initialCredit = new Map<string, number>();
-          for (let i = 0; i < uniqueLeaseIds.length; i += 1) {
-            const liveCredit = leaseSnaps[i].exists()
-              ? Math.max(0, roundMoney(Number((leaseSnaps[i].data() as Lease).creditBalance || 0)))
-              : 0;
-            remainingCredit.set(uniqueLeaseIds[i], liveCredit);
-            initialCredit.set(uniqueLeaseIds[i], liveCredit);
-          }
-
-          tx.delete(origRef);
-          let createdCount = 0;
-          let totalCreditApplied = 0;
-
-          for (const { share, idx, targetLease } of shareEntries) {
-            const id = generateSafeId('chg');
-            const days = getDaysUntilDue(charge.dueDate);
-            const baseStatus: 'unpaid' | 'overdue' = days !== null && days < 0 ? 'overdue' : 'unpaid';
-            const curr = targetLease.currency || charge.currency;
-            const shareTitle = clampStr(
-              `${charge.title} (Split ${idx + 1}/${totalShares})`,
-              SCHEMA_LIMITS.titleMax,
-            );
-            const avail = remainingCredit.get(targetLease.id) || 0;
-            const calc = computeCreditApplication(avail, share.amount, 0, baseStatus);
-            if (calc.applied > 0) {
-              remainingCredit.set(targetLease.id, calc.nextCredit);
-              totalCreditApplied = roundMoney(totalCreditApplied + calc.applied);
+            const existingPlan = parseSplitPlan(liveOrig.splitPlanJson);
+            if (existingPlan) {
+              return existingPlan;
             }
 
-            tx.set(doc(db, 'charges', id), {
-              id,
-              propertyId: targetLease.propertyId,
-              propertyName: targetLease.propertyName,
-              leaseId: targetLease.id,
-              unitLabel: targetLease.unitLabel,
-              tenantUid: targetLease.tenantUid,
-              tenantName: targetLease.tenantName,
-              tenantEmail: targetLease.tenantEmail,
-              title: shareTitle,
-              category: charge.category,
-              amount: share.amount,
-              amountPaid: calc.nextAmountPaid,
-              balance: calc.nextBalance,
-              creditApplied: calc.applied,
-              currency: curr,
-              dueDate: charge.dueDate,
-              notes: clampStr(
-                `Equal split (${totalShares} ways) of ${formatCurrency(charge.amount, charge.currency)}${charge.notes ? ` · ${charge.notes}` : ''}`,
-                SCHEMA_LIMITS.notesMax,
-              ),
-              status: calc.nextStatus,
-              latestPaymentId: '',
-              createdByUid: currentUser.uid,
-              createdAt: serverTimestamp(),
+            tx.update(origRef, {
+              splitPlanJson: planJson,
               updatedAt: serverTimestamp(),
             });
+            return plan;
+          });
+          setPersistedPlan(lockedPlanResult);
+          setSelectedLeaseIds(lockedPlanResult.leaseIds);
+          setNotifyTenants(lockedPlanResult.notifyTenants);
+        }
 
-            if (calc.applied > 0) {
-              const dedId = buildCreditDeductionIdForNewCharge(id);
-              tx.set(doc(db, 'creditDeductions', dedId), {
-                id: dedId,
+        const activePlan = activeLockedPlan || plan;
+        const totalShares = activePlan.leaseIds.length;
+        let createdCount = 0;
+        let skippedExisting = 0;
+        let totalCreditApplied = 0;
+        const failed: { label: string; message: string }[] = [];
+
+        // Step 2: Create each share in its own transaction with fixed split_ ID and splitFromChargeId lock
+        for (let idx = 0; idx < activePlan.leaseIds.length; idx += 1) {
+          const targetLeaseId = activePlan.leaseIds[idx];
+          const shareAmount = activePlan.amounts[idx];
+          const targetLease = leases.find((l) => l.id === targetLeaseId) || null;
+          if (!targetLease) {
+            failed.push({ label: targetLeaseId, message: 'Lease not found.' });
+            continue;
+          }
+
+          const shareId = buildSplitShareChargeId(charge.id, targetLease.id);
+          const days = getDaysUntilDue(charge.dueDate);
+          const baseStatus: 'unpaid' | 'overdue' = days !== null && days < 0 ? 'overdue' : 'unpaid';
+          const curr = targetLease.currency || charge.currency;
+          const shareTitle = clampStr(
+            `${charge.title} (Split ${idx + 1}/${totalShares})`,
+            SCHEMA_LIMITS.titleMax,
+          );
+
+          try {
+            const txRes = await runTransaction(db, async (tx) => {
+              const shareRef = doc(db, 'charges', shareId);
+              const leaseRef = doc(db, 'leases', targetLease.id);
+              const [shareSnap, leaseSnap] = await Promise.all([
+                tx.get(shareRef),
+                tx.get(leaseRef),
+              ]);
+
+              if (shareSnap.exists()) {
+                return { created: false, skipped: true, applied: 0 };
+              }
+
+              const liveCredit = leaseSnap.exists()
+                ? Math.max(0, roundMoney(Number((leaseSnap.data() as Lease).creditBalance || 0)))
+                : 0;
+              const calc = computeCreditApplication(liveCredit, shareAmount, 0, baseStatus);
+              const dedId =
+                calc.applied > 0 && leaseSnap.exists()
+                  ? buildCreditDeductionIdForNewCharge(shareId)
+                  : '';
+
+              tx.set(shareRef, {
+                id: shareId,
                 propertyId: targetLease.propertyId,
+                propertyName: targetLease.propertyName,
                 leaseId: targetLease.id,
-                chargeId: id,
-                chargeTitle: shareTitle,
                 unitLabel: targetLease.unitLabel,
-                tenantUid: targetLease.tenantUid || '',
+                tenantUid: targetLease.tenantUid,
                 tenantName: targetLease.tenantName,
                 tenantEmail: targetLease.tenantEmail,
-                amount: calc.applied,
+                title: shareTitle,
+                category: charge.category,
+                amount: shareAmount,
+                amountPaid: calc.nextAmountPaid,
+                balance: calc.nextBalance,
+                creditApplied: calc.applied,
                 currency: curr,
-                source: 'auto_split_bill',
-                appliedDate,
-                appliedByUid: currentUser.uid,
-                appliedByName: currentUser.fullName,
-                createdAt: serverTimestamp(),
-              });
-            }
-
-            createdCount += 1;
-
-            if (notifyTenants && targetLease.tenantUid) {
-              const notifId = generateSafeId('ntf');
-              const creditNote =
-                calc.applied > 0
-                  ? ` Advance credit applied: -${formatCurrency(calc.applied, curr)}. Balance due: ${formatCurrency(calc.nextBalance, curr)}.`
-                  : '';
-              tx.set(doc(db, 'notifications', notifId), {
-                id: notifId,
-                recipientUid: targetLease.tenantUid,
-                senderUid: currentUser.uid,
-                senderName: currentUser.fullName,
-                type: 'billing_notice',
-                title: `Shared bill: ${charge.title}`,
-                body: clampStr(
-                  `Your share for ${targetLease.unitLabel} is ${formatCurrency(share.amount, curr)} (split ${totalShares} ways), due ${formatShortDate(charge.dueDate)}.${creditNote}`,
-                  SCHEMA_LIMITS.notifBodyMax,
+                dueDate: charge.dueDate,
+                notes: clampStr(
+                  `Equal split (${totalShares} ways) of ${formatCurrency(charge.amount, charge.currency)}${charge.notes ? ` · ${charge.notes}` : ''}`,
+                  SCHEMA_LIMITS.notesMax,
                 ),
-                relatedId: id,
-                read: false,
+                status: calc.nextStatus,
+                latestPaymentId: '',
+                latestCreditDeductionId: dedId,
+                splitFromChargeId: charge.id,
+                createdByUid: currentUser.uid,
                 createdAt: serverTimestamp(),
                 updatedAt: serverTimestamp(),
               });
-            }
-          }
 
-          for (let i = 0; i < uniqueLeaseIds.length; i += 1) {
-            const lid = uniqueLeaseIds[i];
-            const nextCred = remainingCredit.get(lid) || 0;
-            const prevCred = initialCredit.get(lid) || 0;
-            if (leaseSnaps[i].exists() && nextCred < prevCred) {
-              tx.update(leaseRefs[i], {
-                creditBalance: nextCred,
-                updatedAt: serverTimestamp(),
-              });
-            }
-          }
+              if (dedId && leaseSnap.exists()) {
+                tx.set(doc(db, 'creditDeductions', dedId), {
+                  id: dedId,
+                  propertyId: targetLease.propertyId,
+                  leaseId: targetLease.id,
+                  chargeId: shareId,
+                  chargeTitle: shareTitle,
+                  unitLabel: targetLease.unitLabel,
+                  tenantUid: targetLease.tenantUid || '',
+                  tenantName: targetLease.tenantName,
+                  tenantEmail: targetLease.tenantEmail,
+                  amount: calc.applied,
+                  currency: curr,
+                  source: 'auto_split_bill',
+                  appliedDate,
+                  appliedByUid: currentUser.uid,
+                  appliedByName: currentUser.fullName,
+                  createdAt: serverTimestamp(),
+                });
+                tx.update(leaseRef, {
+                  creditBalance: calc.nextCredit,
+                  lastCreditDeductionId: dedId,
+                  updatedAt: serverTimestamp(),
+                });
+              }
 
-          return { createdCount, totalCreditApplied };
+              if (activePlan.notifyTenants && targetLease.tenantUid) {
+                const notifId = generateSafeId('ntf');
+                const creditNote =
+                  calc.applied > 0
+                    ? ` Advance credit applied: -${formatCurrency(calc.applied, curr)}. Balance due: ${formatCurrency(calc.nextBalance, curr)}.`
+                    : '';
+                tx.set(doc(db, 'notifications', notifId), {
+                  id: notifId,
+                  recipientUid: targetLease.tenantUid,
+                  senderUid: currentUser.uid,
+                  senderName: currentUser.fullName,
+                  type: 'billing_notice',
+                  title: `Shared bill: ${charge.title}`,
+                  body: clampStr(
+                    `Your share for ${targetLease.unitLabel} is ${formatCurrency(shareAmount, curr)} (split ${totalShares} ways), due ${formatShortDate(charge.dueDate)}.${creditNote}`,
+                    SCHEMA_LIMITS.notifBodyMax,
+                  ),
+                  relatedId: shareId,
+                  read: false,
+                  createdAt: serverTimestamp(),
+                  updatedAt: serverTimestamp(),
+                });
+              }
+
+              return { created: true, skipped: false, applied: calc.applied };
+            });
+
+            if (txRes.skipped) {
+              skippedExisting += 1;
+            } else if (txRes.created) {
+              createdCount += 1;
+              totalCreditApplied = roundMoney(totalCreditApplied + txRes.applied);
+            }
+          } catch (err) {
+            failed.push({
+              label: `${targetLease.unitLabel} (${targetLease.tenantName})`,
+              message: err instanceof Error ? err.message : 'Transaction failed.',
+            });
+          }
+        }
+
+        if (failed.length > 0) {
+          const names = failed.map((f) => f.label).join(', ');
+          setError(
+            `Original bill is still open and locked against payments (shares created: ${createdCount}, already existed: ${skippedExisting}). Failed for: ${names}. Retry to finish with the exact same tenants and amounts.`,
+          );
+          setSaving(false);
+          return;
+        }
+
+        // Step 3: Delete original bill ONLY after all shares exist, unlocking shares for payment
+        await runTransaction(db, async (tx) => {
+          const origRef = doc(db, 'charges', charge.id);
+          const origSnap = await tx.get(origRef);
+          if (!origSnap.exists()) return;
+          const liveOrig = origSnap.data() as Charge;
+          assertOriginalSplittable(liveOrig);
+          tx.delete(origRef);
         });
 
-        onSplitComplete(outcome.createdCount, charge.title, outcome.totalCreditApplied);
+        onSplitComplete(totalShares, charge.title, totalCreditApplied);
         onClose();
       }
     } catch (err) {
@@ -501,7 +698,13 @@ export const SplitBillModal: React.FC<SplitBillModalProps> = ({
   return (
     <BottomSheet
       open={open}
-      onClose={() => !saving && onClose()}
+      onClose={() => {
+        if (saving) return;
+        if (creditRetry) {
+          onSplitComplete(creditRetry.createdCount, creditRetry.originalTitle, creditRetry.appliedSoFar);
+        }
+        onClose();
+      }}
       title="Split Bill"
       subtitle={`Original: ${charge.title} · ${formatCurrency(charge.amount, charge.currency)} (${charge.unitLabel})`}
       maxWidthClass="sm:max-w-xl"
@@ -511,240 +714,302 @@ export const SplitBillModal: React.FC<SplitBillModalProps> = ({
           <div className="rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-sm text-red-800">{error}</div>
         )}
 
-        <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-xl">
-          <button
-            type="button"
-            onClick={() => setMode('items')}
-            className={`min-h-[40px] inline-flex items-center justify-center gap-1.5 rounded-lg text-xs sm:text-sm font-medium transition-colors cursor-pointer ${
-              mode === 'items' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <Split className="w-4 h-4 shrink-0" />
-            Rent & Utilities
-          </button>
-          <button
-            type="button"
-            onClick={() => setMode('tenants')}
-            className={`min-h-[40px] inline-flex items-center justify-center gap-1.5 rounded-lg text-xs sm:text-sm font-medium transition-colors cursor-pointer ${
-              mode === 'tenants' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <Users className="w-4 h-4 shrink-0" />
-            Split by Units
-          </button>
-        </div>
-
-        {mode === 'items' ? (
-          <div className="space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => addItemRow('electricity')}
-                  className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 font-medium cursor-pointer"
-                >
-                  + Electric
-                </button>
-                <button
-                  type="button"
-                  onClick={() => addItemRow('water')}
-                  className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 font-medium cursor-pointer"
-                >
-                  + Water
-                </button>
-                <button
-                  type="button"
-                  onClick={() => addItemRow('parking')}
-                  className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 font-medium cursor-pointer"
-                >
-                  + Parking
-                </button>
-                <button
-                  type="button"
-                  onClick={() => addItemRow('other')}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 font-medium cursor-pointer"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  Add Line
-                </button>
+        {creditRetry ? (
+          <div className="rounded-xl bg-amber-50 border border-amber-200 px-4 py-3.5 space-y-2 text-sm text-amber-900">
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <p className="font-semibold">Replacement bills created — credit step pending</p>
+                <p className="text-xs leading-relaxed">
+                  The original bill was removed and {creditRetry.createdCount} replacement bill(s) are saved.{' '}
+                  {creditRetry.remainingChargeIds.length} bill(s) still need advance credit checked/applied.
+                  Retrying only runs the credit step and will not duplicate any bills.
+                </p>
               </div>
-              <button
-                type="button"
-                onClick={autoBalanceFirstRow}
-                className="text-[#14532D] font-medium hover:underline cursor-pointer"
-              >
-                Auto-adjust 1st line
-              </button>
-            </div>
-
-            <div className="space-y-2.5 max-h-72 overflow-y-auto pr-0.5">
-              {items.map((item, idx) => (
-                <div key={item.key} className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
-                      Bill Part {idx + 1}
-                    </span>
-                    {items.length > 2 && (
-                      <button
-                        type="button"
-                        onClick={() => removeItem(item.key)}
-                        className="text-slate-400 hover:text-[#B91C1C] cursor-pointer"
-                        aria-label={`Remove line ${idx + 1}`}
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    )}
-                  </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
-                    <input
-                      type="text"
-                      required
-                      value={item.title}
-                      onChange={(e) => updateItem(item.key, { title: e.target.value })}
-                      maxLength={SCHEMA_LIMITS.titleMax}
-                      placeholder="Label (e.g. Monthly Rent)"
-                      className="sm:col-span-5 h-10 px-3 rounded-lg bg-white border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-[#14532D]/20 focus:border-[#14532D]"
-                    />
-                    <select
-                      value={item.category}
-                      onChange={(e) => updateItem(item.key, { category: e.target.value as ChargeCategory })}
-                      className="sm:col-span-4 h-10 px-2.5 rounded-lg bg-white border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-[#14532D]/20 focus:border-[#14532D]"
-                    >
-                      {CHARGE_CATEGORIES.map((c) => (
-                        <option key={c.value} value={c.value}>
-                          {c.label}
-                        </option>
-                      ))}
-                    </select>
-                    <input
-                      type="number"
-                      min="0.01"
-                      step="0.01"
-                      required
-                      value={item.amount}
-                      onChange={(e) => updateItem(item.key, { amount: e.target.value })}
-                      placeholder="0.00"
-                      className="sm:col-span-3 h-10 px-3 rounded-lg bg-white border border-slate-200 text-sm font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-[#14532D]/20 focus:border-[#14532D]"
-                    />
-                  </div>
-                  <input
-                    type="text"
-                    value={item.notes}
-                    onChange={(e) => updateItem(item.key, { notes: e.target.value })}
-                    maxLength={SCHEMA_LIMITS.notesMax}
-                    placeholder="Optional note / meter reading"
-                    className="w-full h-9 px-3 rounded-lg bg-white border border-slate-200 text-xs focus:outline-none focus:ring-2 focus:ring-[#14532D]/20 focus:border-[#14532D]"
-                  />
-                </div>
-              ))}
-            </div>
-
-            <div className="rounded-xl border border-slate-200/80 bg-white p-3.5 space-y-2 text-xs">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-slate-500">Original total</span>
-                <span className="font-mono font-semibold text-slate-900 tabular-nums">
-                  {formatCurrency(charge.amount, charge.currency)}
-                </span>
-              </div>
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-slate-500">Split items sum</span>
-                <span
-                  className={`font-mono font-semibold tabular-nums ${
-                    Math.abs(remaining) <= 0.01 ? 'text-[#166534]' : 'text-[#B45309]'
-                  }`}
-                >
-                  {formatCurrency(itemTotal, charge.currency)}
-                  {Math.abs(remaining) > 0.01
-                    ? remaining > 0
-                      ? ` (${formatCurrency(remaining, charge.currency)} left)`
-                      : ` (${formatCurrency(Math.abs(remaining), charge.currency)} over)`
-                    : ' (Exact match)'}
-                </span>
-              </div>
-              <label className="pt-1 flex items-center gap-2 text-slate-600 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={requireExactSum}
-                  onChange={(e) => setRequireExactSum(e.target.checked)}
-                  className="h-4 w-4 rounded accent-[#14532D]"
-                />
-                <span>Require split total to match original bill</span>
-              </label>
             </div>
           </div>
         ) : (
-          <div className="space-y-3">
-            <p className="text-xs text-slate-600 leading-relaxed">
-              Choose the units or tenants who will share{' '}
-              <strong className="text-slate-900">{formatCurrency(charge.amount, charge.currency)}</strong> equally.
-            </p>
+          <>
+            {!canModifyOriginal && (
+              <div className="rounded-xl bg-amber-50 border border-amber-200 px-3.5 py-2.5 text-xs text-amber-900 flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                <span>
+                  This bill cannot be split because it has a payment, applied advance credit, or pending payment proof.
+                </span>
+              </div>
+            )}
 
-            <div className="rounded-xl border border-slate-200/80 bg-white max-h-60 overflow-y-auto divide-y divide-slate-100">
-              {candidateLeases.map((lease) => {
-                const checked = selectedLeaseIds.includes(lease.id);
-                const share = equalShares.find((s) => s.leaseId === lease.id);
-                return (
-                  <label
-                    key={lease.id}
-                    className={`flex items-center justify-between gap-3 px-3.5 py-3 text-sm cursor-pointer transition-colors ${
-                      checked ? 'bg-[#F0FDF4]/60' : 'hover:bg-slate-50'
-                    }`}
-                  >
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() => toggleLeaseSelection(lease.id)}
-                        className="h-4 w-4 rounded accent-[#14532D] shrink-0"
-                      />
-                      <div className="min-w-0">
-                        <p className="font-medium text-slate-900 truncate">
-                          {lease.unitLabel} · {lease.tenantName}
-                        </p>
-                        <p className="text-xs text-slate-500 truncate">{lease.propertyName}</p>
-                      </div>
-                    </div>
-                    {checked && share && (
-                      <span className="font-mono text-xs font-semibold text-[#14532D] tabular-nums shrink-0">
-                        {formatCurrency(share.amount, charge.currency)}
-                      </span>
-                    )}
-                  </label>
-                );
-              })}
+            {activeLockedPlan && (
+              <div className="rounded-xl bg-amber-50 border border-amber-200 px-3.5 py-3 text-xs text-amber-900 flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                <span>
+                  <strong>Original bill is still open:</strong> an equal split is already in progress.
+                  Payments are blocked on both the original bill and its shares until every share finishes.
+                  Retrying uses the exact same tenants and amounts.
+                </span>
+              </div>
+            )}
+
+            <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-xl">
+              <button
+                type="button"
+                disabled={!!activeLockedPlan}
+                onClick={() => setMode('items')}
+                className={`min-h-[40px] inline-flex items-center justify-center gap-1.5 rounded-lg text-xs sm:text-sm font-medium transition-colors ${
+                  activeLockedPlan ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'
+                } ${
+                  mode === 'items' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Split className="w-4 h-4 shrink-0" />
+                Rent & Utilities
+              </button>
+              <button
+                type="button"
+                onClick={() => setMode('tenants')}
+                className={`min-h-[40px] inline-flex items-center justify-center gap-1.5 rounded-lg text-xs sm:text-sm font-medium transition-colors cursor-pointer ${
+                  mode === 'tenants' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Users className="w-4 h-4 shrink-0" />
+                Split by Units
+              </button>
             </div>
-          </div>
-        )}
 
-        <label className="flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
-          <input
-            type="checkbox"
-            checked={notifyTenants}
-            onChange={(e) => setNotifyTenants(e.target.checked)}
-            className="h-4 w-4 rounded accent-[#14532D]"
-          />
-          <span>Send billing notice notification to linked tenant(s)</span>
-        </label>
+            {mode === 'items' ? (
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => addItemRow('electricity')}
+                      className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 font-medium cursor-pointer"
+                    >
+                      + Electric
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => addItemRow('water')}
+                      className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 font-medium cursor-pointer"
+                    >
+                      + Water
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => addItemRow('parking')}
+                      className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 font-medium cursor-pointer"
+                    >
+                      + Parking
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => addItemRow('other')}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 font-medium cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      Add Line
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={autoBalanceFirstRow}
+                    className="text-[#14532D] font-medium hover:underline cursor-pointer"
+                  >
+                    Auto-adjust 1st line
+                  </button>
+                </div>
+
+                <div className="space-y-2.5 max-h-72 overflow-y-auto pr-0.5">
+                  {items.map((item, idx) => (
+                    <div key={item.key} className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                          Bill Part {idx + 1}
+                        </span>
+                        {items.length > 2 && (
+                          <button
+                            type="button"
+                            onClick={() => removeItem(item.key)}
+                            className="text-slate-400 hover:text-[#B91C1C] cursor-pointer"
+                            aria-label={`Remove line ${idx + 1}`}
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                        <input
+                          type="text"
+                          required
+                          value={item.title}
+                          onChange={(e) => updateItem(item.key, { title: e.target.value })}
+                          maxLength={SCHEMA_LIMITS.titleMax}
+                          placeholder="Label (e.g. Monthly Rent)"
+                          className="sm:col-span-5 h-10 px-3 rounded-lg bg-white border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-[#14532D]/20 focus:border-[#14532D]"
+                        />
+                        <select
+                          value={item.category}
+                          onChange={(e) => updateItem(item.key, { category: e.target.value as ChargeCategory })}
+                          className="sm:col-span-4 h-10 px-2.5 rounded-lg bg-white border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-[#14532D]/20 focus:border-[#14532D]"
+                        >
+                          {CHARGE_CATEGORIES.map((c) => (
+                            <option key={c.value} value={c.value}>
+                              {c.label}
+                            </option>
+                          ))}
+                        </select>
+                        <input
+                          type="number"
+                          min="0.01"
+                          step="0.01"
+                          required
+                          value={item.amount}
+                          onChange={(e) => updateItem(item.key, { amount: e.target.value })}
+                          placeholder="0.00"
+                          className="sm:col-span-3 h-10 px-3 rounded-lg bg-white border border-slate-200 text-sm font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-[#14532D]/20 focus:border-[#14532D]"
+                        />
+                      </div>
+                      <input
+                        type="text"
+                        value={item.notes}
+                        onChange={(e) => updateItem(item.key, { notes: e.target.value })}
+                        maxLength={SCHEMA_LIMITS.notesMax}
+                        placeholder="Optional note / meter reading"
+                        className="w-full h-9 px-3 rounded-lg bg-white border border-slate-200 text-xs focus:outline-none focus:ring-2 focus:ring-[#14532D]/20 focus:border-[#14532D]"
+                      />
+                    </div>
+                  ))}
+                </div>
+
+                <div className="rounded-xl border border-slate-200/80 bg-white p-3.5 space-y-2 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-slate-500">Original total</span>
+                    <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                      {formatCurrency(charge.amount, charge.currency)}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-slate-500">Split items sum</span>
+                    <span
+                      className={`font-mono font-semibold tabular-nums ${
+                        Math.abs(remaining) <= 0.01 ? 'text-[#166534]' : 'text-[#B45309]'
+                      }`}
+                    >
+                      {formatCurrency(itemTotal, charge.currency)}
+                      {Math.abs(remaining) > 0.01
+                        ? remaining > 0
+                          ? ` (${formatCurrency(remaining, charge.currency)} left)`
+                          : ` (${formatCurrency(Math.abs(remaining), charge.currency)} over)`
+                        : ' (Exact match)'}
+                    </span>
+                  </div>
+                  <label className="pt-1 flex items-center gap-2 text-slate-600 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={requireExactSum}
+                      onChange={(e) => setRequireExactSum(e.target.checked)}
+                      className="h-4 w-4 rounded accent-[#14532D]"
+                    />
+                    <span>Require split total to match original bill</span>
+                  </label>
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  {activeLockedPlan
+                    ? 'These tenants and share amounts are locked from the started split:'
+                    : (
+                      <>
+                        Choose the units or tenants who will share{' '}
+                        <strong className="text-slate-900">{formatCurrency(charge.amount, charge.currency)}</strong> equally.
+                      </>
+                    )}
+                </p>
+
+                <div className="rounded-xl border border-slate-200/80 bg-white max-h-60 overflow-y-auto divide-y divide-slate-100">
+                  {candidateLeases.map((lease) => {
+                    const checked = activeLockedPlan
+                      ? activeLockedPlan.leaseIds.includes(lease.id)
+                      : selectedLeaseIds.includes(lease.id);
+                    const share = equalShares.find((s) => s.leaseId === lease.id);
+                    return (
+                      <label
+                        key={lease.id}
+                        className={`flex items-center justify-between gap-3 px-3.5 py-3 text-sm transition-colors ${
+                          activeLockedPlan ? 'cursor-not-allowed opacity-90' : 'cursor-pointer'
+                        } ${checked ? 'bg-[#F0FDF4]/60' : 'hover:bg-slate-50'}`}
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            disabled={!!activeLockedPlan}
+                            onChange={() => toggleLeaseSelection(lease.id)}
+                            className="h-4 w-4 rounded accent-[#14532D] shrink-0"
+                          />
+                          <div className="min-w-0">
+                            <p className="font-medium text-slate-900 truncate">
+                              {lease.unitLabel} · {lease.tenantName}
+                            </p>
+                            <p className="text-xs text-slate-500 truncate">{lease.propertyName}</p>
+                          </div>
+                        </div>
+                        {checked && share && (
+                          <span className="font-mono text-xs font-semibold text-[#14532D] tabular-nums shrink-0">
+                            {formatCurrency(share.amount, charge.currency)}
+                          </span>
+                        )}
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            <label className="flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={notifyTenants}
+                disabled={!!activeLockedPlan}
+                onChange={(e) => setNotifyTenants(e.target.checked)}
+                className="h-4 w-4 rounded accent-[#14532D]"
+              />
+              <span>Send billing notice notification to linked tenant(s)</span>
+            </label>
+          </>
+        )}
 
         <div className="flex flex-col-reverse sm:flex-row sm:items-center justify-end gap-2.5 pt-2">
           <button
             type="button"
             disabled={saving}
-            onClick={onClose}
+            onClick={() => {
+              if (creditRetry) {
+                onSplitComplete(creditRetry.createdCount, creditRetry.originalTitle, creditRetry.appliedSoFar);
+              }
+              onClose();
+            }}
             className="min-h-[44px] px-4 rounded-xl border border-slate-200 text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
           >
-            Cancel
+            {creditRetry ? 'Close' : 'Cancel'}
           </button>
           <button
             type="submit"
-            disabled={saving || !canModifyOriginal}
+            disabled={saving || (!creditRetry && !canModifyOriginal)}
             className="min-h-[44px] px-5 rounded-xl bg-[#14532D] text-white text-sm font-medium hover:bg-[#166534] disabled:opacity-60 cursor-pointer"
           >
             {saving
-              ? 'Splitting...'
-              : mode === 'items'
-                ? 'Replace with Split Bills'
-                : `Split Across ${selectedLeaseIds.length} Units`}
+              ? creditRetry
+                ? 'Applying Credit...'
+                : 'Splitting...'
+              : creditRetry
+                ? 'Retry Applying Credit'
+                : activeLockedPlan
+                  ? `Retry Split (${activeLockedPlan.leaseIds.length} Units)`
+                  : mode === 'items'
+                    ? 'Replace with Split Bills'
+                    : `Split Across ${selectedLeaseIds.length} Units`}
           </button>
         </div>
       </form>

@@ -1,6 +1,16 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { format } from 'date-fns';
-import { doc, runTransaction, serverTimestamp, setDoc } from 'firebase/firestore';
+import {
+  collection,
+  doc,
+  getDocs,
+  query,
+  runTransaction,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+} from 'firebase/firestore';
 import { CalendarClock, Zap } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import {
@@ -59,6 +69,13 @@ export function getMonthlyTargets(
   return unique;
 }
 
+export interface BatchLeaseFailure {
+  leaseId: string;
+  unitLabel: string;
+  tenantName: string;
+  message: string;
+}
+
 export async function runEqualUtilitySplit(params: {
   property: Property;
   leases: Lease[];
@@ -70,7 +87,12 @@ export async function runEqualUtilitySplit(params: {
   notes: string;
   currentUser: UserProfile;
   scheduleId?: string;
-}): Promise<{ createdCount: number; skippedDuplicates: number; totalCreditApplied: number }> {
+}): Promise<{
+  createdCount: number;
+  skippedDuplicates: number;
+  totalCreditApplied: number;
+  failed: BatchLeaseFailure[];
+}> {
   const {
     property,
     leases,
@@ -91,81 +113,69 @@ export async function runEqualUtilitySplit(params: {
   const status: 'unpaid' | 'overdue' = days !== null && days < 0 ? 'overdue' : 'unpaid';
 
   const targets = getMonthlyTargets(leases, property.id, splitBasis);
-  if (targets.length === 0) return { createdCount: 0, skippedDuplicates: 0, totalCreditApplied: 0 };
+  if (targets.length === 0) {
+    return { createdCount: 0, skippedDuplicates: 0, totalCreditApplied: 0, failed: [] };
+  }
+
+  // Check Firestore for legacy random-ID bills for the same lease, category, and month
+  const existingPropSnap = await getDocs(
+    query(collection(db, 'charges'), where('propertyId', '==', property.id)),
+  );
+  const existingMonthLeaseIds = new Set<string>();
+  for (const d of existingPropSnap.docs) {
+    const chg = d.data() as Charge;
+    if (chg.category === category && (chg.dueDate || '').slice(0, 7) === monthKey) {
+      existingMonthLeaseIds.add(chg.leaseId);
+    }
+  }
 
   const base = Math.floor((totalAmount * 100) / targets.length) / 100;
   const totalBaseCents = Math.round(base * 100) * targets.length;
   const remainderCents = Math.round(totalAmount * 100) - totalBaseCents;
 
-  // Check fixed IDs (lease + category + month) and apply lease advance credit inside a transaction
   const appliedDate = todayISO();
   let createdCount = 0;
   let skippedDuplicates = 0;
   let totalCreditApplied = 0;
-  const CHUNK_SIZE = 100;
+  const failed: BatchLeaseFailure[] = [];
 
-  for (let start = 0; start < targets.length; start += CHUNK_SIZE) {
-    const chunk = targets.slice(start, start + CHUNK_SIZE);
-    const isLastChunk = start + CHUNK_SIZE >= targets.length;
+  for (let idx = 0; idx < targets.length; idx += 1) {
+    const lease = targets[idx];
+    if (existingMonthLeaseIds.has(lease.id)) {
+      skippedDuplicates += 1;
+      continue;
+    }
 
-    const chunkResult = await runTransaction(db, async (tx) => {
-      const candidateRefs = chunk.map((lease, offset) => {
-        const idx = start + offset;
-        const chargeId = buildUtilityChargeId(lease.id, category, monthKey);
-        return {
-          lease,
-          idx,
-          chargeId,
-          ref: doc(db, 'charges', chargeId),
-        };
-      });
+    const shareAmt = roundMoney(base + (idx < remainderCents ? 0.01 : 0));
+    const chargeId = buildUtilityChargeId(lease.id, category, monthKey);
+    const chargeRef = doc(db, 'charges', chargeId);
+    const leaseRef = doc(db, 'leases', lease.id);
+    const autoNote = clampStr(
+      `Auto equal split (${targets.length} ${splitBasis === 'unit' ? 'units' : 'tenants'}) of ${formatCurrency(totalAmount, property.currency)}${notes.trim() ? ` · ${notes.trim()}` : ''}`,
+      SCHEMA_LIMITS.notesMax,
+    );
+    const curr = lease.currency || property.currency;
 
-      const uniqueLeaseIds = Array.from(new Set(chunk.map((l) => l.id)));
-      const leaseRefs = uniqueLeaseIds.map((lid) => doc(db, 'leases', lid));
-      const schedRef = isLastChunk && scheduleId ? doc(db, 'utilitySchedules', scheduleId) : null;
+    try {
+      const txRes = await runTransaction(db, async (tx) => {
+        const [chargeSnap, leaseSnap] = await Promise.all([
+          tx.get(chargeRef),
+          tx.get(leaseRef),
+        ]);
 
-      // All reads MUST happen before any writes in a Firestore transaction
-      const [chargeSnaps, leaseSnaps, schedSnap] = await Promise.all([
-        Promise.all(candidateRefs.map((item) => tx.get(item.ref))),
-        Promise.all(leaseRefs.map((ref) => tx.get(ref))),
-        schedRef ? tx.get(schedRef) : Promise.resolve(null),
-      ]);
+        if (chargeSnap.exists()) {
+          return { created: false, skipped: true, applied: 0 };
+        }
 
-      const remainingCredit = new Map<string, number>();
-      const initialCredit = new Map<string, number>();
-      for (let i = 0; i < uniqueLeaseIds.length; i += 1) {
-        const liveCredit = leaseSnaps[i].exists()
-          ? Math.max(0, roundMoney(Number((leaseSnaps[i].data() as Lease).creditBalance || 0)))
+        const liveCredit = leaseSnap.exists()
+          ? Math.max(0, roundMoney(Number((leaseSnap.data() as Lease).creditBalance || 0)))
           : 0;
-        remainingCredit.set(uniqueLeaseIds[i], liveCredit);
-        initialCredit.set(uniqueLeaseIds[i], liveCredit);
-      }
+        const calc = computeCreditApplication(liveCredit, shareAmt, 0, status);
+        const dedId = calc.applied > 0 && leaseSnap.exists()
+          ? buildCreditDeductionIdForNewCharge(chargeId)
+          : '';
 
-      let chunkCreated = 0;
-      let chunkSkipped = 0;
-      let chunkCreditApplied = 0;
-
-      for (let i = 0; i < candidateRefs.length; i += 1) {
-        if (chargeSnaps[i].exists()) {
-          chunkSkipped += 1;
-          continue;
-        }
-        const { lease, idx, chargeId, ref } = candidateRefs[i];
-        const shareAmt = roundMoney(base + (idx < remainderCents ? 0.01 : 0));
-        const avail = remainingCredit.get(lease.id) || 0;
-        const calc = computeCreditApplication(avail, shareAmt, 0, status);
-        if (calc.applied > 0) {
-          remainingCredit.set(lease.id, calc.nextCredit);
-          chunkCreditApplied = roundMoney(chunkCreditApplied + calc.applied);
-        }
-
-        const autoNote = clampStr(
-          `Auto equal split (${targets.length} ${splitBasis === 'unit' ? 'units' : 'tenants'}) of ${formatCurrency(totalAmount, property.currency)}${notes.trim() ? ` · ${notes.trim()}` : ''}`,
-          SCHEMA_LIMITS.notesMax,
-        );
-        const curr = lease.currency || property.currency;
-
-        tx.set(ref, {
+        tx.set(chargeRef, {
           id: chargeId,
           propertyId: property.id,
           propertyName: property.name,
@@ -185,13 +195,13 @@ export async function runEqualUtilitySplit(params: {
           notes: autoNote,
           status: calc.nextStatus,
           latestPaymentId: '',
+          latestCreditDeductionId: dedId,
           createdByUid: currentUser.uid,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
 
-        if (calc.applied > 0) {
-          const dedId = buildCreditDeductionIdForNewCharge(chargeId);
+        if (dedId && leaseSnap.exists()) {
           tx.set(doc(db, 'creditDeductions', dedId), {
             id: dedId,
             propertyId: property.id,
@@ -209,6 +219,11 @@ export async function runEqualUtilitySplit(params: {
             appliedByUid: currentUser.uid,
             appliedByName: currentUser.fullName,
             createdAt: serverTimestamp(),
+          });
+          tx.update(leaseRef, {
+            creditBalance: calc.nextCredit,
+            lastCreditDeductionId: dedId,
+            updatedAt: serverTimestamp(),
           });
         }
 
@@ -235,38 +250,35 @@ export async function runEqualUtilitySplit(params: {
             updatedAt: serverTimestamp(),
           });
         }
-        chunkCreated += 1;
+
+        return { created: true, skipped: false, applied: calc.applied };
+      });
+
+      if (txRes.skipped) {
+        skippedDuplicates += 1;
+      } else if (txRes.created) {
+        createdCount += 1;
+        totalCreditApplied = roundMoney(totalCreditApplied + txRes.applied);
       }
-
-      for (let i = 0; i < uniqueLeaseIds.length; i += 1) {
-        const lid = uniqueLeaseIds[i];
-        const nextCred = remainingCredit.get(lid) || 0;
-        const prevCred = initialCredit.get(lid) || 0;
-        if (leaseSnaps[i].exists() && nextCred < prevCred) {
-          tx.update(leaseRefs[i], {
-            creditBalance: nextCred,
-            updatedAt: serverTimestamp(),
-          });
-        }
-      }
-
-      if (schedRef && schedSnap?.exists()) {
-        tx.update(schedRef, {
-          lastAppliedMonth: monthKey,
-          updatedByUid: currentUser.uid,
-          updatedAt: serverTimestamp(),
-        });
-      }
-
-      return { chunkCreated, chunkSkipped, chunkCreditApplied };
-    });
-
-    createdCount += chunkResult.chunkCreated;
-    skippedDuplicates += chunkResult.chunkSkipped;
-    totalCreditApplied = roundMoney(totalCreditApplied + chunkResult.chunkCreditApplied);
+    } catch (err) {
+      failed.push({
+        leaseId: lease.id,
+        unitLabel: lease.unitLabel,
+        tenantName: lease.tenantName,
+        message: err instanceof Error ? err.message : 'Transaction failed.',
+      });
+    }
   }
 
-  return { createdCount, skippedDuplicates, totalCreditApplied };
+  if (scheduleId && failed.length === 0) {
+    await updateDoc(doc(db, 'utilitySchedules', scheduleId), {
+      lastAppliedMonth: monthKey,
+      updatedByUid: currentUser.uid,
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  return { createdCount, skippedDuplicates, totalCreditApplied, failed };
 }
 
 export const AutoElectricModal: React.FC<AutoElectricModalProps> = ({
@@ -384,6 +396,19 @@ export const AutoElectricModal: React.FC<AutoElectricModalProps> = ({
           currentUser,
           scheduleId,
         });
+        if (res.failed.length > 0) {
+          const names = res.failed.map((f) => `${f.unitLabel} (${f.tenantName})`).join(', ');
+          setError(
+            `Created ${res.createdCount} bill(s) (${res.skippedDuplicates} skipped). Failed for: ${names}. Save & Run again to retry safely.`,
+          );
+          if (res.createdCount > 0) {
+            onSaved(
+              `Applied ${category} split to ${res.createdCount} unit(s); ${res.failed.length} failed — retry to finish.`,
+            );
+          }
+          setSaving(false);
+          return;
+        }
         if (res.createdCount === 0) {
           onSaved(
             res.skippedDuplicates > 0

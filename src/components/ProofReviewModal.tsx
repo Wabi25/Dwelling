@@ -181,6 +181,15 @@ export const ProofReviewModal: React.FC<ProofReviewModalProps> = ({
         let receiptNumber = '';
 
         if (decision === 'accepted') {
+          if (liveCharge.splitPlanJson) {
+            throw new Error('This bill has an equal split in progress. Finish the split before accepting payments.');
+          }
+          if (liveCharge.splitFromChargeId) {
+            const origSnap = await tx.get(doc(db, 'charges', liveCharge.splitFromChargeId));
+            if (origSnap.exists()) {
+              throw new Error('The original bill for this split share is still open. Finish the split before accepting payments.');
+            }
+          }
           appliedAmount = roundMoney(Math.min(livePayment.amount, currentBalance));
           creditAmount = roundMoney(Math.max(0, livePayment.amount - currentBalance));
           nextAmountPaid = roundMoney(currentPaid + appliedAmount);
@@ -223,11 +232,17 @@ export const ProofReviewModal: React.FC<ProofReviewModalProps> = ({
             const prevCredit = typeof liveLease.creditBalance === 'number' ? liveLease.creditBalance : 0;
             tx.update(leaseRef, {
               creditBalance: roundMoney(prevCredit + creditAmount),
+              lastCreditPaymentId: livePayment.id,
               updatedAt: serverTimestamp(),
             });
           }
         } else {
-          nextChargeStatus = currentPaid > 0 && currentBalance > 0 ? 'partially_paid' : 'rejected';
+          nextChargeStatus =
+            currentBalance <= 0
+              ? 'paid'
+              : currentPaid > 0
+                ? 'partially_paid'
+                : 'rejected';
         }
 
         const paymentUpdate: Record<string, unknown> = {
@@ -244,12 +259,21 @@ export const ProofReviewModal: React.FC<ProofReviewModalProps> = ({
         }
         tx.update(payRef, paymentUpdate);
 
-        tx.update(chgRef, {
-          status: nextChargeStatus,
-          amountPaid: nextAmountPaid,
-          balance: nextBalance,
-          updatedAt: serverTimestamp(),
-        });
+        if (decision === 'accepted') {
+          tx.update(chgRef, {
+            status: nextChargeStatus,
+            amountPaid: nextAmountPaid,
+            balance: nextBalance,
+            latestPaymentId: livePayment.id,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          tx.update(chgRef, {
+            status: nextChargeStatus,
+            latestPaymentId: livePayment.id,
+            updatedAt: serverTimestamp(),
+          });
+        }
 
         const notifId = generateSafeId('ntf');
         const acceptedDetail =

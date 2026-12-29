@@ -3,7 +3,12 @@ import { collection, doc, getDocs, query, where, writeBatch } from 'firebase/fir
 import { Trash2 } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import type { Charge, Payment } from '../types';
-import { formatCurrency, formatShortDate, getChargeAmountPaid } from '../utils/format';
+import {
+  formatCurrency,
+  formatShortDate,
+  getChargeAmountPaid,
+  getChargeCreditApplied,
+} from '../utils/format';
 import { BottomSheet } from './BottomSheet';
 
 interface DeleteChargeModalProps {
@@ -30,40 +35,67 @@ export const DeleteChargeModal: React.FC<DeleteChargeModalProps> = ({
 
   const targetIds = new Set(chargesToDelete.map((c) => c.id));
   const linkedPayments = payments.filter((p) => targetIds.has(p.chargeId));
-  const protectedCharges = chargesToDelete.filter(
+  const pendingPaymentChargeIds = new Set(
+    payments.filter((p) => p.status === 'pending').map((p) => p.chargeId),
+  );
+  const blockedCharges = chargesToDelete.filter(
     (c) =>
       c.status === 'paid' ||
       c.status === 'partially_paid' ||
       c.status === 'pending_verification' ||
-      getChargeAmountPaid(c) > 0,
+      getChargeAmountPaid(c) > 0 ||
+      getChargeCreditApplied(c) > 0 ||
+      pendingPaymentChargeIds.has(c.id),
   );
-  const blockedByRole = !canDeleteProtected && protectedCharges.length > 0;
+  const blockedByIntegrity = blockedCharges.length > 0;
   const totalAmount = chargesToDelete.reduce((sum, c) => sum + c.amount, 0);
   const primaryCurrency = chargesToDelete[0].currency || 'PHP';
   const isSingle = chargesToDelete.length === 1;
   const single = chargesToDelete[0];
 
   const handleConfirm = async () => {
-    if (blockedByRole) return;
+    if (blockedByIntegrity) return;
     setError(null);
     setDeleting(true);
 
     try {
-      const refsToDelete = chargesToDelete.map((c) => doc(db, 'charges', c.id));
+      // Re-check Firestore for any payment or pending proof not in the loaded page
+      const paymentMap = new Map<string, Payment>();
+      for (const p of linkedPayments) paymentMap.set(p.id, p);
 
-      if (canDeleteProtected) {
-        const paymentMap = new Map<string, Payment>();
-        for (const p of linkedPayments) paymentMap.set(p.id, p);
-
-        const chargeIds = chargesToDelete.map((c) => c.id);
-        for (let i = 0; i < chargeIds.length; i += 30) {
-          const slice = chargeIds.slice(i, i + 30);
-          const snap = await getDocs(query(collection(db, 'payments'), where('chargeId', 'in', slice)));
+      const propIds = Array.from(new Set(chargesToDelete.map((c) => c.propertyId)));
+      for (const propId of propIds) {
+        const cIds = chargesToDelete.filter((c) => c.propertyId === propId).map((c) => c.id);
+        for (let i = 0; i < cIds.length; i += 30) {
+          const slice = cIds.slice(i, i + 30);
+          const snap = await getDocs(
+            query(
+              collection(db, 'payments'),
+              where('propertyId', '==', propId),
+              where('chargeId', 'in', slice),
+            ),
+          );
           for (const d of snap.docs) {
             paymentMap.set(d.id, d.data() as Payment);
           }
         }
+      }
 
+      const blockingPayment = Array.from(paymentMap.values()).find(
+        (p) => p.status === 'pending' || p.status === 'accepted',
+      );
+      if (blockingPayment) {
+        setError(
+          blockingPayment.status === 'pending'
+            ? 'This bill has a pending payment awaiting review. Review (reject) it before deleting this bill.'
+            : 'This bill has an accepted payment and cannot be deleted until payment reversals are supported.',
+        );
+        setDeleting(false);
+        return;
+      }
+
+      const refsToDelete = chargesToDelete.map((c) => doc(db, 'charges', c.id));
+      if (canDeleteProtected) {
         for (const p of paymentMap.values()) {
           refsToDelete.push(doc(db, 'payments', p.id));
           if (p.hasInlineProof) {
@@ -110,11 +142,11 @@ export const DeleteChargeModal: React.FC<DeleteChargeModalProps> = ({
           <div className="rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-sm text-red-800">{error}</div>
         )}
 
-        {blockedByRole && (
+        {blockedByIntegrity && (
           <div className="rounded-xl bg-amber-50 border border-amber-200 px-3.5 py-2.5 text-sm text-amber-900">
-            {protectedCharges.length === 1
-              ? 'This bill is paid, partially paid, or awaiting proof review. Only Owners and Admins can delete it.'
-              : `${protectedCharges.length} selected bills are paid, partially paid, or awaiting proof review. Deselect them or ask an Owner/Admin to delete them.`}
+            {blockedCharges.length === 1
+              ? 'This bill cannot be deleted because it has a payment, applied advance credit, or a pending payment awaiting review. Reversals are not yet supported.'
+              : `${blockedCharges.length} selected bills have a payment, applied advance credit, or a pending payment awaiting review. Deselect them before deleting.`}
           </div>
         )}
 
@@ -174,7 +206,7 @@ export const DeleteChargeModal: React.FC<DeleteChargeModalProps> = ({
           </button>
           <button
             type="button"
-            disabled={deleting || blockedByRole}
+            disabled={deleting || blockedByIntegrity}
             onClick={() => void handleConfirm()}
             className="min-h-[44px] inline-flex items-center justify-center gap-2 px-5 rounded-xl bg-[#B91C1C] text-white text-sm font-medium hover:bg-red-800 disabled:opacity-60 transition-colors cursor-pointer"
           >

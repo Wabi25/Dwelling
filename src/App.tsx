@@ -1434,7 +1434,12 @@ export default function App() {
         scheduleId: sched.id,
       })
         .then((res) => {
-          if (res.createdCount > 0) {
+          if (res.failed.length > 0) {
+            const names = res.failed.map((f) => `${f.unitLabel} (${f.tenantName})`).join(', ');
+            showToast(
+              `Auto-applied ${sched.category} split to ${res.createdCount} ${sched.splitBasis}(s) in ${prop.name}; ${res.failed.length} failed (${names}).`,
+            );
+          } else if (res.createdCount > 0) {
             const creditNote =
               res.totalCreditApplied > 0
                 ? ` (${formatCurrency(res.totalCreditApplied, prop.currency)} credit applied)`
@@ -2300,6 +2305,7 @@ export default function App() {
         currentUser={profile}
         charge={splittingCharge}
         leases={leases}
+        payments={payments}
         onSplitComplete={(count, originalTitle, totalCreditApplied = 0) => {
           bumpTotals();
           const creditNote =

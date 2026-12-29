@@ -150,6 +150,44 @@ export function buildUtilityChargeId(
   return `util_${safeLease}_${safeCat}_${safeMonth}`;
 }
 
+export function buildRentChargeId(leaseId: string, monthKey: string): string {
+  const safeLease = leaseId.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 110);
+  const safeMonth = monthKey.slice(0, 7).replace(/[^0-9\-]/g, '');
+  return `rent_${safeLease}_${safeMonth}`.slice(0, 128);
+}
+
+export function buildSplitShareChargeId(originalChargeId: string, leaseId: string): string {
+  const safeOrig = originalChargeId.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 58);
+  const safeLease = leaseId.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 58);
+  return `split_${safeOrig}_${safeLease}`.slice(0, 128);
+}
+
+export interface EqualSplitPlan {
+  leaseIds: string[];
+  amounts: number[];
+  notifyTenants: boolean;
+}
+
+export function parseSplitPlan(raw?: string | null): EqualSplitPlan | null {
+  if (!raw || typeof raw !== 'string') return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<EqualSplitPlan>;
+    if (!Array.isArray(parsed.leaseIds) || !Array.isArray(parsed.amounts)) return null;
+    if (parsed.leaseIds.length === 0 || parsed.leaseIds.length !== parsed.amounts.length) return null;
+    const leaseIds = parsed.leaseIds.map((id) => String(id || '').trim()).filter(Boolean);
+    const amounts = parsed.amounts.map((n) => Number(n));
+    if (leaseIds.length !== parsed.leaseIds.length) return null;
+    if (amounts.some((n) => !Number.isFinite(n) || n <= 0)) return null;
+    return {
+      leaseIds,
+      amounts,
+      notifyTenants: parsed.notifyTenants !== false,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function formatStatusLabel(status: ChargeStatus): string {
   const map: Record<ChargeStatus, string> = {
     unpaid: 'Unpaid',

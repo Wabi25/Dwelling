@@ -106,12 +106,14 @@ export async function applyCreditToUnpaidCharge(params: {
     const deductionId = generateSafeId('cred');
     tx.update(leaseRef, {
       creditBalance: calc.nextCredit,
+      lastCreditDeductionId: deductionId,
       updatedAt: serverTimestamp(),
     });
     tx.update(chgRef, {
       amountPaid: calc.nextAmountPaid,
       balance: calc.nextBalance,
       creditApplied: roundMoney(currentCreditApplied + calc.applied),
+      latestCreditDeductionId: deductionId,
       status: calc.nextStatus,
       updatedAt: serverTimestamp(),
     });
@@ -171,130 +173,64 @@ export async function applyAvailableCreditToLeaseBills(params: {
   leaseId: string;
   currentUser: UserProfile;
   source?: CreditDeductionSource;
-}): Promise<{ totalApplied: number; billsUpdated: number; remainingCredit: number }> {
-  const { propertyId, leaseId, currentUser, source = 'manual_apply' } = params;
+  chargeIds?: string[];
+}): Promise<{
+  totalApplied: number;
+  billsUpdated: number;
+  remainingCredit: number;
+  failedChargeIds: string[];
+}> {
+  const { propertyId, leaseId, currentUser, source = 'manual_apply', chargeIds } = params;
 
-  // Query scoped by propertyId + leaseId (manager security rules safe; no composite index needed)
-  const snap = await getDocs(
-    query(
-      collection(db, 'charges'),
-      where('propertyId', '==', propertyId),
-      where('leaseId', '==', leaseId),
-    ),
-  );
+  let candidateIds: string[];
+  if (chargeIds && chargeIds.length > 0) {
+    candidateIds = Array.from(new Set(chargeIds));
+  } else {
+    // Query scoped by propertyId + leaseId (manager security rules safe; no composite index needed)
+    const snap = await getDocs(
+      query(
+        collection(db, 'charges'),
+        where('propertyId', '==', propertyId),
+        where('leaseId', '==', leaseId),
+      ),
+    );
 
-  const candidateIds = snap.docs
-    .map((d) => d.data() as Charge)
-    .filter((c) => isOpenChargeStatus(c.status))
-    .sort((a, b) => a.dueDate.localeCompare(b.dueDate) || a.id.localeCompare(b.id))
-    .map((c) => c.id)
-    .slice(0, 60);
-
-  if (candidateIds.length === 0) {
-    return { totalApplied: 0, billsUpdated: 0, remainingCredit: 0 };
+    candidateIds = snap.docs
+      .map((d) => d.data() as Charge)
+      .filter((c) => isOpenChargeStatus(c.status))
+      .sort((a, b) => a.dueDate.localeCompare(b.dueDate) || a.id.localeCompare(b.id))
+      .map((c) => c.id);
   }
 
-  return runTransaction(db, async (tx) => {
-    const leaseRef = doc(db, 'leases', leaseId);
-    const chargeRefs = candidateIds.map((id) => doc(db, 'charges', id));
+  if (candidateIds.length === 0) {
+    return { totalApplied: 0, billsUpdated: 0, remainingCredit: 0, failedChargeIds: [] };
+  }
 
-    // All reads MUST happen before any writes
-    const [leaseSnap, ...chargeSnaps] = await Promise.all([
-      tx.get(leaseRef),
-      ...chargeRefs.map((ref) => tx.get(ref)),
-    ]);
+  let totalApplied = 0;
+  let billsUpdated = 0;
+  let remainingCredit = 0;
+  const failedChargeIds: string[] = [];
 
-    if (!leaseSnap.exists()) {
-      return { totalApplied: 0, billsUpdated: 0, remainingCredit: 0 };
-    }
-
-    const liveLease = leaseSnap.data() as Lease;
-    let remainingCredit = Math.max(0, roundMoney(liveLease.creditBalance || 0));
-    if (remainingCredit <= 0) {
-      return { totalApplied: 0, billsUpdated: 0, remainingCredit: 0 };
-    }
-
-    let totalApplied = 0;
-    let billsUpdated = 0;
-    const summaryParts: string[] = [];
-
-    for (let i = 0; i < chargeSnaps.length && remainingCredit > 0; i += 1) {
-      const chgSnap = chargeSnaps[i];
-      if (!chgSnap.exists()) continue;
-      const liveCharge = chgSnap.data() as Charge;
-      if (!isOpenChargeStatus(liveCharge.status)) continue;
-
-      const currentPaid = getChargeAmountPaid(liveCharge);
-      const currentCreditApplied = getChargeCreditApplied(liveCharge);
-      const calc = computeCreditApplication(remainingCredit, liveCharge.amount, currentPaid, liveCharge.status);
-      if (calc.applied <= 0) continue;
-
-      remainingCredit = calc.nextCredit;
-      totalApplied = roundMoney(totalApplied + calc.applied);
-      billsUpdated += 1;
-
-      const deductionId = generateSafeId('cred');
-      tx.update(chargeRefs[i], {
-        amountPaid: calc.nextAmountPaid,
-        balance: calc.nextBalance,
-        creditApplied: roundMoney(currentCreditApplied + calc.applied),
-        status: calc.nextStatus,
-        updatedAt: serverTimestamp(),
-      });
-      tx.set(doc(db, 'creditDeductions', deductionId), {
-        id: deductionId,
-        propertyId: liveCharge.propertyId,
-        leaseId: liveCharge.leaseId,
-        chargeId: liveCharge.id,
-        chargeTitle: liveCharge.title,
-        unitLabel: liveCharge.unitLabel,
-        tenantUid: liveCharge.tenantUid || '',
-        tenantName: liveCharge.tenantName,
-        tenantEmail: liveCharge.tenantEmail,
-        amount: calc.applied,
-        currency: liveCharge.currency,
+  for (const chargeId of candidateIds) {
+    try {
+      const res = await applyCreditToUnpaidCharge({
+        chargeId,
+        leaseId,
+        currentUser,
         source,
-        appliedDate: todayISO(),
-        appliedByUid: currentUser.uid,
-        appliedByName: currentUser.fullName,
-        createdAt: serverTimestamp(),
       });
-
-      summaryParts.push(`${liveCharge.title}: -${formatCurrency(calc.applied, liveCharge.currency)}`);
+      remainingCredit = res.remainingCredit;
+      if (res.applied > 0) {
+        totalApplied = roundMoney(totalApplied + res.applied);
+        billsUpdated += 1;
+      }
+      if (res.remainingCredit <= 0) {
+        break;
+      }
+    } catch {
+      failedChargeIds.push(chargeId);
     }
+  }
 
-    if (totalApplied <= 0) {
-      return { totalApplied: 0, billsUpdated: 0, remainingCredit };
-    }
-
-    tx.update(leaseRef, {
-      creditBalance: remainingCredit,
-      updatedAt: serverTimestamp(),
-    });
-
-    if (liveLease.tenantUid) {
-      const notifId = generateSafeId('ntf');
-      tx.set(doc(db, 'notifications', notifId), {
-        id: notifId,
-        recipientUid: liveLease.tenantUid,
-        senderUid: currentUser.uid,
-        senderName: currentUser.fullName,
-        type: 'payment_accepted',
-        title: clampStr(
-          `Advance credit applied (${billsUpdated} ${billsUpdated === 1 ? 'bill' : 'bills'})`,
-          SCHEMA_LIMITS.notifTitleMax,
-        ),
-        body: clampStr(
-          `${formatCurrency(totalApplied, liveLease.currency)} applied from your advance credit for ${liveLease.unitLabel} — ${summaryParts.join(', ')}. Remaining credit: ${formatCurrency(remainingCredit, liveLease.currency)}.`,
-          SCHEMA_LIMITS.notifBodyMax,
-        ),
-        relatedId: liveLease.id,
-        read: false,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
-
-    return { totalApplied, billsUpdated, remainingCredit };
-  });
+  return { totalApplied, billsUpdated, remainingCredit, failedChargeIds };
 }

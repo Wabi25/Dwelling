@@ -105,6 +105,15 @@ export const ManualPaymentModal: React.FC<ManualPaymentModalProps> = ({
         }
 
         const liveCharge = chgSnap.data() as Charge;
+        if (liveCharge.splitPlanJson) {
+          throw new Error('This bill has an unfinished equal split. Complete the split before recording a payment.');
+        }
+        if (liveCharge.splitFromChargeId) {
+          const origSnap = await tx.get(doc(db, 'charges', liveCharge.splitFromChargeId));
+          if (origSnap.exists()) {
+            throw new Error('The original bill is still open while the equal split finishes. Complete the split before recording a payment.');
+          }
+        }
         const livePaid = getChargeAmountPaid(liveCharge);
         const liveBalance = Math.max(0, roundMoney(liveCharge.amount - livePaid));
 
@@ -202,6 +211,7 @@ export const ManualPaymentModal: React.FC<ManualPaymentModalProps> = ({
           const prevCredit = typeof liveLease.creditBalance === 'number' ? liveLease.creditBalance : 0;
           tx.update(leaseRef, {
             creditBalance: roundMoney(prevCredit + creditAmount),
+            lastCreditPaymentId: paymentId,
             updatedAt: serverTimestamp(),
           });
         }

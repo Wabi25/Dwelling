@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { doc, serverTimestamp, writeBatch } from 'firebase/firestore';
+import { doc, getDoc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { Check, Copy, ImagePlus, Trash2, Upload } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import {
@@ -121,6 +121,26 @@ export const ProofUploadModal: React.FC<ProofUploadModalProps> = ({
     const paymentId = generateSafeId('pay');
 
     try {
+      const liveChargeSnap = await getDoc(doc(db, 'charges', charge.id));
+      if (!liveChargeSnap.exists()) {
+        setError('This bill no longer exists.');
+        setSubmitting(false);
+        return;
+      }
+      const liveCharge = liveChargeSnap.data() as Charge;
+      if (liveCharge.splitPlanJson) {
+        setError('This bill is currently being split. Payments are blocked until the split finishes.');
+        setSubmitting(false);
+        return;
+      }
+      if (liveCharge.splitFromChargeId) {
+        const origSnap = await getDoc(doc(db, 'charges', liveCharge.splitFromChargeId));
+        if (origSnap.exists()) {
+          setError('The original bill is still open while the equal split finishes. Payments are blocked until the split completes.');
+          setSubmitting(false);
+          return;
+        }
+      }
       let proofUrl = '';
       let proofFileName = '';
       let proofMimeType = '';
