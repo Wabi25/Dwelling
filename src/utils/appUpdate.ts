@@ -136,7 +136,14 @@ export async function checkForGitHubUpdate(force = false): Promise<AppUpdateInfo
     const latestVersion = rawTag.replace(/^v/i, '');
     const expectedApkName = `Dwelling-v${latestVersion}.apk`;
     const apkAsset = Array.isArray(data.assets)
-      ? data.assets.find((a) => a.name === expectedApkName && Boolean(a.browser_download_url))
+      ? data.assets.find((a) => {
+          if (a.name !== expectedApkName || !a.browser_download_url) return false;
+          try {
+            return new URL(a.browser_download_url).protocol === 'https:';
+          } catch {
+            return false;
+          }
+        })
       : undefined;
 
     const info: AppUpdateInfo = {

@@ -104,6 +104,7 @@ import { NotificationsView } from './components/NotificationsView';
 import { AccountView } from './components/AccountView';
 import { SettingsView } from './components/SettingsView';
 import { UpdateBanner } from './components/UpdateBanner';
+import { useAndroidUpdater } from './hooks/useAndroidUpdater';
 import { PropertyModal } from './components/PropertyModal';
 import { DeletePropertyModal } from './components/DeletePropertyModal';
 import { LeaseModal } from './components/LeaseModal';
@@ -229,6 +230,7 @@ export default function App() {
 
   // App update state (from GitHub Releases)
   const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
+  const androidUpdater = useAndroidUpdater();
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [bannerDismissed, setBannerDismissed] = useState(false);
 
@@ -1927,11 +1929,17 @@ export default function App() {
       {/* Main Content Area */}
       <main className="flex-1 lg:pl-64 pb-24 lg:pb-10">
         <div className="max-w-7xl mx-auto px-3.5 min-[400px]:px-4 sm:px-6 lg:px-8 xl:px-10 py-4 sm:py-7 px-safe">
-          {updateInfo?.hasUpdate && !bannerDismissed && (
+          {((updateInfo?.hasUpdate && !bannerDismissed) ||
+            (androidUpdater.available &&
+              Boolean(androidUpdater.cachedApk) &&
+              (!bannerDismissed || androidUpdater.busy))) && (
             <UpdateBanner
               update={updateInfo}
+              androidUpdater={androidUpdater}
               onDismiss={() => {
-                dismissVersionBanner(updateInfo.latestVersion);
+                if (updateInfo?.latestVersion) {
+                  dismissVersionBanner(updateInfo.latestVersion);
+                }
                 setBannerDismissed(true);
               }}
             />
@@ -2130,6 +2138,7 @@ export default function App() {
               staffInvites={staffInvites}
               updateInfo={updateInfo}
               checkingUpdate={checkingUpdate}
+              androidUpdater={androidUpdater}
               onCheckForUpdates={() => runUpdateCheck(true)}
               onOpenSettings={() => setActiveTab('settings')}
               onInviteStaff={() => setInviteModalOpen(true)}
@@ -2154,6 +2163,7 @@ export default function App() {
               onChangeNotifPrefs={handleChangeNotifPrefs}
               updateInfo={updateInfo}
               checkingUpdate={checkingUpdate}
+              androidUpdater={androidUpdater}
               onCheckForUpdates={() => runUpdateCheck(true)}
             />
           )}

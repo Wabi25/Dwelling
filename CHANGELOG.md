@@ -2,6 +2,13 @@
 
 All notable changes to Dwelling are documented here in plain language.
 
+## [2.0.2]
+
+- Added an Android in-app updater that downloads the official `Dwelling-v{version}.apk` release over HTTPS into private app storage with progress, cancel, and retry controls.
+- Verifies the downloaded APK's package name and higher version code before installing via Android's `PackageInstaller`, handles the "Allow from this source" permission prompt and cancelled installs, and requests no-user-action self-updates where Android supports it with automatic fallback to the standard confirmation prompt.
+- Cleans up partial, invalid, and already-installed APKs plus leftover install sessions on launch while keeping a verified newer APK so installing can resume after a restart or returning from Settings.
+- Kept the "Download in browser" fallback on Android and left web/PWA update behavior unchanged.
+
 ## [2.0.1]
 
 - Fixed the in-app update downloading the wrong APK.

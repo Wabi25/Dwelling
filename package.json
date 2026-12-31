@@ -1,7 +1,7 @@
 {
   "name": "react-example",
   "private": true,
-  "version": "2.0.1",
+  "version": "2.0.2",
   "type": "module",
   "scripts": {
     "dev": "vite --port=3000 --host=0.0.0.0",
@@ -23,6 +23,7 @@
     "@vitejs/plugin-react": "^6.1.1",
     "date-fns": "^4.4.0",
     "dotenv": "^17.2.3",
+    "dwelling-updater": "file:./plugins/dwelling-updater",
     "eslint": "^10.17.0",
     "express": "^4.21.2",
     "firebase": "^13.5.1",

@@ -24,6 +24,8 @@ import {
   syncNotificationPermission,
 } from '../utils/notifications';
 import type { NotificationPrefs, ThemeMode } from '../utils/preferences';
+import type { AndroidUpdaterController } from '../hooks/useAndroidUpdater';
+import { AndroidUpdateCard } from './UpdateBanner';
 
 interface SettingsViewProps {
   currentUser: UserProfile;
@@ -33,6 +35,7 @@ interface SettingsViewProps {
   onChangeNotifPrefs: (next: NotificationPrefs) => void;
   updateInfo: AppUpdateInfo | null;
   checkingUpdate: boolean;
+  androidUpdater?: AndroidUpdaterController;
   onCheckForUpdates: () => Promise<AppUpdateInfo | null>;
 }
 
@@ -100,6 +103,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onChangeNotifPrefs,
   updateInfo,
   checkingUpdate,
+  androidUpdater,
   onCheckForUpdates,
 }) => {
   const isStaff = isStaffRole(currentUser.role);
@@ -374,26 +378,34 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
         )}
 
-        {updateInfo?.hasUpdate && (
-          <div className="rounded-xl bg-[#F0FDF4] border border-emerald-200 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="min-w-0">
-              <p className="text-sm font-semibold text-[#14532D]">
-                Update available: v{updateInfo.latestVersion}
-              </p>
-              {updateInfo.releaseNotes && (
-                <p className="mt-1 text-xs text-slate-700 line-clamp-2">{updateInfo.releaseNotes}</p>
-              )}
+        {androidUpdater?.available && (updateInfo?.hasUpdate || androidUpdater.cachedApk) ? (
+          <AndroidUpdateCard
+            update={updateInfo}
+            androidUpdater={androidUpdater}
+            showReleaseNotes
+          />
+        ) : (
+          updateInfo?.hasUpdate && (
+            <div className="rounded-xl bg-[#F0FDF4] border border-emerald-200 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="min-w-0">
+                <p className="text-sm font-semibold text-[#14532D]">
+                  Update available: v{updateInfo.latestVersion}
+                </p>
+                {updateInfo.releaseNotes && (
+                  <p className="mt-1 text-xs text-slate-700 line-clamp-2">{updateInfo.releaseNotes}</p>
+                )}
+              </div>
+              <a
+                href={updateInfo.apkDownloadUrl || updateInfo.releaseUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="min-h-[40px] inline-flex items-center justify-center gap-1.5 px-4 rounded-xl bg-[#14532D] text-white text-xs sm:text-sm font-medium hover:bg-[#166534] whitespace-nowrap shrink-0"
+              >
+                <Download className="w-4 h-4" />
+                {updateInfo.apkDownloadUrl ? 'Download APK' : 'View Release'}
+              </a>
             </div>
-            <a
-              href={updateInfo.apkDownloadUrl || updateInfo.releaseUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="min-h-[40px] inline-flex items-center justify-center gap-1.5 px-4 rounded-xl bg-[#14532D] text-white text-xs sm:text-sm font-medium hover:bg-[#166534] whitespace-nowrap shrink-0"
-            >
-              <Download className="w-4 h-4" />
-              {updateInfo.apkDownloadUrl ? 'Download APK' : 'View Release'}
-            </a>
-          </div>
+          )
         )}
       </section>
 

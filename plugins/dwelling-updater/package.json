@@ -1,0 +1,23 @@
+{
+  "name": "dwelling-updater",
+  "version": "1.0.0",
+  "description": "Local Capacitor Android plugin for Dwelling in-app APK updates.",
+  "main": "index.js",
+  "module": "index.js",
+  "types": "index.d.ts",
+  "files": [
+    "android/src/main/",
+    "android/build.gradle",
+    "android/proguard-rules.pro",
+    "index.js",
+    "index.d.ts"
+  ],
+  "capacitor": {
+    "android": {
+      "src": "android"
+    }
+  },
+  "peerDependencies": {
+    "@capacitor/core": ">=8.0.0"
+  }
+}

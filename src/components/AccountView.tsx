@@ -11,6 +11,8 @@ import {
   showLocalNotification,
 } from '../utils/notifications';
 import { PWAInstallButton } from './PWAInstallButton';
+import type { AndroidUpdaterController } from '../hooks/useAndroidUpdater';
+import { AndroidUpdateCard } from './UpdateBanner';
 
 interface AccountViewProps {
   currentUser: UserProfile;
@@ -19,6 +21,7 @@ interface AccountViewProps {
   staffInvites: StaffInvite[];
   updateInfo: AppUpdateInfo | null;
   checkingUpdate: boolean;
+  androidUpdater?: AndroidUpdaterController;
   onCheckForUpdates: () => Promise<AppUpdateInfo | null>;
   onOpenSettings?: () => void;
   onInviteStaff: () => void;
@@ -35,6 +38,7 @@ export const AccountView: React.FC<AccountViewProps> = ({
   staffInvites,
   updateInfo,
   checkingUpdate,
+  androidUpdater,
   onCheckForUpdates,
   onOpenSettings,
   onInviteStaff,
@@ -292,7 +296,7 @@ export const AccountView: React.FC<AccountViewProps> = ({
               <RefreshCw className={`w-4 h-4 ${checkingUpdate ? 'animate-spin' : ''}`} />
               {checkingUpdate ? 'Checking...' : 'Check for Updates'}
             </button>
-            {updateInfo?.hasUpdate && (
+            {!androidUpdater?.available && updateInfo?.hasUpdate && (
               <a
                 href={updateInfo.apkDownloadUrl || updateInfo.releaseUrl}
                 target="_blank"
@@ -305,6 +309,13 @@ export const AccountView: React.FC<AccountViewProps> = ({
             )}
           </div>
         </div>
+        {androidUpdater?.available && (updateInfo?.hasUpdate || androidUpdater.cachedApk) && (
+          <AndroidUpdateCard
+            update={updateInfo}
+            androidUpdater={androidUpdater}
+            showReleaseNotes={false}
+          />
+        )}
         {updateMsg && (
           <p className="text-xs text-slate-600 bg-slate-50 border border-slate-200/70 rounded-xl px-3.5 py-2.5">
             {updateMsg}

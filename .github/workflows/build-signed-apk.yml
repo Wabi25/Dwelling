@@ -82,14 +82,14 @@ jobs:
             echo "ERROR: $PLUGINS_JSON not found!"
             exit 1
           fi
-          for PLUGIN in LocalNotifications Filesystem Share; do
+          for PLUGIN in LocalNotifications Filesystem Share DwellingUpdater; do
             if ! grep -q "$PLUGIN" "$PLUGINS_JSON"; then
               echo "ERROR: $PLUGINS_JSON is missing Capacitor plugin '$PLUGIN'!"
               cat "$PLUGINS_JSON" 2>/dev/null || true
               exit 1
             fi
           done
-          echo "Verified Capacitor plugins manifest (LocalNotifications, Filesystem, Share):"
+          echo "Verified Capacitor plugins manifest (LocalNotifications, Filesystem, Share, DwellingUpdater):"
           cat "$PLUGINS_JSON"
 
           MANIFEST="android/app/src/main/AndroidManifest.xml"
@@ -159,7 +159,7 @@ jobs:
           echo "Verifying assets/capacitor.plugins.json inside ${APK_NAME}:"
           APK_PLUGINS="$(unzip -p "${APK_NAME}" assets/capacitor.plugins.json)"
           echo "${APK_PLUGINS}"
-          for PLUGIN in LocalNotifications Filesystem Share; do
+          for PLUGIN in LocalNotifications Filesystem Share DwellingUpdater; do
             if ! echo "${APK_PLUGINS}" | grep -q "$PLUGIN"; then
               echo "ERROR: ${APK_NAME} is missing '$PLUGIN' in assets/capacitor.plugins.json!"
               exit 1
