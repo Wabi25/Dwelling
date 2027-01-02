@@ -22,6 +22,8 @@ import {
   todayISO,
 } from '../utils/format';
 import { computeCreditApplication } from '../utils/credit';
+import { computeEqualSplitShares } from '../utils/paginationCore';
+import { fetchAllActiveLeasesFromServer } from '../utils/firestoreServerFetch';
 import { BottomSheet } from './BottomSheet';
 
 interface SplitBillModalProps {
@@ -61,11 +63,41 @@ export const SplitBillModal: React.FC<SplitBillModalProps> = ({
   const [notifyTenants, setNotifyTenants] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [serverLeases, setServerLeases] = useState<Lease[] | null>(null);
+  const [loadingLeases, setLoadingLeases] = useState(false);
+  const [leaseLoadError, setLeaseLoadError] = useState<string | null>(null);
 
   const activeLeases = useMemo(
-    () => leases.filter((l) => l.status !== 'ended'),
-    [leases],
+    () => (serverLeases ?? []).filter((l) => l.status !== 'ended'),
+    [serverLeases],
   );
+
+  useEffect(() => {
+    if (!open || !charge || mode !== 'tenants') return;
+    let cancelled = false;
+    setLoadingLeases(true);
+    setLeaseLoadError(null);
+    fetchAllActiveLeasesFromServer({ user: currentUser })
+      .then((list) => {
+        if (!cancelled) setServerLeases(list);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setServerLeases(null);
+          setLeaseLoadError(
+            err instanceof Error
+              ? err.message
+              : 'Could not load all active leases from the server.',
+          );
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingLeases(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, charge?.id, mode, currentUser]);
 
   useEffect(() => {
     if (!open || !charge) return;
@@ -125,13 +157,10 @@ export const SplitBillModal: React.FC<SplitBillModalProps> = ({
 
   const equalShares = useMemo(() => {
     if (!charge || selectedLeaseIds.length === 0) return [];
-    const count = selectedLeaseIds.length;
-    const base = Math.floor((charge.amount * 100) / count) / 100;
-    const totalBaseCents = Math.round(base * 100) * count;
-    const remainderCents = Math.round(charge.amount * 100) - totalBaseCents;
+    const shares = computeEqualSplitShares(charge.amount, selectedLeaseIds.length);
     return selectedLeaseIds.map((lid, idx) => ({
       leaseId: lid,
-      amount: roundMoney(base + (idx < remainderCents ? 0.01 : 0)),
+      amount: roundMoney(shares[idx]),
     }));
   }, [charge, selectedLeaseIds]);
 
@@ -336,14 +365,24 @@ export const SplitBillModal: React.FC<SplitBillModalProps> = ({
           return;
         }
 
+        // Re-fetch complete active leases from the server right before executing the split
+        const freshActiveLeases = await fetchAllActiveLeasesFromServer({ user: currentUser });
+        const freshLeaseMap = new Map(freshActiveLeases.map((l) => [l.id, l]));
         const totalShares = selectedLeaseIds.length;
         const shareEntries = equalShares
           .map((share, idx) => ({
             share,
             idx,
-            targetLease: leases.find((l) => l.id === share.leaseId) || null,
+            targetLease: freshLeaseMap.get(share.leaseId) || null,
           }))
           .filter((entry): entry is { share: (typeof equalShares)[number]; idx: number; targetLease: Lease } => entry.targetLease !== null);
+
+        if (shareEntries.length < 2 || shareEntries.length !== totalShares) {
+          setServerLeases(freshActiveLeases);
+          setError('One or more selected leases are no longer active. Review your selection and try again.');
+          setSaving(false);
+          return;
+        }
 
         const outcome = await runTransaction(db, async (tx) => {
           const origRef = doc(db, 'charges', charge.id);
@@ -726,6 +765,17 @@ export const SplitBillModal: React.FC<SplitBillModalProps> = ({
           <span>Send billing notice notification to linked tenant(s)</span>
         </label>
 
+        {mode === 'tenants' && leaseLoadError && (
+          <div className="rounded-xl bg-amber-50 border border-amber-200 px-3.5 py-2.5 text-xs text-amber-900">
+            {leaseLoadError} Splitting across tenants is blocked until the complete list loads from the server.
+          </div>
+        )}
+        {mode === 'tenants' && loadingLeases && !leaseLoadError && (
+          <div className="rounded-xl bg-slate-50 border border-slate-200/80 px-3.5 py-2 text-xs text-slate-600">
+            Loading complete active lease list from the server...
+          </div>
+        )}
+
         <div className="flex flex-col-reverse sm:flex-row sm:items-center justify-end gap-2.5 pt-2">
           <button
             type="button"
@@ -737,7 +787,11 @@ export const SplitBillModal: React.FC<SplitBillModalProps> = ({
           </button>
           <button
             type="submit"
-            disabled={saving || !canModifyOriginal}
+            disabled={
+              saving ||
+              !canModifyOriginal ||
+              (mode === 'tenants' && (loadingLeases || Boolean(leaseLoadError) || serverLeases === null))
+            }
             className="min-h-[44px] px-5 rounded-xl bg-[#14532D] text-white text-sm font-medium hover:bg-[#166534] disabled:opacity-60 cursor-pointer"
           >
             {saving

@@ -24,6 +24,16 @@ import {
   todayISO,
 } from '../utils/format';
 import { computeCreditApplication } from '../utils/credit';
+import {
+  assertOnline,
+  computeEqualSplitShares,
+  findDuplicateMonthlyChargeLeaseIds,
+} from '../utils/paginationCore';
+import {
+  fetchAllActiveLeasesFromServer,
+  fetchAllScopedPropertiesFromServer,
+  fetchChargesForMonthFromServer,
+} from '../utils/firestoreServerFetch';
 import { BottomSheet } from './BottomSheet';
 
 export type ChargeModalScope = 'single' | 'batch_rent' | 'batch_utility';
@@ -59,9 +69,18 @@ export const ChargeModal: React.FC<ChargeModalProps> = ({
   defaultPropertyId = 'all',
   onCreated,
 }) => {
+  const [serverProperties, setServerProperties] = useState<Property[] | null>(null);
+  const [serverLeases, setServerLeases] = useState<Lease[] | null>(null);
+  const [serverMonthCharges, setServerMonthCharges] = useState<Charge[] | null>(null);
+  const [loadingServerData, setLoadingServerData] = useState(false);
+  const [loadingDuplicates, setLoadingDuplicates] = useState(false);
+  const [serverLoadError, setServerLoadError] = useState<string | null>(null);
+  const [duplicatesLoadError, setDuplicatesLoadError] = useState<string | null>(null);
+
+  const effectiveProperties = serverProperties ?? properties;
   const activeLeases = useMemo(
-    () => leases.filter((l) => l.status !== 'ended'),
-    [leases],
+    () => (serverLeases ?? []).filter((l) => l.status !== 'ended'),
+    [serverLeases],
   );
 
   const [scope, setScope] = useState<ChargeModalScope>('single');
@@ -98,10 +117,90 @@ export const ChargeModal: React.FC<ChargeModalProps> = ({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const targetMonthLabel = format(
-    new Date(new Date().getFullYear(), new Date().getMonth() + monthOffset, 1),
-    'MMMM yyyy',
+  const targetMonthDate = useMemo(
+    () => new Date(new Date().getFullYear(), new Date().getMonth() + monthOffset, 1),
+    [monthOffset],
   );
+  const targetMonthLabel = format(targetMonthDate, 'MMMM yyyy');
+  const targetMonthKey = format(targetMonthDate, 'yyyy-MM');
+  const utilityMonthKey = utilityDueDate && /^\d{4}-\d{2}/.test(utilityDueDate) ? utilityDueDate.slice(0, 7) : format(new Date(), 'yyyy-MM');
+
+  // Load complete scoped properties and active leases from the server when opening ChargeModal
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    setLoadingServerData(true);
+    setServerLoadError(null);
+    Promise.all([
+      fetchAllScopedPropertiesFromServer(currentUser),
+      fetchAllActiveLeasesFromServer({ user: currentUser }),
+    ])
+      .then(([props, allLeases]) => {
+        if (cancelled) return;
+        setServerProperties(props);
+        setServerLeases(allLeases);
+        setLeaseId((prev) => {
+          if (prev && allLeases.some((l) => l.id === prev)) return prev;
+          const initial = allLeases.find((l) => l.id === defaultLeaseId) || allLeases[0];
+          return initial?.id || '';
+        });
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setServerProperties(null);
+        setServerLeases(null);
+        setServerLoadError(
+          err instanceof Error
+            ? err.message
+            : 'Could not verify the complete property and lease list from the server.',
+        );
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingServerData(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, currentUser, defaultLeaseId]);
+
+  // Fetch complete charges for the chosen billing month & category from the server for duplicate detection
+  useEffect(() => {
+    if (!open || scope === 'single') {
+      setServerMonthCharges(null);
+      setDuplicatesLoadError(null);
+      return;
+    }
+    const activeCat: ChargeCategory = scope === 'batch_rent' ? 'rent' : utilityCategory;
+    const activeMonthKey = scope === 'batch_rent' ? targetMonthKey : utilityMonthKey;
+    let cancelled = false;
+    setLoadingDuplicates(true);
+    setDuplicatesLoadError(null);
+    fetchChargesForMonthFromServer({
+      user: currentUser,
+      propertyId: propertyFilter,
+      category: activeCat,
+      monthKey: activeMonthKey,
+    })
+      .then((list) => {
+        if (!cancelled) setServerMonthCharges(list);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setServerMonthCharges(null);
+          setDuplicatesLoadError(
+            err instanceof Error
+              ? err.message
+              : 'Could not verify existing bills for duplicate protection from the server.',
+          );
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingDuplicates(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, scope, currentUser, propertyFilter, utilityCategory, targetMonthKey, utilityMonthKey]);
 
   // Filtered leases by selected building
   const scopedLeases = useMemo(
@@ -127,15 +226,15 @@ export const ChargeModal: React.FC<ChargeModalProps> = ({
     return unique;
   }, [scopedLeases, targetBasis]);
 
-  // Existing rent charges for the chosen billing month (to detect duplicates)
+  // Existing rent charges for the chosen billing month (verified from server, catches legacy titles too)
   const duplicateRentLeaseIds = useMemo(() => {
-    const titleLower = `${targetMonthLabel} Rent`.toLowerCase();
-    return new Set(
-      existingCharges
-        .filter((c) => c.category === 'rent' && c.title.toLowerCase() === titleLower)
-        .map((c) => c.leaseId),
+    return findDuplicateMonthlyChargeLeaseIds(
+      serverMonthCharges ?? [],
+      'rent',
+      targetMonthKey,
+      `${targetMonthLabel} Rent`,
     );
-  }, [existingCharges, targetMonthLabel]);
+  }, [serverMonthCharges, targetMonthKey, targetMonthLabel]);
 
   useEffect(() => {
     if (!open) return;
@@ -174,7 +273,21 @@ export const ChargeModal: React.FC<ChargeModalProps> = ({
     }
     setNotes('');
     setError(null);
-  }, [open, defaultLeaseId, defaultScope, defaultPropertyId, activeLeases.length]);
+  }, [open, defaultLeaseId, defaultScope, defaultPropertyId]);
+
+  // Populate initial single-bill defaults once server leases load if fields are still empty
+  useEffect(() => {
+    if (!open || activeLeases.length === 0) return;
+    const initialLease =
+      activeLeases.find((l) => l.id === defaultLeaseId) || activeLeases[0];
+    if (!initialLease) return;
+    const monthLabel = format(new Date(), 'MMMM yyyy');
+    setLeaseId((prev) => prev || initialLease.id);
+    setTitle((prev) => prev || `${monthLabel} Rent`);
+    setAmount((prev) => prev || String(initialLease.monthlyRent));
+    setDueDate((prev) => prev || getNextDueDateForDay(initialLease.dueDayOfMonth, 0));
+    setUtilityDueDate((prev) => prev || getNextDueDateForDay(initialLease.dueDayOfMonth || 15, 0));
+  }, [open, activeLeases, defaultLeaseId]);
 
   // Keep all targets selected by default when property filter or basis changes
   useEffect(() => {
@@ -266,12 +379,10 @@ export const ChargeModal: React.FC<ChargeModalProps> = ({
     if (calcMode === 'split_total') {
       const total = Number(utilityTotal);
       if (!Number.isFinite(total) || total <= 0) return [];
-      const base = Math.floor((total * 100) / chosen.length) / 100;
-      const totalBaseCents = Math.round(base * 100) * chosen.length;
-      const remainderCents = Math.round(total * 100) - totalBaseCents;
+      const shares = computeEqualSplitShares(total, chosen.length);
       return chosen.map((lease, idx) => ({
         lease,
-        amount: roundMoney(base + (idx < remainderCents ? 0.01 : 0)),
+        amount: roundMoney(shares[idx]),
         autoNote: `Equal split (${chosen.length} ${targetBasis === 'unit' ? 'units' : 'tenants'}) of ${formatCurrency(total, lease.currency)}`,
       }));
     }
@@ -343,20 +454,44 @@ export const ChargeModal: React.FC<ChargeModalProps> = ({
 
     setSaving(true);
     try {
+      assertOnline();
       const created: Charge[] = [];
       let skippedDuplicates = 0;
       let totalCreditApplied = 0;
 
       if (scope === 'batch_rent') {
-        if (rentCandidates.length === 0) {
+        // Re-verify complete active leases and existing rent bills from the server before writing
+        const [freshLeases, freshMonthRent] = await Promise.all([
+          fetchAllActiveLeasesFromServer({ user: currentUser, propertyId: propertyFilter }),
+          fetchChargesForMonthFromServer({
+            user: currentUser,
+            propertyId: propertyFilter,
+            category: 'rent',
+            monthKey: targetMonthKey,
+          }),
+        ]);
+        const freshDuplicateIds = findDuplicateMonthlyChargeLeaseIds(
+          freshMonthRent,
+          'rent',
+          targetMonthKey,
+          `${targetMonthLabel} Rent`,
+        );
+        const freshCandidates = freshLeases.filter((l) => {
+          if (l.monthlyRent <= 0) return false;
+          if (skipDuplicates && freshDuplicateIds.has(l.id)) return false;
+          return true;
+        });
+        setServerMonthCharges(freshMonthRent);
+
+        if (freshCandidates.length === 0) {
           setError('No bills to create with the current filters and settings.');
           setSaving(false);
           return;
         }
         const appliedDate = todayISO();
         const CHUNK_SIZE = 100;
-        for (let start = 0; start < rentCandidates.length; start += CHUNK_SIZE) {
-          const chunk = rentCandidates.slice(start, start + CHUNK_SIZE);
+        for (let start = 0; start < freshCandidates.length; start += CHUNK_SIZE) {
+          const chunk = freshCandidates.slice(start, start + CHUNK_SIZE);
           const chunkResult = await runTransaction(db, async (tx) => {
             const uniqueLeaseIds = Array.from(new Set(chunk.map((l) => l.id)));
             const leaseRefs = uniqueLeaseIds.map((lid) => doc(db, 'leases', lid));
@@ -502,9 +637,54 @@ export const ChargeModal: React.FC<ChargeModalProps> = ({
         const appliedDate = todayISO();
         const useFixedUtilityId = utilityCategory === 'electricity' || utilityCategory === 'water';
 
+        // Re-verify complete active leases and existing monthly utility charges from the server
+        const [freshLeases, freshMonthCharges] = await Promise.all([
+          fetchAllActiveLeasesFromServer({ user: currentUser, propertyId: propertyFilter }),
+          fetchChargesForMonthFromServer({
+            user: currentUser,
+            propertyId: propertyFilter,
+            category: utilityCategory,
+            monthKey,
+          }),
+        ]);
+        const freshLeaseIds = new Set(freshLeases.map((l) => l.id));
+        const missingSelected = plannedUtilityRows.some((r) => !freshLeaseIds.has(r.lease.id));
+        if (missingSelected) {
+          setServerLeases(freshLeases);
+          setError('One or more selected leases changed or ended. Review the refreshed list before billing.');
+          setSaving(false);
+          return;
+        }
+        const freshUtilityDupes = findDuplicateMonthlyChargeLeaseIds(
+          freshMonthCharges,
+          utilityCategory,
+          monthKey,
+          cleanTitle,
+        );
+        const filteredUtilityRows = useFixedUtilityId
+          ? plannedUtilityRows.filter((r) => {
+              if (freshUtilityDupes.has(r.lease.id)) {
+                skippedDuplicates += 1;
+                return false;
+              }
+              return true;
+            })
+          : plannedUtilityRows;
+        setServerMonthCharges(freshMonthCharges);
+
+        if (filteredUtilityRows.length === 0) {
+          setError(
+            skippedDuplicates > 0
+              ? `All ${skippedDuplicates} selected unit(s) already have a ${utilityCategory} bill for ${monthKey}.`
+              : 'No bills to create with the current filters and settings.',
+          );
+          setSaving(false);
+          return;
+        }
+
         const CHUNK_SIZE = 100;
-        for (let start = 0; start < plannedUtilityRows.length; start += CHUNK_SIZE) {
-          const chunk = plannedUtilityRows.slice(start, start + CHUNK_SIZE);
+        for (let start = 0; start < filteredUtilityRows.length; start += CHUNK_SIZE) {
+          const chunk = filteredUtilityRows.slice(start, start + CHUNK_SIZE);
           const chunkResult = await runTransaction(db, async (tx) => {
             const entries = chunk.map((row) => {
               const id = useFixedUtilityId
@@ -810,7 +990,7 @@ export const ChargeModal: React.FC<ChargeModalProps> = ({
   };
 
   const defaultCurrency =
-    scopedLeases[0]?.currency || properties[0]?.currency || 'PHP';
+    scopedLeases[0]?.currency || effectiveProperties[0]?.currency || 'PHP';
 
   const unitLabel =
     utilityCategory === 'electricity'
@@ -869,17 +1049,32 @@ export const ChargeModal: React.FC<ChargeModalProps> = ({
           </button>
         </div>
 
+        {/* Server verification banner */}
+        {(serverLoadError || (scope !== 'single' && duplicatesLoadError)) && (
+          <div className="rounded-xl bg-amber-50 border border-amber-200 px-3.5 py-2.5 text-xs text-amber-900">
+            {serverLoadError || duplicatesLoadError} Creating bills is blocked until the complete list loads from the server.
+          </div>
+        )}
+        {(loadingServerData || (scope !== 'single' && loadingDuplicates)) &&
+          !serverLoadError &&
+          !(scope !== 'single' && duplicatesLoadError) && (
+            <div className="rounded-xl bg-slate-50 border border-slate-200/80 px-3.5 py-2 text-xs text-slate-600">
+              Verifying complete property, lease, and duplicate-bill data from the server...
+            </div>
+          )}
+
         {/* Property scope selector for batch modes */}
-        {scope !== 'single' && properties.length > 1 && (
+        {scope !== 'single' && effectiveProperties.length > 1 && (
           <div>
             <label className="block text-xs font-medium text-slate-600 mb-1">Property filter</label>
             <select
               value={propertyFilter}
               onChange={(e) => setPropertyFilter(e.target.value)}
+              disabled={loadingServerData}
               className="w-full h-10 px-3 rounded-xl bg-white border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-[#14532D]/20 focus:border-[#14532D]"
             >
               <option value="all">All properties ({activeLeases.length} active leases)</option>
-              {properties.map((p) => (
+              {effectiveProperties.map((p) => (
                 <option key={p.id} value={p.id}>
                   {p.name}
                 </option>
@@ -1325,7 +1520,14 @@ export const ChargeModal: React.FC<ChargeModalProps> = ({
           </button>
           <button
             type="submit"
-            disabled={saving}
+            disabled={
+              saving ||
+              loadingServerData ||
+              Boolean(serverLoadError) ||
+              serverLeases === null ||
+              (scope !== 'single' &&
+                (loadingDuplicates || Boolean(duplicatesLoadError) || serverMonthCharges === null))
+            }
             className="min-h-[44px] px-5 rounded-xl bg-[#14532D] text-white text-sm font-medium hover:bg-[#166534] disabled:opacity-60 cursor-pointer"
           >
             {saving

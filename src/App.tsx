@@ -105,6 +105,7 @@ import { AccountView } from './components/AccountView';
 import { SettingsView } from './components/SettingsView';
 import { UpdateBanner } from './components/UpdateBanner';
 import { useAndroidUpdater } from './hooks/useAndroidUpdater';
+import { fetchAllOpenChargesFromServer } from './utils/firestoreServerFetch';
 import { PropertyModal } from './components/PropertyModal';
 import { DeletePropertyModal } from './components/DeletePropertyModal';
 import { LeaseModal } from './components/LeaseModal';
@@ -1447,24 +1448,37 @@ export default function App() {
           }
         })
         .catch((err) => {
+          autoAppliedScheduleIds.current.delete(runKey);
           console.error('Auto-apply utility schedule failed:', err);
+          if (err instanceof Error && err.name === 'OfflineDataError') {
+            showToast(`Skipped auto-${sched.category} for ${prop.name}: offline.`);
+          }
         });
     }
   }, [isStaff, profile, utilitySchedules, properties, leases, charges, showToast]);
 
-  // Keep advance native local due-date notifications synced with open tenant bills
-  // (reschedules updated remaining balances on partial payment/credit, cancels paid/deleted bills)
+  // Keep advance native local due-date notifications synced with ALL open tenant bills
+  // fetched from the server. If offline or fetch fails, existing scheduled alarms are
+  // preserved untouched (never cancelled or replaced with partial data).
   useEffect(() => {
-    if (!uid) return;
+    if (!uid || !profile) return;
     if (isStaff || !notifPrefs.dailyDueReminder) {
       void syncScheduledDueReminders([], { enabled: false });
       return;
     }
-    const merged = new Map<string, Charge>();
-    for (const c of upcomingChargesPreview) merged.set(c.id, c);
-    for (const c of charges) merged.set(c.id, c);
-    void syncScheduledDueReminders(Array.from(merged.values()), { enabled: true });
-  }, [isStaff, uid, upcomingChargesPreview, charges, notifPrefs.dailyDueReminder]);
+    let cancelled = false;
+    fetchAllOpenChargesFromServer({ user: profile })
+      .then((allOpenCharges) => {
+        if (cancelled) return;
+        void syncScheduledDueReminders(allOpenCharges, { enabled: true });
+      })
+      .catch((err) => {
+        console.warn('Keeping existing scheduled reminders (full server charge fetch failed):', err);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isStaff, uid, profile, totalRefreshKey, notifPrefs.dailyDueReminder]);
 
   // Tenant helper: fire a local/native push alert once per day for bills due within 3 days or overdue
   useEffect(() => {

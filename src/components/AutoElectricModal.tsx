@@ -23,6 +23,17 @@ import {
   todayISO,
 } from '../utils/format';
 import { computeCreditApplication } from '../utils/credit';
+import {
+  assertOnline,
+  computeEqualSplitShares,
+  findDuplicateMonthlyChargeLeaseIds,
+  getEqualUtilitySplitTargets,
+} from '../utils/paginationCore';
+import {
+  fetchAllActiveLeasesFromServer,
+  fetchAllScopedPropertiesFromServer,
+  fetchChargesForMonthFromServer,
+} from '../utils/firestoreServerFetch';
 import { BottomSheet } from './BottomSheet';
 
 interface AutoElectricModalProps {
@@ -45,18 +56,7 @@ export function getMonthlyTargets(
   propertyId: string,
   basis: 'tenant' | 'unit',
 ): Lease[] {
-  const active = leases.filter((l) => l.status !== 'ended' && l.propertyId === propertyId);
-  if (basis === 'tenant') return active;
-  const seen = new Set<string>();
-  const unique: Lease[] = [];
-  for (const l of active) {
-    const key = l.unitLabel.trim().toLowerCase();
-    if (!seen.has(key)) {
-      seen.add(key);
-      unique.push(l);
-    }
-  }
-  return unique;
+  return getEqualUtilitySplitTargets(leases, propertyId, basis);
 }
 
 export async function runEqualUtilitySplit(params: {
@@ -73,7 +73,6 @@ export async function runEqualUtilitySplit(params: {
 }): Promise<{ createdCount: number; skippedDuplicates: number; totalCreditApplied: number }> {
   const {
     property,
-    leases,
     totalAmount,
     category,
     splitBasis,
@@ -90,12 +89,28 @@ export async function runEqualUtilitySplit(params: {
   const days = getDaysUntilDue(dueDate);
   const status: 'unpaid' | 'overdue' = days !== null && days < 0 ? 'overdue' : 'unpaid';
 
-  const targets = getMonthlyTargets(leases, property.id, splitBasis);
+  // Always read complete active leases and existing monthly charges from the server
+  // so partial caches or offline state can never skew split shares or create duplicates.
+  const [serverLeases, serverMonthCharges] = await Promise.all([
+    fetchAllActiveLeasesFromServer({ user: currentUser, propertyId: property.id }),
+    fetchChargesForMonthFromServer({
+      user: currentUser,
+      propertyId: property.id,
+      category,
+      monthKey,
+    }),
+  ]);
+
+  const targets = getEqualUtilitySplitTargets(serverLeases, property.id, splitBasis);
   if (targets.length === 0) return { createdCount: 0, skippedDuplicates: 0, totalCreditApplied: 0 };
 
-  const base = Math.floor((totalAmount * 100) / targets.length) / 100;
-  const totalBaseCents = Math.round(base * 100) * targets.length;
-  const remainderCents = Math.round(totalAmount * 100) - totalBaseCents;
+  const duplicateLeaseIds = findDuplicateMonthlyChargeLeaseIds(
+    serverMonthCharges,
+    category,
+    monthKey,
+    title,
+  );
+  const shareAmounts = computeEqualSplitShares(totalAmount, targets.length);
 
   // Check fixed IDs (lease + category + month) and apply lease advance credit inside a transaction
   const appliedDate = todayISO();
@@ -146,12 +161,12 @@ export async function runEqualUtilitySplit(params: {
       let chunkCreditApplied = 0;
 
       for (let i = 0; i < candidateRefs.length; i += 1) {
-        if (chargeSnaps[i].exists()) {
+        const { lease, idx, chargeId, ref } = candidateRefs[i];
+        if (chargeSnaps[i].exists() || duplicateLeaseIds.has(lease.id)) {
           chunkSkipped += 1;
           continue;
         }
-        const { lease, idx, chargeId, ref } = candidateRefs[i];
-        const shareAmt = roundMoney(base + (idx < remainderCents ? 0.01 : 0));
+        const shareAmt = roundMoney(shareAmounts[idx]);
         const avail = remainingCredit.get(lease.id) || 0;
         const calc = computeCreditApplication(avail, shareAmt, 0, status);
         if (calc.applied > 0) {
@@ -289,7 +304,12 @@ export const AutoElectricModal: React.FC<AutoElectricModalProps> = ({
   const [notes, setNotes] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [serverProperties, setServerProperties] = useState<Property[]>([]);
+  const [serverLeases, setServerLeases] = useState<Lease[]>([]);
+  const [loadingServerData, setLoadingServerData] = useState(false);
+  const [serverLoadError, setServerLoadError] = useState<string | null>(null);
 
+  const effectiveProperties = serverProperties.length > 0 ? serverProperties : properties;
   const currentSchedule = useMemo(
     () => schedules.find((s) => s.propertyId === propertyId && s.category === category) || null,
     [schedules, propertyId, category],
@@ -297,12 +317,64 @@ export const AutoElectricModal: React.FC<AutoElectricModalProps> = ({
 
   useEffect(() => {
     if (!open) return;
-    const initialPropId = propertyId && properties.some((p) => p.id === propertyId)
-      ? propertyId
-      : properties[0]?.id || '';
-    setPropertyId(initialPropId);
+    let cancelled = false;
     setError(null);
-  }, [open, properties]);
+    setServerLoadError(null);
+    setLoadingServerData(true);
+    fetchAllScopedPropertiesFromServer(currentUser)
+      .then((props) => {
+        if (cancelled) return;
+        setServerProperties(props);
+        setPropertyId((prev) =>
+          prev && props.some((p) => p.id === prev) ? prev : props[0]?.id || '',
+        );
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setServerProperties([]);
+        setServerLoadError(
+          err instanceof Error
+            ? err.message
+            : 'Could not load all properties from the server.',
+        );
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingServerData(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, currentUser]);
+
+  useEffect(() => {
+    if (!open || !propertyId) {
+      setServerLeases([]);
+      return;
+    }
+    let cancelled = false;
+    setServerLoadError(null);
+    setLoadingServerData(true);
+    fetchAllActiveLeasesFromServer({ user: currentUser, propertyId })
+      .then((list) => {
+        if (cancelled) return;
+        setServerLeases(list);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setServerLeases([]);
+        setServerLoadError(
+          err instanceof Error
+            ? err.message
+            : 'Could not load all active leases from the server.',
+        );
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingServerData(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, propertyId, currentUser]);
 
   useEffect(() => {
     if (!open || !propertyId) return;
@@ -323,10 +395,10 @@ export const AutoElectricModal: React.FC<AutoElectricModalProps> = ({
     }
   }, [open, propertyId, category, currentSchedule?.id]);
 
-  const selectedProperty = properties.find((p) => p.id === propertyId) || null;
+  const selectedProperty = effectiveProperties.find((p) => p.id === propertyId) || null;
   const targets = useMemo(
-    () => (selectedProperty ? getMonthlyTargets(leases, selectedProperty.id, splitBasis) : []),
-    [leases, selectedProperty, splitBasis],
+    () => (selectedProperty ? getMonthlyTargets(serverLeases, selectedProperty.id, splitBasis) : []),
+    [serverLeases, selectedProperty, splitBasis],
   );
 
   const totalNum = Number(defaultTotal);
@@ -350,6 +422,9 @@ export const AutoElectricModal: React.FC<AutoElectricModalProps> = ({
 
     setSaving(true);
     try {
+      if (alsoRunNow) {
+        assertOnline();
+      }
       const scheduleId = currentSchedule?.id || `usch_${selectedProperty.id}_${category}`;
       const cleanNotes = clampStr(notes, SCHEMA_LIMITS.notesMax);
       const lastApplied = currentSchedule?.lastAppliedMonth || '';
@@ -421,6 +496,16 @@ export const AutoElectricModal: React.FC<AutoElectricModalProps> = ({
         {error && (
           <div className="rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-sm text-red-800">{error}</div>
         )}
+        {serverLoadError && (
+          <div className="rounded-xl bg-amber-50 border border-amber-200 px-3.5 py-2.5 text-xs text-amber-900">
+            {serverLoadError} Splitting is blocked until the complete list loads from the server.
+          </div>
+        )}
+        {loadingServerData && !serverLoadError && (
+          <div className="rounded-xl bg-slate-50 border border-slate-200/80 px-3.5 py-2 text-xs text-slate-600">
+            Verifying full property and active lease list from the server...
+          </div>
+        )}
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div>
@@ -428,9 +513,10 @@ export const AutoElectricModal: React.FC<AutoElectricModalProps> = ({
             <select
               value={propertyId}
               onChange={(e) => setPropertyId(e.target.value)}
+              disabled={loadingServerData}
               className="w-full h-10 px-3 rounded-xl bg-white border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-[#14532D]/20 focus:border-[#14532D]"
             >
-              {properties.map((p) => (
+              {effectiveProperties.map((p) => (
                 <option key={p.id} value={p.id}>
                   {p.name}
                 </option>
@@ -460,7 +546,7 @@ export const AutoElectricModal: React.FC<AutoElectricModalProps> = ({
                 splitBasis === 'tenant' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
               }`}
             >
-              Each Tenant ({selectedProperty ? getMonthlyTargets(leases, selectedProperty.id, 'tenant').length : 0})
+              Each Tenant ({selectedProperty && !loadingServerData && !serverLoadError ? getMonthlyTargets(serverLeases, selectedProperty.id, 'tenant').length : '—'})
             </button>
             <button
               type="button"
@@ -469,7 +555,7 @@ export const AutoElectricModal: React.FC<AutoElectricModalProps> = ({
                 splitBasis === 'unit' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
               }`}
             >
-              Each Unit ({selectedProperty ? getMonthlyTargets(leases, selectedProperty.id, 'unit').length : 0})
+              Each Unit ({selectedProperty && !loadingServerData && !serverLoadError ? getMonthlyTargets(serverLeases, selectedProperty.id, 'unit').length : '—'})
             </button>
           </div>
         </div>
@@ -579,7 +665,7 @@ export const AutoElectricModal: React.FC<AutoElectricModalProps> = ({
           </button>
           <button
             type="button"
-            disabled={saving}
+            disabled={saving || loadingServerData || Boolean(serverLoadError) || !selectedProperty}
             onClick={() => void saveSchedule(true)}
             className="min-h-[44px] px-5 rounded-xl bg-[#14532D] text-white text-sm font-medium hover:bg-[#166534] disabled:opacity-60 cursor-pointer"
           >
