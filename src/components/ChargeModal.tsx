@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { format } from 'date-fns';
 import { doc, runTransaction, serverTimestamp } from 'firebase/firestore';
 import { Calculator, Zap } from 'lucide-react';
@@ -26,8 +26,11 @@ import {
 import { computeCreditApplication } from '../utils/credit';
 import {
   assertOnline,
+  classifyMonthlyCharges,
+  compareBatchPreview,
   computeEqualSplitShares,
-  findDuplicateMonthlyChargeLeaseIds,
+  describeBatchPreviewDiff,
+  type BatchPreviewRow,
 } from '../utils/paginationCore';
 import {
   fetchAllActiveLeasesFromServer,
@@ -116,6 +119,10 @@ export const ChargeModal: React.FC<ChargeModalProps> = ({
 
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [ambiguousDecisions, setAmbiguousDecisions] = useState<Record<string, 'skip' | 'bill'>>({});
+  const [previewChangedNotice, setPreviewChangedNotice] = useState<string | null>(null);
+  const lastSelectionScopeKeyRef = useRef<string>('');
+  const seededSelectionScopeKeyRef = useRef<string>('');
 
   const targetMonthDate = useMemo(
     () => new Date(new Date().getFullYear(), new Date().getMonth() + monthOffset, 1),
@@ -226,15 +233,75 @@ export const ChargeModal: React.FC<ChargeModalProps> = ({
     return unique;
   }, [scopedLeases, targetBasis]);
 
-  // Existing rent charges for the chosen billing month (verified from server, catches legacy titles too)
-  const duplicateRentLeaseIds = useMemo(() => {
-    return findDuplicateMonthlyChargeLeaseIds(
+  // Classify existing rent charges for the chosen billing month (definite vs ambiguous vs other-month)
+  const rentClassification = useMemo(() => {
+    return classifyMonthlyCharges(
       serverMonthCharges ?? [],
       'rent',
       targetMonthKey,
       `${targetMonthLabel} Rent`,
     );
   }, [serverMonthCharges, targetMonthKey, targetMonthLabel]);
+
+  // Classify existing utility charges for the chosen billing month (definite vs ambiguous vs other-month)
+  const utilityClassification = useMemo(() => {
+    if (scope !== 'batch_utility' || (utilityCategory !== 'electricity' && utilityCategory !== 'water')) {
+      return {
+        definiteLeaseIds: new Set<string>(),
+        ambiguousByLeaseId: new Map<string, Charge[]>(),
+        otherMonthCharges: [] as Charge[],
+      };
+    }
+    return classifyMonthlyCharges(
+      serverMonthCharges ?? [],
+      utilityCategory,
+      utilityMonthKey,
+      utilityTitle.trim(),
+    );
+  }, [scope, serverMonthCharges, utilityCategory, utilityMonthKey, utilityTitle]);
+
+  const activeAmbiguousEntries = useMemo(() => {
+    if (scope === 'batch_rent') {
+      if (!skipDuplicates) return [] as Array<{ lease: Lease; charges: Charge[] }>;
+      return scopedLeases
+        .filter((l) => l.monthlyRent > 0 && rentClassification.ambiguousByLeaseId.has(l.id))
+        .map((lease) => ({
+          lease,
+          charges: rentClassification.ambiguousByLeaseId.get(lease.id) ?? [],
+        }));
+    }
+    if (scope === 'batch_utility' && (utilityCategory === 'electricity' || utilityCategory === 'water')) {
+      return utilityTargets
+        .filter((l) => selectedIds.has(l.id) && utilityClassification.ambiguousByLeaseId.has(l.id))
+        .map((lease) => ({
+          lease,
+          charges: utilityClassification.ambiguousByLeaseId.get(lease.id) ?? [],
+        }));
+    }
+    return [] as Array<{ lease: Lease; charges: Charge[] }>;
+  }, [
+    scope,
+    skipDuplicates,
+    scopedLeases,
+    rentClassification,
+    utilityCategory,
+    utilityTargets,
+    selectedIds,
+    utilityClassification,
+  ]);
+
+  const undecidedAmbiguousCount = useMemo(
+    () => activeAmbiguousEntries.filter((entry) => !ambiguousDecisions[entry.lease.id]).length,
+    [activeAmbiguousEntries, ambiguousDecisions],
+  );
+
+  const duplicateRentLeaseIds = rentClassification.definiteLeaseIds;
+
+  // Reset ambiguous decisions and preview-change prompt when batch scope/target changes
+  useEffect(() => {
+    setAmbiguousDecisions({});
+    setPreviewChangedNotice(null);
+  }, [open, scope, propertyFilter, monthOffset, utilityCategory, utilityMonthKey]);
 
   useEffect(() => {
     if (!open) return;
@@ -273,6 +340,10 @@ export const ChargeModal: React.FC<ChargeModalProps> = ({
     }
     setNotes('');
     setError(null);
+    setAmbiguousDecisions({});
+    setPreviewChangedNotice(null);
+    lastSelectionScopeKeyRef.current = '';
+    seededSelectionScopeKeyRef.current = '';
   }, [open, defaultLeaseId, defaultScope, defaultPropertyId]);
 
   // Populate initial single-bill defaults once server leases load if fields are still empty
@@ -289,11 +360,33 @@ export const ChargeModal: React.FC<ChargeModalProps> = ({
     setUtilityDueDate((prev) => prev || getNextDueDateForDay(initialLease.dueDayOfMonth || 15, 0));
   }, [open, activeLeases, defaultLeaseId]);
 
-  // Keep all targets selected by default when property filter or basis changes
+  // Select all targets by default only when opening or switching property/basis;
+  // on server refreshes keep manual selections and drop only ended/removed leases.
   useEffect(() => {
     if (!open) return;
-    setSelectedIds(new Set(utilityTargets.map((l) => l.id)));
-  }, [open, propertyFilter, targetBasis, utilityTargets.length]);
+    const scopeKey = `${propertyFilter}|${targetBasis}`;
+    const validIds = new Set(utilityTargets.map((l) => l.id));
+    if (lastSelectionScopeKeyRef.current !== scopeKey) {
+      lastSelectionScopeKeyRef.current = scopeKey;
+      seededSelectionScopeKeyRef.current = '';
+    }
+    if (utilityTargets.length === 0) {
+      setSelectedIds(new Set());
+      return;
+    }
+    if (seededSelectionScopeKeyRef.current !== scopeKey) {
+      seededSelectionScopeKeyRef.current = scopeKey;
+      setSelectedIds(validIds);
+      return;
+    }
+    setSelectedIds((prev) => {
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (validIds.has(id)) next.add(id);
+      }
+      return next;
+    });
+  }, [open, propertyFilter, targetBasis, utilityTargets]);
 
   // Auto-calculate single bill meter amount when user enters prev/curr/rate
   useEffect(() => {
@@ -439,9 +532,22 @@ export const ChargeModal: React.FC<ChargeModalProps> = ({
     return scopedLeases.filter((l) => {
       if (l.monthlyRent <= 0) return false;
       if (skipDuplicates && duplicateRentLeaseIds.has(l.id)) return false;
+      if (
+        skipDuplicates &&
+        rentClassification.ambiguousByLeaseId.has(l.id) &&
+        ambiguousDecisions[l.id] !== 'bill'
+      ) {
+        return false;
+      }
       return true;
     });
-  }, [scopedLeases, skipDuplicates, duplicateRentLeaseIds]);
+  }, [scopedLeases, skipDuplicates, duplicateRentLeaseIds, rentClassification, ambiguousDecisions]);
+
+  const mergeFreshScopedLeases = (prev: Lease[] | null, fresh: Lease[], propFilter: string): Lease[] => {
+    if (!propFilter || propFilter === 'all') return fresh;
+    const kept = (prev ?? []).filter((l) => l.propertyId !== propFilter);
+    return [...kept, ...fresh].sort((a, b) => a.unitLabel.localeCompare(b.unitLabel) || a.id.localeCompare(b.id));
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -460,6 +566,21 @@ export const ChargeModal: React.FC<ChargeModalProps> = ({
       let totalCreditApplied = 0;
 
       if (scope === 'batch_rent') {
+        if (skipDuplicates && undecidedAmbiguousCount > 0) {
+          setError(
+            `Please choose Skip or Bill for the ${undecidedAmbiguousCount} ambiguous existing rent bill(s) before generating.`,
+          );
+          setSaving(false);
+          return;
+        }
+
+        const previewRows: BatchPreviewRow[] = rentCandidates.map((l) => ({
+          leaseId: l.id,
+          amount: roundMoney(l.monthlyRent),
+          dueDate: getNextDueDateForDay(l.dueDayOfMonth, monthOffset),
+          currency: l.currency,
+        }));
+
         // Re-verify complete active leases and existing rent bills from the server before writing
         const [freshLeases, freshMonthRent] = await Promise.all([
           fetchAllActiveLeasesFromServer({ user: currentUser, propertyId: propertyFilter }),
@@ -470,17 +591,61 @@ export const ChargeModal: React.FC<ChargeModalProps> = ({
             monthKey: targetMonthKey,
           }),
         ]);
-        const freshDuplicateIds = findDuplicateMonthlyChargeLeaseIds(
+        const freshClassification = classifyMonthlyCharges(
           freshMonthRent,
           'rent',
           targetMonthKey,
           `${targetMonthLabel} Rent`,
         );
+
+        const freshAmbiguousUnresolved = skipDuplicates
+          ? freshLeases.filter(
+              (l) =>
+                l.monthlyRent > 0 &&
+                freshClassification.ambiguousByLeaseId.has(l.id) &&
+                !ambiguousDecisions[l.id],
+            )
+          : [];
+
         const freshCandidates = freshLeases.filter((l) => {
           if (l.monthlyRent <= 0) return false;
-          if (skipDuplicates && freshDuplicateIds.has(l.id)) return false;
+          if (skipDuplicates && freshClassification.definiteLeaseIds.has(l.id)) return false;
+          if (
+            skipDuplicates &&
+            freshClassification.ambiguousByLeaseId.has(l.id) &&
+            ambiguousDecisions[l.id] !== 'bill'
+          ) {
+            return false;
+          }
           return true;
         });
+
+        const freshRows: BatchPreviewRow[] = freshCandidates.map((l) => ({
+          leaseId: l.id,
+          amount: roundMoney(l.monthlyRent),
+          dueDate: getNextDueDateForDay(l.dueDayOfMonth, monthOffset),
+          currency: l.currency,
+        }));
+
+        const previewDiff = compareBatchPreview(previewRows, freshRows);
+
+        if (freshAmbiguousUnresolved.length > 0 || !previewDiff.matches) {
+          setServerLeases((prev) => mergeFreshScopedLeases(prev, freshLeases, propertyFilter));
+          setServerMonthCharges(freshMonthRent);
+          if (freshAmbiguousUnresolved.length > 0) {
+            setPreviewChangedNotice(
+              `Found ${freshAmbiguousUnresolved.length} new ambiguous existing rent bill(s) on the server. Review them below, choose Skip or Bill, and confirm again.`,
+            );
+          } else {
+            setPreviewChangedNotice(
+              `The tenant list or rent amounts changed on the server (${describeBatchPreviewDiff(previewDiff)}). Preview refreshed — please review and click confirm again.`,
+            );
+          }
+          setSaving(false);
+          return;
+        }
+
+        setPreviewChangedNotice(null);
         setServerMonthCharges(freshMonthRent);
 
         if (freshCandidates.length === 0) {
@@ -637,6 +802,35 @@ export const ChargeModal: React.FC<ChargeModalProps> = ({
         const appliedDate = todayISO();
         const useFixedUtilityId = utilityCategory === 'electricity' || utilityCategory === 'water';
 
+        if (useFixedUtilityId && undecidedAmbiguousCount > 0) {
+          setError(
+            `Please choose Skip or Bill for the ${undecidedAmbiguousCount} ambiguous existing ${utilityCategory} bill(s) before applying.`,
+          );
+          setSaving(false);
+          return;
+        }
+
+        const previewUtilityRows = useFixedUtilityId
+          ? plannedUtilityRows.filter((r) => {
+              if (utilityClassification.definiteLeaseIds.has(r.lease.id)) return false;
+              if (
+                utilityClassification.ambiguousByLeaseId.has(r.lease.id) &&
+                ambiguousDecisions[r.lease.id] !== 'bill'
+              ) {
+                return false;
+              }
+              return true;
+            })
+          : plannedUtilityRows;
+
+        const previewRows: BatchPreviewRow[] = previewUtilityRows.map((r) => ({
+          leaseId: r.lease.id,
+          amount: roundMoney(r.amount),
+          dueDate: utilityDueDate,
+          currency: r.lease.currency,
+        }));
+        const previewActiveIds = scopedLeases.map((l) => l.id).sort().join('|');
+
         // Re-verify complete active leases and existing monthly utility charges from the server
         const [freshLeases, freshMonthCharges] = await Promise.all([
           fetchAllActiveLeasesFromServer({ user: currentUser, propertyId: propertyFilter }),
@@ -648,28 +842,77 @@ export const ChargeModal: React.FC<ChargeModalProps> = ({
           }),
         ]);
         const freshLeaseIds = new Set(freshLeases.map((l) => l.id));
+        const freshActiveIds = freshLeases.map((l) => l.id).sort().join('|');
         const missingSelected = plannedUtilityRows.some((r) => !freshLeaseIds.has(r.lease.id));
-        if (missingSelected) {
-          setServerLeases(freshLeases);
-          setError('One or more selected leases changed or ended. Review the refreshed list before billing.');
-          setSaving(false);
-          return;
-        }
-        const freshUtilityDupes = findDuplicateMonthlyChargeLeaseIds(
-          freshMonthCharges,
-          utilityCategory,
-          monthKey,
-          cleanTitle,
-        );
+        const freshClassification = useFixedUtilityId
+          ? classifyMonthlyCharges(freshMonthCharges, utilityCategory, monthKey, cleanTitle)
+          : {
+              definiteLeaseIds: new Set<string>(),
+              ambiguousByLeaseId: new Map<string, Charge[]>(),
+              otherMonthCharges: [] as Charge[],
+            };
+
+        const freshAmbiguousUnresolved = useFixedUtilityId
+          ? plannedUtilityRows.filter(
+              (r) =>
+                freshLeaseIds.has(r.lease.id) &&
+                freshClassification.ambiguousByLeaseId.has(r.lease.id) &&
+                !ambiguousDecisions[r.lease.id],
+            )
+          : [];
+
         const filteredUtilityRows = useFixedUtilityId
           ? plannedUtilityRows.filter((r) => {
-              if (freshUtilityDupes.has(r.lease.id)) {
+              if (!freshLeaseIds.has(r.lease.id)) return false;
+              if (freshClassification.definiteLeaseIds.has(r.lease.id)) {
+                skippedDuplicates += 1;
+                return false;
+              }
+              if (
+                freshClassification.ambiguousByLeaseId.has(r.lease.id) &&
+                ambiguousDecisions[r.lease.id] !== 'bill'
+              ) {
                 skippedDuplicates += 1;
                 return false;
               }
               return true;
             })
-          : plannedUtilityRows;
+          : plannedUtilityRows.filter((r) => freshLeaseIds.has(r.lease.id));
+
+        const freshRows: BatchPreviewRow[] = filteredUtilityRows.map((r) => ({
+          leaseId: r.lease.id,
+          amount: roundMoney(r.amount),
+          dueDate: utilityDueDate,
+          currency: r.lease.currency,
+        }));
+        const previewDiff = compareBatchPreview(previewRows, freshRows);
+        const activeListChangedInSplit = calcMode === 'split_total' && freshActiveIds !== previewActiveIds;
+
+        if (missingSelected || freshAmbiguousUnresolved.length > 0 || !previewDiff.matches || activeListChangedInSplit) {
+          setServerLeases((prev) => mergeFreshScopedLeases(prev, freshLeases, propertyFilter));
+          setServerMonthCharges(freshMonthCharges);
+          if (missingSelected) {
+            setPreviewChangedNotice(
+              'One or more selected leases ended or changed on the server. Preview refreshed — please review and click confirm again.',
+            );
+          } else if (freshAmbiguousUnresolved.length > 0) {
+            setPreviewChangedNotice(
+              `Found ${freshAmbiguousUnresolved.length} new ambiguous ${utilityCategory} bill(s) on the server. Review them below, choose Skip or Bill, and confirm again.`,
+            );
+          } else if (activeListChangedInSplit && previewDiff.matches) {
+            setPreviewChangedNotice(
+              'The building active tenant list changed on the server since your preview. Review the refreshed unit list and split amounts, then click confirm again.',
+            );
+          } else {
+            setPreviewChangedNotice(
+              `The tenant list or amounts changed on the server (${describeBatchPreviewDiff(previewDiff)}). Preview refreshed — please review and click confirm again.`,
+            );
+          }
+          setSaving(false);
+          return;
+        }
+
+        setPreviewChangedNotice(null);
         setServerMonthCharges(freshMonthCharges);
 
         if (filteredUtilityRows.length === 0) {
@@ -1121,16 +1364,114 @@ export const ChargeModal: React.FC<ChargeModalProps> = ({
               <span>Skip units that already have a {targetMonthLabel} Rent bill</span>
             </label>
 
+            {previewChangedNotice && (
+              <div className="rounded-xl bg-amber-50 border border-amber-300 px-3.5 py-2.5 text-xs text-amber-900">
+                {previewChangedNotice}
+              </div>
+            )}
+
             <div className="rounded-xl bg-slate-50 border border-slate-200/80 p-3.5 text-sm text-slate-600 leading-relaxed">
               This creates <strong className="text-slate-900">{rentCandidates.length}</strong>{' '}
               rent {rentCandidates.length === 1 ? 'bill' : 'bills'} for{' '}
               <strong className="text-slate-900">{targetMonthLabel}</strong> using each tenant&apos;s monthly rent and due day.
               {skipDuplicates && duplicateRentLeaseIds.size > 0 && (
                 <span className="block mt-1 text-xs text-slate-500">
-                  Skipping {duplicateRentLeaseIds.size} unit(s) already billed for {targetMonthLabel}.
+                  Skipping {duplicateRentLeaseIds.size} unit(s) clearly already billed for {targetMonthLabel}.
+                </span>
+              )}
+              {skipDuplicates && rentClassification.otherMonthCharges.length > 0 && (
+                <span className="block mt-1 text-xs text-slate-500">
+                  Ignoring {rentClassification.otherMonthCharges.length} rent bill(s) clearly for another month (e.g. late/arrears).
                 </span>
               )}
             </div>
+
+            {skipDuplicates && activeAmbiguousEntries.length > 0 && (
+              <div className="rounded-xl border border-amber-300 bg-amber-50/80 p-3 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-xs font-semibold text-amber-950">
+                    Review {activeAmbiguousEntries.length} ambiguous rent bill(s) — decide whether to skip or bill
+                  </p>
+                  <div className="flex items-center gap-2 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setAmbiguousDecisions((prev) => {
+                          const next = { ...prev };
+                          for (const entry of activeAmbiguousEntries) next[entry.lease.id] = 'skip';
+                          return next;
+                        })
+                      }
+                      className="font-medium text-amber-900 underline cursor-pointer"
+                    >
+                      Skip all
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setAmbiguousDecisions((prev) => {
+                          const next = { ...prev };
+                          for (const entry of activeAmbiguousEntries) next[entry.lease.id] = 'bill';
+                          return next;
+                        })
+                      }
+                      className="font-medium text-[#14532D] underline cursor-pointer"
+                    >
+                      Bill all
+                    </button>
+                  </div>
+                </div>
+                <div className="space-y-2 max-h-48 overflow-y-auto">
+                  {activeAmbiguousEntries.map(({ lease, charges: matched }) => {
+                    const choice = ambiguousDecisions[lease.id];
+                    return (
+                      <div key={lease.id} className="rounded-lg bg-white border border-amber-200 p-2.5 text-xs space-y-1.5">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <p className="font-medium text-slate-900 truncate">
+                              {lease.unitLabel} · {lease.tenantName}
+                            </p>
+                            {matched.map((c) => (
+                              <p key={c.id} className="text-[11px] text-slate-600 truncate">
+                                Existing: &ldquo;{c.title}&rdquo; · {formatCurrency(c.amount, c.currency)} · due {c.dueDate}
+                              </p>
+                            ))}
+                          </div>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setAmbiguousDecisions((prev) => ({ ...prev, [lease.id]: 'skip' }))
+                              }
+                              className={`px-2.5 py-1 rounded-md border text-[11px] font-medium cursor-pointer ${
+                                choice === 'skip'
+                                  ? 'border-amber-700 bg-amber-700 text-white'
+                                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                              }`}
+                            >
+                              Skip
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setAmbiguousDecisions((prev) => ({ ...prev, [lease.id]: 'bill' }))
+                              }
+                              className={`px-2.5 py-1 rounded-md border text-[11px] font-medium cursor-pointer ${
+                                choice === 'bill'
+                                  ? 'border-[#14532D] bg-[#14532D] text-white'
+                                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                              }`}
+                            >
+                              Bill
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
         ) : scope === 'batch_utility' ? (
           <div className="space-y-3.5">
@@ -1365,6 +1706,111 @@ export const ChargeModal: React.FC<ChargeModalProps> = ({
                 </div>
               )}
             </div>
+
+            {previewChangedNotice && (
+              <div className="rounded-xl bg-amber-50 border border-amber-300 px-3.5 py-2.5 text-xs text-amber-900">
+                {previewChangedNotice}
+              </div>
+            )}
+
+            {(utilityCategory === 'electricity' || utilityCategory === 'water') &&
+              (utilityClassification.definiteLeaseIds.size > 0 || utilityClassification.otherMonthCharges.length > 0) && (
+                <div className="rounded-xl bg-slate-50 border border-slate-200/80 px-3.5 py-2 text-xs text-slate-600 space-y-1">
+                  {utilityClassification.definiteLeaseIds.size > 0 && (
+                    <p>Skipping {utilityClassification.definiteLeaseIds.size} unit(s) clearly already billed for {utilityMonthKey}.</p>
+                  )}
+                  {utilityClassification.otherMonthCharges.length > 0 && (
+                    <p>Ignoring {utilityClassification.otherMonthCharges.length} {utilityCategory} bill(s) clearly for another month.</p>
+                  )}
+                </div>
+              )}
+
+            {(utilityCategory === 'electricity' || utilityCategory === 'water') && activeAmbiguousEntries.length > 0 && (
+              <div className="rounded-xl border border-amber-300 bg-amber-50/80 p-3 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-xs font-semibold text-amber-950">
+                    Review {activeAmbiguousEntries.length} ambiguous {utilityCategory} bill(s) — decide whether to skip or bill
+                  </p>
+                  <div className="flex items-center gap-2 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setAmbiguousDecisions((prev) => {
+                          const next = { ...prev };
+                          for (const entry of activeAmbiguousEntries) next[entry.lease.id] = 'skip';
+                          return next;
+                        })
+                      }
+                      className="font-medium text-amber-900 underline cursor-pointer"
+                    >
+                      Skip all
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setAmbiguousDecisions((prev) => {
+                          const next = { ...prev };
+                          for (const entry of activeAmbiguousEntries) next[entry.lease.id] = 'bill';
+                          return next;
+                        })
+                      }
+                      className="font-medium text-[#14532D] underline cursor-pointer"
+                    >
+                      Bill all
+                    </button>
+                  </div>
+                </div>
+                <div className="space-y-2 max-h-48 overflow-y-auto">
+                  {activeAmbiguousEntries.map(({ lease, charges: matched }) => {
+                    const choice = ambiguousDecisions[lease.id];
+                    return (
+                      <div key={lease.id} className="rounded-lg bg-white border border-amber-200 p-2.5 text-xs space-y-1.5">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <p className="font-medium text-slate-900 truncate">
+                              {lease.unitLabel} · {lease.tenantName}
+                            </p>
+                            {matched.map((c) => (
+                              <p key={c.id} className="text-[11px] text-slate-600 truncate">
+                                Existing: &ldquo;{c.title}&rdquo; · {formatCurrency(c.amount, c.currency)} · due {c.dueDate}
+                              </p>
+                            ))}
+                          </div>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setAmbiguousDecisions((prev) => ({ ...prev, [lease.id]: 'skip' }))
+                              }
+                              className={`px-2.5 py-1 rounded-md border text-[11px] font-medium cursor-pointer ${
+                                choice === 'skip'
+                                  ? 'border-amber-700 bg-amber-700 text-white'
+                                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                              }`}
+                            >
+                              Skip
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setAmbiguousDecisions((prev) => ({ ...prev, [lease.id]: 'bill' }))
+                              }
+                              className={`px-2.5 py-1 rounded-md border text-[11px] font-medium cursor-pointer ${
+                                choice === 'bill'
+                                  ? 'border-[#14532D] bg-[#14532D] text-white'
+                                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                              }`}
+                            >
+                              Bill
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
         ) : (
           <>
@@ -1526,16 +1972,32 @@ export const ChargeModal: React.FC<ChargeModalProps> = ({
               Boolean(serverLoadError) ||
               serverLeases === null ||
               (scope !== 'single' &&
-                (loadingDuplicates || Boolean(duplicatesLoadError) || serverMonthCharges === null))
+                (loadingDuplicates || Boolean(duplicatesLoadError) || serverMonthCharges === null)) ||
+              (scope === 'batch_rent' && skipDuplicates && undecidedAmbiguousCount > 0) ||
+              (scope === 'batch_utility' &&
+                (utilityCategory === 'electricity' || utilityCategory === 'water') &&
+                undecidedAmbiguousCount > 0)
             }
             className="min-h-[44px] px-5 rounded-xl bg-[#14532D] text-white text-sm font-medium hover:bg-[#166534] disabled:opacity-60 cursor-pointer"
           >
             {saving
               ? 'Creating...'
               : scope === 'batch_rent'
-                ? `Generate ${rentCandidates.length} Rent Bills`
+                ? `${previewChangedNotice ? 'Confirm & Generate' : 'Generate'} ${rentCandidates.length} Rent Bills`
                 : scope === 'batch_utility'
-                  ? `Apply to ${plannedUtilityRows.length} ${targetBasis === 'unit' ? 'Units' : 'Tenants'}`
+                  ? `${previewChangedNotice ? 'Confirm & Apply' : 'Apply'} to ${
+                      plannedUtilityRows.filter((r) => {
+                        if (utilityCategory !== 'electricity' && utilityCategory !== 'water') return true;
+                        if (utilityClassification.definiteLeaseIds.has(r.lease.id)) return false;
+                        if (
+                          utilityClassification.ambiguousByLeaseId.has(r.lease.id) &&
+                          ambiguousDecisions[r.lease.id] !== 'bill'
+                        ) {
+                          return false;
+                        }
+                        return true;
+                      }).length
+                    } ${targetBasis === 'unit' ? 'Units' : 'Tenants'}`
                   : 'Add Charge'}
           </button>
         </div>

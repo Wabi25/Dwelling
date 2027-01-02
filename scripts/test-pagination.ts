@@ -4,9 +4,15 @@ import {
   FetchAbortedError,
   OfflineDataError,
   assertOnline,
+  buildBatchPreviewFingerprint,
+  classifyMonthlyChargeDuplicate,
+  classifyMonthlyCharges,
+  compareBatchPreview,
   computeEqualSplitShares,
   computeMonthBounds,
+  computeReminderSyncSignature,
   computeWideMonthBounds,
+  describeBatchPreviewDiff,
   fetchAllPagesWithFetcher,
   findDuplicateMonthlyChargeLeaseIds,
   getEqualUtilitySplitTargets,
@@ -233,18 +239,196 @@ test('mergePaginatedDocs keeps live page1 authoritative, deduplicates, and sorts
   assert.equal(merged.find((l) => l.id === 'lease_002')?.tenantName, 'Live Tenant B');
 });
 
-test('findDuplicateMonthlyChargeLeaseIds detects normal due dates and legacy random-ID shifted bills', () => {
-  const charges: Pick<Charge, 'leaseId' | 'category' | 'dueDate' | 'title'>[] = [
-    { leaseId: 'lease_001', category: 'rent', dueDate: '2026-05-05', title: 'Custom May Rent Label' },
-    { leaseId: 'lease_002', category: 'rent', dueDate: '2026-04-29', title: '  may 2026 rent  ' },
-    { leaseId: 'lease_003', category: 'rent', dueDate: '2026-06-03', title: 'May 2026 Rent' },
-    { leaseId: 'lease_004', category: 'electricity', dueDate: '2026-05-05', title: 'May 2026 Rent' },
-    { leaseId: 'lease_005', category: 'rent', dueDate: '2026-04-05', title: 'April 2026 Rent' },
+test('classifyMonthlyCharges skips definite target-month bills, ignores late/arrears bills for other months, and surfaces ambiguous bills', () => {
+  const charges: Array<Pick<Charge, 'id' | 'leaseId' | 'category' | 'dueDate' | 'title'>> = [
+    // Definite target-month bills (July 2026)
+    { id: 'c1', leaseId: 'lease_001', category: 'rent', dueDate: '2026-07-05', title: 'July 2026 Rent' },
+    { id: 'c2', leaseId: 'lease_002', category: 'rent', dueDate: '2026-06-29', title: '  july 2026 rent  ' },
+    { id: 'c3', leaseId: 'lease_003', category: 'rent', dueDate: '2026-07-05', title: 'July Rent' },
+    { id: 'c4', leaseId: 'lease_004', category: 'rent', dueDate: '2026-07-05', title: '2026-07 Rent' },
+    { id: 'c5', leaseId: 'lease_005', category: 'rent', dueDate: '2026-07-05', title: 'Jul 2026 Rent - Unit 5' },
+
+    // Late/arrears/other-month bills due IN July — MUST NOT block July rent
+    { id: 'c6', leaseId: 'lease_006', category: 'rent', dueDate: '2026-07-05', title: 'Late June Rent' },
+    { id: 'c7', leaseId: 'lease_007', category: 'rent', dueDate: '2026-07-10', title: 'June 2026 Rent (Late)' },
+    { id: 'c8', leaseId: 'lease_008', category: 'rent', dueDate: '2026-07-12', title: 'June 2026 Arrears' },
+    { id: 'c9', leaseId: 'lease_009', category: 'rent', dueDate: '2026-07-05', title: 'May Rent Balance' },
+    { id: 'c10', leaseId: 'lease_010', category: 'rent', dueDate: '2026-07-05', title: 'Arrears' },
+    { id: 'c11', leaseId: 'lease_011', category: 'rent', dueDate: '2026-07-05', title: 'Back Rent' },
+    { id: 'c12', leaseId: 'lease_012', category: 'rent', dueDate: '2026-07-05', title: 'Previous Month Rent' },
+    { id: 'c13', leaseId: 'lease_013', category: 'rent', dueDate: '2026-07-05', title: 'July 2025 Rent' },
+
+    // Ambiguous bills — MUST be surfaced for user decision, never silently skipped
+    { id: 'c14', leaseId: 'lease_014', category: 'rent', dueDate: '2026-07-05', title: 'Rent' },
+    { id: 'c15', leaseId: 'lease_015', category: 'rent', dueDate: '2026-07-05', title: 'Monthly Rent' },
+    { id: 'c16', leaseId: 'lease_016', category: 'rent', dueDate: '2026-07-05', title: 'Late Rent' },
+    { id: 'c17', leaseId: 'lease_017', category: 'rent', dueDate: '2026-07-05', title: 'July 2026 Rent (Late)' },
+    { id: 'c18', leaseId: 'lease_018', category: 'rent', dueDate: '2026-07-05', title: 'July 2026 Rent Adjustment' },
+    { id: 'c19', leaseId: 'lease_019', category: 'rent', dueDate: '2026-07-05', title: 'June & July 2026 Rent' },
+    { id: 'c20', leaseId: 'lease_020', category: 'rent', dueDate: '2026-07-05', title: 'Rent due 2026-07-05' },
+
+    // Unrelated category — ignored completely
+    { id: 'c21', leaseId: 'lease_021', category: 'electricity', dueDate: '2026-07-05', title: 'July 2026 Rent' },
+
+    // Definite + ambiguous on same lease -> definite takes precedence
+    { id: 'c22a', leaseId: 'lease_022', category: 'rent', dueDate: '2026-07-05', title: 'July 2026 Rent' },
+    { id: 'c22b', leaseId: 'lease_022', category: 'rent', dueDate: '2026-07-10', title: 'Rent' },
   ];
 
-  const dupes = findDuplicateMonthlyChargeLeaseIds(charges, 'rent', '2026-05', 'May 2026 Rent');
+  const res = classifyMonthlyCharges(charges, 'rent', '2026-07', 'July 2026 Rent');
 
-  assert.deepEqual(Array.from(dupes).sort(), ['lease_001', 'lease_002', 'lease_003']);
+  assert.deepEqual(
+    Array.from(res.definiteLeaseIds).sort(),
+    ['lease_001', 'lease_002', 'lease_003', 'lease_004', 'lease_005', 'lease_022'],
+  );
+  assert.deepEqual(
+    Array.from(res.ambiguousByLeaseId.keys()).sort(),
+    ['lease_014', 'lease_015', 'lease_016', 'lease_017', 'lease_018', 'lease_019', 'lease_020'],
+  );
+  assert.deepEqual(
+    res.otherMonthCharges.map((c) => c.leaseId).sort(),
+    [
+      'lease_006',
+      'lease_007',
+      'lease_008',
+      'lease_009',
+      'lease_010',
+      'lease_011',
+      'lease_012',
+      'lease_013',
+    ],
+  );
+
+  // findDuplicateMonthlyChargeLeaseIds only returns definite target-month matches
+  assert.deepEqual(
+    Array.from(findDuplicateMonthlyChargeLeaseIds(charges, 'rent', '2026-07', 'July 2026 Rent')).sort(),
+    ['lease_001', 'lease_002', 'lease_003', 'lease_004', 'lease_005', 'lease_022'],
+  );
+});
+
+test('classifyMonthlyChargeDuplicate handles deterministic utility IDs, cross-year arrears, and verb "may"', () => {
+  assert.equal(
+    classifyMonthlyChargeDuplicate(
+      { id: 'util_lease_010_electricity_2026-07', leaseId: 'lease_010', category: 'electricity', dueDate: '2026-07-15', title: 'Custom Title' },
+      'electricity',
+      '2026-07',
+      'July 2026 Electricity Bill',
+    ),
+    'definite',
+  );
+  assert.equal(
+    classifyMonthlyChargeDuplicate(
+      { id: 'u_late', leaseId: 'lease_011', category: 'rent', dueDate: '2026-01-05', title: 'December 2025 Rent' },
+      'rent',
+      '2026-01',
+      'January 2026 Rent',
+    ),
+    'different_month',
+  );
+  assert.equal(
+    classifyMonthlyChargeDuplicate(
+      { id: 'u_dec_arr', leaseId: 'lease_012', category: 'rent', dueDate: '2026-01-05', title: 'Dec 2025 Arrears' },
+      'rent',
+      '2026-01',
+      'January 2026 Rent',
+    ),
+    'different_month',
+  );
+  // Lowercase verb "may" should not be mistaken for May
+  assert.equal(
+    classifyMonthlyChargeDuplicate(
+      { id: 'u_verb', leaseId: 'lease_013', category: 'rent', dueDate: '2026-07-05', title: 'Tenant may pay next week' },
+      'rent',
+      '2026-05',
+      'May 2026 Rent',
+    ),
+    'different_month',
+  );
+  // Lowercase month "may" adjacent to billing words IS recognized
+  assert.equal(
+    classifyMonthlyChargeDuplicate(
+      { id: 'u_may', leaseId: 'lease_014', category: 'rent', dueDate: '2026-06-05', title: 'late may rent' },
+      'rent',
+      '2026-06',
+      'June 2026 Rent',
+    ),
+    'different_month',
+  );
+});
+
+test('compareBatchPreview and buildBatchPreviewFingerprint detect tenant list, amount, and due-date changes', () => {
+  const preview = [
+    { leaseId: 'lease_002', amount: 1500, dueDate: '2026-07-15', currency: 'PHP' },
+    { leaseId: 'lease_001', amount: 1500, dueDate: '2026-07-15', currency: 'PHP' },
+  ];
+  const sameReordered = [
+    { leaseId: 'lease_001', amount: 1500, dueDate: '2026-07-15', currency: 'PHP' },
+    { leaseId: 'lease_002', amount: 1500, dueDate: '2026-07-15', currency: 'PHP' },
+  ];
+  assert.equal(buildBatchPreviewFingerprint(preview), buildBatchPreviewFingerprint(sameReordered));
+  assert.equal(compareBatchPreview(preview, sameReordered).matches, true);
+
+  const changed = [
+    { leaseId: 'lease_001', amount: 1000, dueDate: '2026-07-15', currency: 'PHP' },
+    { leaseId: 'lease_003', amount: 1000, dueDate: '2026-07-15', currency: 'PHP' },
+  ];
+  const diff = compareBatchPreview(preview, changed);
+  assert.equal(diff.matches, false);
+  assert.deepEqual(diff.addedLeaseIds, ['lease_003']);
+  assert.deepEqual(diff.removedLeaseIds, ['lease_002']);
+  assert.deepEqual(diff.changedAmounts, [{ leaseId: 'lease_001', previewAmount: 1500, freshAmount: 1000 }]);
+  assert.match(describeBatchPreviewDiff(diff), /added/);
+  assert.match(describeBatchPreviewDiff(diff), /removed/);
+  assert.match(describeBatchPreviewDiff(diff), /amount/);
+
+  const changedDate = [
+    { leaseId: 'lease_001', amount: 1500, dueDate: '2026-07-20', currency: 'PHP' },
+    { leaseId: 'lease_002', amount: 1500, dueDate: '2026-07-15', currency: 'PHP' },
+  ];
+  const dateDiff = compareBatchPreview(preview, changedDate);
+  assert.equal(dateDiff.matches, false);
+  assert.deepEqual(dateDiff.changedMetaLeaseIds, ['lease_001']);
+});
+
+test('computeReminderSyncSignature detects added, deleted, paid, credited, and edited bills', () => {
+  const base = [
+    {
+      id: 'chg_1',
+      status: 'unpaid' as const,
+      dueDate: '2026-07-05',
+      amount: 8500,
+      amountPaid: 0,
+      balance: 8500,
+      creditApplied: 0,
+      title: 'July 2026 Rent',
+      unitLabel: 'Unit 1A',
+      currency: 'PHP',
+    },
+  ];
+  const baseSig = computeReminderSyncSignature(base);
+
+  // Added bill
+  assert.notEqual(
+    baseSig,
+    computeReminderSyncSignature([...base, { ...base[0], id: 'chg_2', title: 'July Water' }]),
+  );
+  // Deleted bill
+  assert.notEqual(baseSig, computeReminderSyncSignature([]));
+  // Paid bill
+  assert.notEqual(
+    baseSig,
+    computeReminderSyncSignature([{ ...base[0], status: 'paid', amountPaid: 8500, balance: 0 }]),
+  );
+  // Credited bill
+  assert.notEqual(
+    baseSig,
+    computeReminderSyncSignature([
+      { ...base[0], status: 'partially_paid', amountPaid: 2000, balance: 6500, creditApplied: 2000 },
+    ]),
+  );
+  // Order-insensitive
+  const two = [...base, { ...base[0], id: 'chg_2', title: 'July Water' }];
+  assert.equal(computeReminderSyncSignature(two), computeReminderSyncSignature([...two].reverse()));
 });
 
 test('getEqualUtilitySplitTargets handles 150+ leases, tenant vs unit basis, and ignores ended leases', () => {

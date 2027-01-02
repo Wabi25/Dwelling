@@ -106,6 +106,7 @@ import { SettingsView } from './components/SettingsView';
 import { UpdateBanner } from './components/UpdateBanner';
 import { useAndroidUpdater } from './hooks/useAndroidUpdater';
 import { fetchAllOpenChargesFromServer } from './utils/firestoreServerFetch';
+import { computeReminderSyncSignature } from './utils/paginationCore';
 import { PropertyModal } from './components/PropertyModal';
 import { DeletePropertyModal } from './components/DeletePropertyModal';
 import { LeaseModal } from './components/LeaseModal';
@@ -200,6 +201,7 @@ export default function App() {
   const [pendingPaymentsPreview, setPendingPaymentsPreview] = useState<Payment[]>([]);
   const [totals, setTotals] = useState<PortfolioTotals>(EMPTY_TOTALS);
   const [totalRefreshKey, setTotalRefreshKey] = useState(0);
+  const [reminderSyncKey, setReminderSyncKey] = useState(0);
 
   const [notificationsPage1, setNotificationsPage1] = useState<AppNotification[]>([]);
   const [notificationsExtra, setNotificationsExtra] = useState<AppNotification[]>([]);
@@ -216,6 +218,10 @@ export default function App() {
 
   const bumpTotals = useCallback(() => {
     setTotalRefreshKey((k) => k + 1);
+  }, []);
+
+  const bumpReminderSync = useCallback(() => {
+    setReminderSyncKey((k) => k + 1);
   }, []);
 
   const charges = useMemo(() => mergeById(chargesPage1, chargesExtra), [chargesPage1, chargesExtra]);
@@ -277,10 +283,17 @@ export default function App() {
   const migratedPropertyImageIds = useRef<Set<string>>(new Set());
   const autoAppliedScheduleIds = useRef<Set<string>>(new Set());
   const notifPrefsRef = useRef<NotificationPrefs>(notifPrefs);
+  const profileRef = useRef<UserProfile | null>(profile);
+  const lastTenantLiveBillsSigRef = useRef<string | null>(null);
+  const lastSyncedReminderSigRef = useRef<string | null>(null);
 
   useEffect(() => {
     notifPrefsRef.current = notifPrefs;
   }, [notifPrefs]);
+
+  useEffect(() => {
+    profileRef.current = profile;
+  }, [profile]);
 
   useEffect(() => {
     applyThemeMode(themeMode);
@@ -407,6 +420,8 @@ export default function App() {
       linkedRecordIds.current.clear();
       tenantAccessBackfillIds.current.clear();
       autoAppliedScheduleIds.current.clear();
+      lastTenantLiveBillsSigRef.current = null;
+      lastSyncedReminderSigRef.current = null;
     }
   }, [profile]);
 
@@ -797,7 +812,10 @@ export default function App() {
             orderBy('appliedDate', 'desc'),
             limit(100),
           ),
-          (snap) => setCreditDeductions(snap.docs.map((d) => d.data() as CreditDeduction)),
+          (snap) => {
+            setCreditDeductions(snap.docs.map((d) => d.data() as CreditDeduction));
+            bumpReminderSync();
+          },
           (error) => handleFirestoreError(error, OperationType.LIST, 'creditDeductions'),
         ),
       );
@@ -806,7 +824,7 @@ export default function App() {
     return () => {
       for (const u of unsubs) u();
     };
-  }, [uid, email, role, isStaff, isOwner, isAdmin, isOwnerOrAdmin, assignedIdsList, bumpTotals]);
+  }, [uid, email, role, isStaff, isOwner, isAdmin, isOwnerOrAdmin, assignedIdsList, bumpTotals, bumpReminderSync]);
 
   // Lightweight live preview for Dashboard upcoming dues (top 6 open bills)
   useEffect(() => {
@@ -851,11 +869,21 @@ export default function App() {
       else if (!isStaff) constraints.push(where('tenantEmail', '==', email));
       constraints.push(where('status', 'in', OPEN_CHARGE_STATUSES));
       constraints.push(orderBy('dueDate', 'asc'));
-      constraints.push(limit(6));
+      constraints.push(limit(isStaff ? 6 : 100));
       unsubs.push(
         onSnapshot(
           query(collection(db, 'charges'), ...constraints),
-          (snap) => setUpcomingChargesPreview(snap.docs.map((d) => d.data() as Charge)),
+          (snap) => {
+            const docs = snap.docs.map((d) => d.data() as Charge);
+            setUpcomingChargesPreview(docs.slice(0, 6));
+            if (!isStaff) {
+              const sig = computeReminderSyncSignature(docs);
+              if (sig !== lastTenantLiveBillsSigRef.current) {
+                lastTenantLiveBillsSigRef.current = sig;
+                bumpReminderSync();
+              }
+            }
+          },
           (error) => handleFirestoreError(error, OperationType.LIST, 'charges'),
         ),
       );
@@ -864,7 +892,7 @@ export default function App() {
     return () => {
       for (const u of unsubs) u();
     };
-  }, [uid, email, role, isStaff, isManager, assignedIdsList]);
+  }, [uid, email, role, isStaff, isManager, assignedIdsList, bumpReminderSync]);
 
   // Build reusable filter constraints for Charges pagination
   const needsChargeFanout =
@@ -1442,8 +1470,16 @@ export default function App() {
               res.totalCreditApplied > 0
                 ? ` (${formatCurrency(res.totalCreditApplied, prop.currency)} credit applied)`
                 : '';
+            const ambigNote =
+              res.ambiguousCount > 0
+                ? ` ${res.ambiguousCount} ambiguous bill(s) need review in Auto-Split.`
+                : '';
             showToast(
-              `Auto-applied ${sched.category} split to ${res.createdCount} ${sched.splitBasis}(s) in ${prop.name}.${creditNote}`,
+              `Auto-applied ${sched.category} split to ${res.createdCount} ${sched.splitBasis}(s) in ${prop.name}.${creditNote}${ambigNote}`,
+            );
+          } else if (res.ambiguousCount > 0) {
+            showToast(
+              `Skipped auto-${sched.category} for ${res.ambiguousCount} unit(s) in ${prop.name} — review ambiguous bills in Auto-Split.`,
             );
           }
         })
@@ -1457,28 +1493,50 @@ export default function App() {
     }
   }, [isStaff, profile, utilitySchedules, properties, leases, charges, showToast]);
 
-  // Keep advance native local due-date notifications synced with ALL open tenant bills
-  // fetched from the server. If offline or fetch fails, existing scheduled alarms are
-  // preserved untouched (never cancelled or replaced with partial data).
+  // Retry tenant reminder sync whenever the browser comes back online
   useEffect(() => {
-    if (!uid || !profile) return;
+    if (isStaff || !uid || !notifPrefs.dailyDueReminder) return;
+    const handleOnline = () => bumpReminderSync();
+    window.addEventListener('online', handleOnline);
+    return () => window.removeEventListener('online', handleOnline);
+  }, [isStaff, uid, notifPrefs.dailyDueReminder, bumpReminderSync]);
+
+  // Keep advance native local due-date notifications synced with ALL open tenant bills
+  // fetched from the server. Debounced so simultaneous writes (pay + credit + notice)
+  // trigger one full server fetch. If offline or fetch fails, existing scheduled alarms
+  // are preserved untouched (never cancelled or replaced with partial data).
+  useEffect(() => {
+    if (!uid || !profileRef.current) return;
     if (isStaff || !notifPrefs.dailyDueReminder) {
+      lastSyncedReminderSigRef.current = null;
       void syncScheduledDueReminders([], { enabled: false });
       return;
     }
+
     let cancelled = false;
-    fetchAllOpenChargesFromServer({ user: profile })
-      .then((allOpenCharges) => {
-        if (cancelled) return;
-        void syncScheduledDueReminders(allOpenCharges, { enabled: true });
-      })
-      .catch((err) => {
-        console.warn('Keeping existing scheduled reminders (full server charge fetch failed):', err);
-      });
+    const timer = window.setTimeout(() => {
+      const currentProfile = profileRef.current;
+      if (!currentProfile || cancelled) return;
+      fetchAllOpenChargesFromServer({ user: currentProfile })
+        .then(async (allOpenCharges) => {
+          if (cancelled) return;
+          const nextSig = computeReminderSyncSignature(allOpenCharges);
+          if (nextSig === lastSyncedReminderSigRef.current) return;
+          await syncScheduledDueReminders(allOpenCharges, { enabled: true });
+          if (!cancelled) {
+            lastSyncedReminderSigRef.current = nextSig;
+          }
+        })
+        .catch((err) => {
+          console.warn('Keeping existing scheduled reminders (full server charge fetch failed):', err);
+        });
+    }, 350);
+
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
-  }, [isStaff, uid, profile, totalRefreshKey, notifPrefs.dailyDueReminder]);
+  }, [isStaff, uid, totalRefreshKey, reminderSyncKey, notifPrefs.dailyDueReminder]);
 
   // Tenant helper: fire a local/native push alert once per day for bills due within 3 days or overdue
   useEffect(() => {

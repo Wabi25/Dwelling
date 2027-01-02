@@ -25,9 +25,12 @@ import {
 import { computeCreditApplication } from '../utils/credit';
 import {
   assertOnline,
+  classifyMonthlyCharges,
+  compareBatchPreview,
   computeEqualSplitShares,
-  findDuplicateMonthlyChargeLeaseIds,
+  describeBatchPreviewDiff,
   getEqualUtilitySplitTargets,
+  type BatchPreviewRow,
 } from '../utils/paginationCore';
 import {
   fetchAllActiveLeasesFromServer,
@@ -70,7 +73,17 @@ export async function runEqualUtilitySplit(params: {
   notes: string;
   currentUser: UserProfile;
   scheduleId?: string;
-}): Promise<{ createdCount: number; skippedDuplicates: number; totalCreditApplied: number }> {
+  ambiguousDecisions?: Record<string, 'skip' | 'bill'>;
+  verifiedData?: {
+    leases: Lease[];
+    monthCharges: Charge[];
+  };
+}): Promise<{
+  createdCount: number;
+  skippedDuplicates: number;
+  ambiguousCount: number;
+  totalCreditApplied: number;
+}> {
   const {
     property,
     totalAmount,
@@ -80,6 +93,8 @@ export async function runEqualUtilitySplit(params: {
     notes,
     currentUser,
     scheduleId,
+    ambiguousDecisions,
+    verifiedData,
   } = params;
 
   const monthKey = getMonthKey();
@@ -91,31 +106,31 @@ export async function runEqualUtilitySplit(params: {
 
   // Always read complete active leases and existing monthly charges from the server
   // so partial caches or offline state can never skew split shares or create duplicates.
-  const [serverLeases, serverMonthCharges] = await Promise.all([
-    fetchAllActiveLeasesFromServer({ user: currentUser, propertyId: property.id }),
-    fetchChargesForMonthFromServer({
-      user: currentUser,
-      propertyId: property.id,
-      category,
-      monthKey,
-    }),
-  ]);
+  const [serverLeases, serverMonthCharges] = verifiedData
+    ? [verifiedData.leases, verifiedData.monthCharges]
+    : await Promise.all([
+        fetchAllActiveLeasesFromServer({ user: currentUser, propertyId: property.id }),
+        fetchChargesForMonthFromServer({
+          user: currentUser,
+          propertyId: property.id,
+          category,
+          monthKey,
+        }),
+      ]);
 
   const targets = getEqualUtilitySplitTargets(serverLeases, property.id, splitBasis);
-  if (targets.length === 0) return { createdCount: 0, skippedDuplicates: 0, totalCreditApplied: 0 };
+  if (targets.length === 0) {
+    return { createdCount: 0, skippedDuplicates: 0, ambiguousCount: 0, totalCreditApplied: 0 };
+  }
 
-  const duplicateLeaseIds = findDuplicateMonthlyChargeLeaseIds(
-    serverMonthCharges,
-    category,
-    monthKey,
-    title,
-  );
+  const classification = classifyMonthlyCharges(serverMonthCharges, category, monthKey, title);
   const shareAmounts = computeEqualSplitShares(totalAmount, targets.length);
 
   // Check fixed IDs (lease + category + month) and apply lease advance credit inside a transaction
   const appliedDate = todayISO();
   let createdCount = 0;
   let skippedDuplicates = 0;
+  let ambiguousCount = 0;
   let totalCreditApplied = 0;
   const CHUNK_SIZE = 100;
 
@@ -158,13 +173,26 @@ export async function runEqualUtilitySplit(params: {
 
       let chunkCreated = 0;
       let chunkSkipped = 0;
+      let chunkAmbiguous = 0;
       let chunkCreditApplied = 0;
 
       for (let i = 0; i < candidateRefs.length; i += 1) {
         const { lease, idx, chargeId, ref } = candidateRefs[i];
-        if (chargeSnaps[i].exists() || duplicateLeaseIds.has(lease.id)) {
+        if (chargeSnaps[i].exists() || classification.definiteLeaseIds.has(lease.id)) {
           chunkSkipped += 1;
           continue;
+        }
+        if (classification.ambiguousByLeaseId.has(lease.id)) {
+          const decision = ambiguousDecisions?.[lease.id];
+          if (decision === 'skip') {
+            chunkSkipped += 1;
+            continue;
+          }
+          if (decision !== 'bill') {
+            // Headless run or unresolved ambiguous bill: hold back for explicit user review
+            chunkAmbiguous += 1;
+            continue;
+          }
         }
         const shareAmt = roundMoney(shareAmounts[idx]);
         const avail = remainingCredit.get(lease.id) || 0;
@@ -265,7 +293,7 @@ export async function runEqualUtilitySplit(params: {
         }
       }
 
-      if (schedRef && schedSnap?.exists()) {
+      if (schedRef && schedSnap?.exists() && chunkAmbiguous === 0) {
         tx.update(schedRef, {
           lastAppliedMonth: monthKey,
           updatedByUid: currentUser.uid,
@@ -273,15 +301,16 @@ export async function runEqualUtilitySplit(params: {
         });
       }
 
-      return { chunkCreated, chunkSkipped, chunkCreditApplied };
+      return { chunkCreated, chunkSkipped, chunkAmbiguous, chunkCreditApplied };
     });
 
     createdCount += chunkResult.chunkCreated;
     skippedDuplicates += chunkResult.chunkSkipped;
+    ambiguousCount += chunkResult.chunkAmbiguous;
     totalCreditApplied = roundMoney(totalCreditApplied + chunkResult.chunkCreditApplied);
   }
 
-  return { createdCount, skippedDuplicates, totalCreditApplied };
+  return { createdCount, skippedDuplicates, ambiguousCount, totalCreditApplied };
 }
 
 export const AutoElectricModal: React.FC<AutoElectricModalProps> = ({
@@ -306,8 +335,11 @@ export const AutoElectricModal: React.FC<AutoElectricModalProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [serverProperties, setServerProperties] = useState<Property[]>([]);
   const [serverLeases, setServerLeases] = useState<Lease[]>([]);
+  const [serverMonthCharges, setServerMonthCharges] = useState<Charge[] | null>(null);
   const [loadingServerData, setLoadingServerData] = useState(false);
   const [serverLoadError, setServerLoadError] = useState<string | null>(null);
+  const [ambiguousDecisions, setAmbiguousDecisions] = useState<Record<string, 'skip' | 'bill'>>({});
+  const [previewChangedNotice, setPreviewChangedNotice] = useState<string | null>(null);
 
   const effectiveProperties = serverProperties.length > 0 ? serverProperties : properties;
   const currentSchedule = useMemo(
@@ -346,26 +378,42 @@ export const AutoElectricModal: React.FC<AutoElectricModalProps> = ({
     };
   }, [open, currentUser]);
 
+  const currentMonthKey = getMonthKey();
+  const currentMonthTitle = `${format(new Date(), 'MMMM yyyy')} ${category === 'electricity' ? 'Electricity Bill' : 'Water Bill'}`;
+
   useEffect(() => {
     if (!open || !propertyId) {
       setServerLeases([]);
+      setServerMonthCharges(null);
       return;
     }
     let cancelled = false;
     setServerLoadError(null);
     setLoadingServerData(true);
-    fetchAllActiveLeasesFromServer({ user: currentUser, propertyId })
-      .then((list) => {
+    setAmbiguousDecisions({});
+    setPreviewChangedNotice(null);
+    Promise.all([
+      fetchAllActiveLeasesFromServer({ user: currentUser, propertyId }),
+      fetchChargesForMonthFromServer({
+        user: currentUser,
+        propertyId,
+        category,
+        monthKey: currentMonthKey,
+      }),
+    ])
+      .then(([list, monthCharges]) => {
         if (cancelled) return;
         setServerLeases(list);
+        setServerMonthCharges(monthCharges);
       })
       .catch((err) => {
         if (cancelled) return;
         setServerLeases([]);
+        setServerMonthCharges(null);
         setServerLoadError(
           err instanceof Error
             ? err.message
-            : 'Could not load all active leases from the server.',
+            : 'Could not load all active leases and existing monthly bills from the server.',
         );
       })
       .finally(() => {
@@ -374,7 +422,7 @@ export const AutoElectricModal: React.FC<AutoElectricModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [open, propertyId, currentUser]);
+  }, [open, propertyId, category, currentMonthKey, currentUser]);
 
   useEffect(() => {
     if (!open || !propertyId) return;
@@ -401,6 +449,33 @@ export const AutoElectricModal: React.FC<AutoElectricModalProps> = ({
     [serverLeases, selectedProperty, splitBasis],
   );
 
+  const utilityClassification = useMemo(
+    () =>
+      classifyMonthlyCharges(
+        serverMonthCharges ?? [],
+        category,
+        currentMonthKey,
+        currentMonthTitle,
+      ),
+    [serverMonthCharges, category, currentMonthKey, currentMonthTitle],
+  );
+
+  const ambiguousEntries = useMemo(
+    () =>
+      targets
+        .filter((l) => utilityClassification.ambiguousByLeaseId.has(l.id))
+        .map((lease) => ({
+          lease,
+          charges: utilityClassification.ambiguousByLeaseId.get(lease.id) ?? [],
+        })),
+    [targets, utilityClassification],
+  );
+
+  const undecidedAmbiguousCount = useMemo(
+    () => ambiguousEntries.filter((entry) => !ambiguousDecisions[entry.lease.id]).length,
+    [ambiguousEntries, ambiguousDecisions],
+  );
+
   const totalNum = Number(defaultTotal);
   const perShare =
     targets.length > 0 && Number.isFinite(totalNum) && totalNum > 0
@@ -422,9 +497,100 @@ export const AutoElectricModal: React.FC<AutoElectricModalProps> = ({
 
     setSaving(true);
     try {
+      let verifiedData: { leases: Lease[]; monthCharges: Charge[] } | undefined;
+
       if (alsoRunNow) {
         assertOnline();
+        if (undecidedAmbiguousCount > 0) {
+          setError(
+            `Please choose Skip or Bill for the ${undecidedAmbiguousCount} ambiguous existing ${category} bill(s) before splitting.`,
+          );
+          setSaving(false);
+          return;
+        }
+
+        const roundedAmt = roundMoney(amt);
+        const previewShares = computeEqualSplitShares(roundedAmt, targets.length);
+        const previewRows: BatchPreviewRow[] = [];
+        targets.forEach((lease, idx) => {
+          if (utilityClassification.definiteLeaseIds.has(lease.id)) return;
+          if (
+            utilityClassification.ambiguousByLeaseId.has(lease.id) &&
+            ambiguousDecisions[lease.id] !== 'bill'
+          ) {
+            return;
+          }
+          previewRows.push({
+            leaseId: lease.id,
+            amount: roundMoney(previewShares[idx]),
+            dueDate: getNextDueDateForDay(due, 0),
+            currency: lease.currency || selectedProperty.currency,
+          });
+        });
+
+        const [freshLeases, freshMonthCharges] = await Promise.all([
+          fetchAllActiveLeasesFromServer({ user: currentUser, propertyId: selectedProperty.id }),
+          fetchChargesForMonthFromServer({
+            user: currentUser,
+            propertyId: selectedProperty.id,
+            category,
+            monthKey: currentMonthKey,
+          }),
+        ]);
+        const freshTargets = getEqualUtilitySplitTargets(freshLeases, selectedProperty.id, splitBasis);
+        const freshClassification = classifyMonthlyCharges(
+          freshMonthCharges,
+          category,
+          currentMonthKey,
+          currentMonthTitle,
+        );
+        const freshShares = computeEqualSplitShares(roundedAmt, freshTargets.length);
+        const freshAmbiguousUnresolved = freshTargets.filter(
+          (l) => freshClassification.ambiguousByLeaseId.has(l.id) && !ambiguousDecisions[l.id],
+        );
+        const freshRows: BatchPreviewRow[] = [];
+        freshTargets.forEach((lease, idx) => {
+          if (freshClassification.definiteLeaseIds.has(lease.id)) return;
+          if (
+            freshClassification.ambiguousByLeaseId.has(lease.id) &&
+            ambiguousDecisions[lease.id] !== 'bill'
+          ) {
+            return;
+          }
+          freshRows.push({
+            leaseId: lease.id,
+            amount: roundMoney(freshShares[idx]),
+            dueDate: getNextDueDateForDay(due, 0),
+            currency: lease.currency || selectedProperty.currency,
+          });
+        });
+
+        const previewTargetIds = targets.map((t) => t.id).sort().join('|');
+        const freshTargetIds = freshTargets.map((t) => t.id).sort().join('|');
+        const previewDiff = compareBatchPreview(previewRows, freshRows);
+
+        if (freshAmbiguousUnresolved.length > 0 || !previewDiff.matches || previewTargetIds !== freshTargetIds) {
+          setServerLeases(freshLeases);
+          setServerMonthCharges(freshMonthCharges);
+          if (freshAmbiguousUnresolved.length > 0) {
+            setPreviewChangedNotice(
+              `Found ${freshAmbiguousUnresolved.length} new ambiguous existing ${category} bill(s) on the server. Review them below, choose Skip or Bill, and confirm again.`,
+            );
+          } else {
+            setPreviewChangedNotice(
+              `The tenant list or split amounts changed on the server (${describeBatchPreviewDiff(previewDiff)}). Preview refreshed — please review and click confirm again.`,
+            );
+          }
+          setSaving(false);
+          return;
+        }
+
+        setPreviewChangedNotice(null);
+        setServerLeases(freshLeases);
+        setServerMonthCharges(freshMonthCharges);
+        verifiedData = { leases: freshLeases, monthCharges: freshMonthCharges };
       }
+
       const scheduleId = currentSchedule?.id || `usch_${selectedProperty.id}_${category}`;
       const cleanNotes = clampStr(notes, SCHEMA_LIMITS.notesMax);
       const lastApplied = currentSchedule?.lastAppliedMonth || '';
@@ -458,12 +624,16 @@ export const AutoElectricModal: React.FC<AutoElectricModalProps> = ({
           notes: cleanNotes,
           currentUser,
           scheduleId,
+          ambiguousDecisions,
+          verifiedData,
         });
         if (res.createdCount === 0) {
           onSaved(
             res.skippedDuplicates > 0
-              ? 'Schedule saved. All tenants were already billed for this month.'
-              : 'Schedule saved. No active tenants found in this building.',
+              ? 'Schedule saved. All target tenants were already billed or skipped for this month.'
+              : res.ambiguousCount > 0
+                ? `Schedule saved. ${res.ambiguousCount} tenant(s) need review for ambiguous existing bills.`
+                : 'Schedule saved. No active tenants found in this building.',
           );
         } else {
           onSaved(
@@ -588,6 +758,12 @@ export const AutoElectricModal: React.FC<AutoElectricModalProps> = ({
           </div>
         </div>
 
+        {previewChangedNotice && (
+          <div className="rounded-xl bg-amber-50 border border-amber-300 px-3.5 py-2.5 text-xs text-amber-900">
+            {previewChangedNotice}
+          </div>
+        )}
+
         {perShare > 0 && (
           <div className="rounded-xl bg-[#F0FDF4] border border-emerald-200 p-3.5 flex items-center justify-between gap-3">
             <div>
@@ -597,8 +773,101 @@ export const AutoElectricModal: React.FC<AutoElectricModalProps> = ({
               <p className="mt-0.5 font-mono text-xl font-semibold text-[#14532D] tabular-nums">
                 {formatCurrency(perShare, selectedProperty?.currency || 'PHP')} each
               </p>
+              {!loadingServerData && !serverLoadError && utilityClassification.definiteLeaseIds.size > 0 && (
+                <p className="mt-1 text-[11px] text-emerald-900/80">
+                  Skipping {utilityClassification.definiteLeaseIds.size} unit(s) clearly already billed for {currentMonthKey}.
+                </p>
+              )}
+              {!loadingServerData && !serverLoadError && utilityClassification.otherMonthCharges.length > 0 && (
+                <p className="mt-0.5 text-[11px] text-emerald-900/80">
+                  Ignoring {utilityClassification.otherMonthCharges.length} {category} bill(s) clearly for another month.
+                </p>
+              )}
             </div>
             <Zap className="w-6 h-6 text-[#14532D] shrink-0" />
+          </div>
+        )}
+
+        {!loadingServerData && !serverLoadError && ambiguousEntries.length > 0 && (
+          <div className="rounded-xl border border-amber-300 bg-amber-50/80 p-3 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs font-semibold text-amber-950">
+                Review {ambiguousEntries.length} ambiguous {category} bill(s) — decide whether to skip or bill
+              </p>
+              <div className="flex items-center gap-2 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setAmbiguousDecisions((prev) => {
+                      const next = { ...prev };
+                      for (const entry of ambiguousEntries) next[entry.lease.id] = 'skip';
+                      return next;
+                    })
+                  }
+                  className="font-medium text-amber-900 underline cursor-pointer"
+                >
+                  Skip all
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setAmbiguousDecisions((prev) => {
+                      const next = { ...prev };
+                      for (const entry of ambiguousEntries) next[entry.lease.id] = 'bill';
+                      return next;
+                    })
+                  }
+                  className="font-medium text-[#14532D] underline cursor-pointer"
+                >
+                  Bill all
+                </button>
+              </div>
+            </div>
+            <div className="space-y-2 max-h-44 overflow-y-auto">
+              {ambiguousEntries.map(({ lease, charges: matched }) => {
+                const choice = ambiguousDecisions[lease.id];
+                return (
+                  <div key={lease.id} className="rounded-lg bg-white border border-amber-200 p-2.5 text-xs">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="font-medium text-slate-900 truncate">
+                          {lease.unitLabel} · {lease.tenantName}
+                        </p>
+                        {matched.map((c) => (
+                          <p key={c.id} className="text-[11px] text-slate-600 truncate">
+                            Existing: &ldquo;{c.title}&rdquo; · {formatCurrency(c.amount, c.currency)} · due {c.dueDate}
+                          </p>
+                        ))}
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => setAmbiguousDecisions((prev) => ({ ...prev, [lease.id]: 'skip' }))}
+                          className={`px-2.5 py-1 rounded-md border text-[11px] font-medium cursor-pointer ${
+                            choice === 'skip'
+                              ? 'border-amber-700 bg-amber-700 text-white'
+                              : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                          }`}
+                        >
+                          Skip
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setAmbiguousDecisions((prev) => ({ ...prev, [lease.id]: 'bill' }))}
+                          className={`px-2.5 py-1 rounded-md border text-[11px] font-medium cursor-pointer ${
+                            choice === 'bill'
+                              ? 'border-[#14532D] bg-[#14532D] text-white'
+                              : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                          }`}
+                        >
+                          Bill
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
           </div>
         )}
 
@@ -665,11 +934,18 @@ export const AutoElectricModal: React.FC<AutoElectricModalProps> = ({
           </button>
           <button
             type="button"
-            disabled={saving || loadingServerData || Boolean(serverLoadError) || !selectedProperty}
+            disabled={
+              saving ||
+              loadingServerData ||
+              Boolean(serverLoadError) ||
+              !selectedProperty ||
+              serverMonthCharges === null ||
+              undecidedAmbiguousCount > 0
+            }
             onClick={() => void saveSchedule(true)}
             className="min-h-[44px] px-5 rounded-xl bg-[#14532D] text-white text-sm font-medium hover:bg-[#166534] disabled:opacity-60 cursor-pointer"
           >
-            {saving ? 'Applying...' : 'Save & Split Now'}
+            {saving ? 'Applying...' : previewChangedNotice ? 'Confirm & Split Now' : 'Save & Split Now'}
           </button>
         </div>
       </div>
